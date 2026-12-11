@@ -20,7 +20,7 @@ from typing import Any, Callable
 import numpy as np
 from scipy.spatial import cKDTree
 
-from ..cases import Case, latest_truth, list_cases, stored_payloads
+from ..cases import Case, UnusableTruthError, latest_truth, list_cases, stored_payloads
 from ..models import METERS_PER_MILE, Route, RouteRequest, RouteResult
 from ..providers import GoogleRoutesProvider
 
@@ -186,14 +186,18 @@ class Comparer:
         from ..scoring import WEIGHTS, score as score_fn
         case = Case.load(case_id)
         payload: dict[str, Any] = {"case": asdict(case), "model": model, "models": list(MODELS)}
-        found = latest_truth(case, GoogleRoutesProvider())
+        try:
+            found, unusable = latest_truth(case, GoogleRoutesProvider()), None
+        except UnusableTruthError as e:
+            found, unusable = None, str(e)
         truth = None
         if found is None:
             # Still run the model, so its routes can be reviewed on their own.
             payload["official"] = None
-            payload["official_error"] = (f"No stored Google response for this case, so there is no score. Run "
-                                         f"`opennav case run {case_id}` once, or copy the file into the data dir's "
-                                         f"ground_truth/{case_id}/.")
+            payload["official_error"] = unusable or (
+                f"No stored Google response for this case, so there is no score. Run "
+                f"`opennav case run {case_id}` once, or copy the file into the data dir's "
+                f"ground_truth/{case_id}/.")
         else:
             truth, _, path = found
             payload["official"] = result_json(truth)

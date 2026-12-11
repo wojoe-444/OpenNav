@@ -7,6 +7,7 @@ into the local data dir (see `opennav data build`).
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -18,11 +19,20 @@ from .base import ProviderError, RoutingProvider
 
 
 def parse_latlon(text: str) -> tuple[float, float] | None:
+    """Parse a "lat,lon" pair. Returns None when `text` is not two numbers (so it
+    is treated as an address); raises ProviderError when it is a numeric pair that
+    cannot be a coordinate (NaN, infinity, or outside +-90 / +-180)."""
     try:
         lat, lon = (float(p) for p in text.split(","))
-        return lat, lon
     except ValueError:
         return None
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        raise ProviderError(f"invalid coordinates {text!r}: latitude and longitude must be finite numbers")
+    if not -90.0 <= lat <= 90.0:
+        raise ProviderError(f"invalid coordinates {text!r}: latitude {lat:g} is outside -90 to 90")
+    if not -180.0 <= lon <= 180.0:
+        raise ProviderError(f"invalid coordinates {text!r}: longitude {lon:g} is outside -180 to 180")
+    return lat, lon
 
 
 class OpenNavProvider(RoutingProvider):
@@ -40,7 +50,7 @@ class OpenNavProvider(RoutingProvider):
     # ---- geocoding
     def resolve(self, text: str) -> tuple[float, float]:
         ll = parse_latlon(text)
-        if ll:
+        if ll is not None:
             return ll
         if self._geocoder is None:
             from ..geocode import OvertureGeocoder
@@ -104,17 +114,14 @@ class OpenNavProvider(RoutingProvider):
             runs = guide.last_runs
             total = float(lengths.sum())
             summary, shares = guide.summary(runs, total)
-            geom = [(s.lat, s.lon)]
-            for e in p.edges:
-                geom += [(float(a), float(b)) for a, b in g.edge_geom(e)]
-            geom.append((t.lat, t.lon))
+            geom = router.path_geometry(p, s, t)
             r = Route(
                 duration_s=float(edge_t.sum()), static_duration_s=float(edge_static.sum()),
                 distance_m=total, summary=summary, warnings=warnings_for(g, p.edges),
                 steps=steps, geometry=geom,
             )
             if factor is not None:
-                r.congestion = _congestion(g, p.edges, factor, guide, runs)
+                r.congestion = _congestion(p.edges, lengths, factor, runs)
             routes.append(r)
             run_lists.append(shares)
         order = sorted(range(len(routes)), key=lambda i: routes[i].duration_s)
@@ -131,22 +138,36 @@ class OpenNavProvider(RoutingProvider):
         return traffic.annotate(result)
 
 
-def _congestion(g, edges, factor, guide, runs) -> list[CongestedSegment]:
-    out = []
-    road_of = {}
-    for r in runs:
-        for e in r.edges:
-            road_of[e] = r.label or None
-    for e in edges:
+def _congestion(edges, lengths, factor, runs) -> list[CongestedSegment]:
+    """Congested stretches of a path, in meters actually driven.
+
+    `lengths[i]` is the clipped length of traversal `i` (so a partly driven first or
+    last edge counts only what is driven, and a repeated edge counts each time).
+    A traversal below the SLOW threshold ends the current stretch; adjacent slow
+    traversals merge only when the road and level both agree. Stretches shorter than
+    400 m are dropped after merging.
+    """
+    # Road name per traversal, by position: an edge repeated on the path can sit on
+    # different roads each time, so a per-edge lookup would be ambiguous.
+    roads: list[str | None] = [r.label or None for r in runs for _ in r.edges]
+    if len(roads) != len(edges):
+        roads = [None] * len(edges)
+    out: list[CongestedSegment] = []
+    cur: CongestedSegment | None = None
+    for i, e in enumerate(edges):
+        length = float(lengths[i])
+        if length <= 0:
+            continue  # nothing driven here; neither extends nor breaks a stretch
         f = factor[e]
         level = "TRAFFIC_JAM" if f >= 1.8 else ("SLOW" if f >= 1.3 else None)
         if level is None:
+            cur = None
             continue
-        road = road_of.get(e)
-        if out and out[-1].road == road and out[-1].level == level:
-            out[-1].distance_m += float(g.length_m[e])
+        if cur is not None and cur.road == roads[i] and cur.level == level:
+            cur.distance_m += length
         else:
-            out.append(CongestedSegment(road=road, level=level, distance_m=float(g.length_m[e])))
+            cur = CongestedSegment(road=roads[i], level=level, distance_m=length)
+            out.append(cur)
     return [c for c in out if c.distance_m >= 400]
 
 
