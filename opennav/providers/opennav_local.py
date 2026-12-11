@@ -78,6 +78,7 @@ class OpenNavProvider(RoutingProvider):
 
     def route_points(self, eng, request: RouteRequest, o, d) -> RouteResult:
         from ..engine.guidance import Guidance, destination_side, warnings_for
+        from ..engine.search import traversed_fractions
         g, router = eng.graph, eng.router
         try:
             s = router.snap(*o)
@@ -95,9 +96,7 @@ class OpenNavProvider(RoutingProvider):
         for p in paths:
             times, turns = router.path_times(p)
             free = router.path_free_times(p)
-            lengths = g.length_m[p.edges].copy()
-            lengths[0] *= (1 - p.start_frac)
-            lengths[-1] *= p.end_frac if len(p.edges) > 1 else (p.end_frac - p.start_frac)
+            lengths = g.length_m[p.edges] * traversed_fractions(len(p.edges), p.start_frac, p.end_frac)
             edge_t = times + turns
             edge_static = free + turns
             side = destination_side(g, p.edges[-1], d[0], d[1], t.lat, t.lon)

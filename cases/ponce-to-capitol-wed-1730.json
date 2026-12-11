@@ -1,0 +1,8 @@
+{
+  "id": "ponce-to-capitol-wed-1730",
+  "origin": "33.77335,-84.36558",
+  "destination": "33.74885,-84.38751",
+  "departure": "wed 17:30",
+  "timezone": "America/New_York",
+  "notes": "Atlanta benchmark corridor 'capitol-ponce' (reverse direction, wed 17:30 America/New_York). Short urban trip (roughly 2 mi straight-line) mostly on city streets. Endpoints are public landmarks (Ponce City Market (Ponce de Leon Ave NE) -> Georgia State Capitol (Capitol Ave SE)); coordinates are drivable-road points snapped via OpenStreetMap (OSRM public nearest service). No observed values: none have been measured for this case."
+}

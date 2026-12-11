@@ -5,6 +5,7 @@ import struct
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -12,10 +13,10 @@ import pytest
 from opennav.engine.graph import F_RESTRICTED, build_graph, car_access
 from opennav.engine.guidance import abbreviate, ref_direction
 from opennav.engine.profile import CostModel, Params
-from opennav.engine.search import Router
+from opennav.engine.search import Path, Router, traversed_fractions
 from opennav.models import Route, RouteRequest, RouteResult, Step
 from opennav.providers.opennav_local import OpenNavProvider
-from opennav.scoring import coverage, norm_road, score, summary_score
+from opennav.scoring import coverage, format_score, match_routes, norm_road, score, summary_score
 
 
 def wkb(coords):
@@ -146,3 +147,179 @@ def test_scoring_identical_and_different():
     assert score(swapped, truth).metrics["ranking"] < 0.5
     assert norm_road("Hillsdale Parkway Southeast") == "hillsdale pkwy"
     assert summary_score("I-75 S and I-85 S", "I-75 S and I-85 S") == 1.0
+
+
+# --- one-to-one alternate matching -------------------------------------------------
+
+def _north(n=50, lon=-84.0):
+    return [(33.0 + i * 0.001, lon) for i in range(n)]
+
+
+def _east(n=50, lat=33.0):
+    return [(lat, -84.0 + i * 0.001) for i in range(n)]
+
+
+def _result(provider, *routes):
+    return RouteResult(RouteRequest("o", "d"), provider, list(routes))
+
+
+def test_match_routes_beats_greedy():
+    # Greedy (by best pair, or per-row argmax) hands o0 to t0 and strands t1;
+    # the maximum-total assignment is t0->o1, t1->o0.
+    ov = np.array([[0.90, 0.80],
+                   [0.85, 0.10]])
+    assert match_routes(ov) == {0: 1, 1: 0}
+
+
+def test_match_routes_threshold_and_unmatched_rows():
+    ov = np.array([[0.49, 0.20],
+                   [0.50, 0.30],
+                   [0.10, 0.10]])
+    assert match_routes(ov) == {1: 0}  # 0.50 is eligible, 0.49 is not
+    assert match_routes(np.zeros((2, 0))) == {}
+    assert match_routes(np.zeros((0, 2))) == {}
+
+
+def test_match_routes_exact_ties_are_deterministic():
+    ov = np.ones((2, 2))
+    assert match_routes(ov) == {0: 0, 1: 1}
+    assert match_routes(np.ones((2, 1))) == {0: 0}  # one route, two identical rows: lower index wins
+    assert match_routes(np.ones((1, 2))) == {0: 0}
+    assert match_routes(np.ones((3, 3))) == {0: 0, 1: 1, 2: 2}
+
+
+def test_two_official_routes_one_modeled_route_gets_credit_once():
+    a = _north()
+    truth = _result("google", _route(a, 30, "I-285 W"), _route(list(a), 33, "I-285 W alt"))
+    ours = _result("opennav", _route(a, 30, "I-285 W"))
+    s = score(ours, truth)
+    assert [x.ours_index for x in s.matches] == [0, None]
+    assert s.matches[0].overlap == pytest.approx(1.0)
+    assert s.matches[1].overlap == 0.0 and s.matches[1].duration_err is None
+    assert s.matches[1].ours_summary is None
+    # diagnostics keep the best overlap even though the route was already claimed
+    assert s.matches[1].best_overlap == pytest.approx(1.0) and s.matches[1].best_index == 0
+    assert s.metrics["alternates"] == pytest.approx(0.5)
+    assert "not found (best overlap 100%)" in format_score("x", s)
+
+
+def test_missing_alternate_is_not_covered_by_the_best_route():
+    # The old independent argmax gave this a perfect alternates score.
+    a, b = _north(), _east()
+    truth = _result("google", _route(a, 30, "I-285 W"), _route(b, 33, "I-75 S"))
+    s = score(_result("opennav", _route(a, 30, "I-285 W")), truth)
+    assert s.metrics["alternates"] == pytest.approx(0.5)
+    assert s.matches[1].ours_index is None
+
+
+def test_identical_distinct_routes_keep_full_credit():
+    a, b = _north(), _east()
+    truth = _result("google", _route(a, 30, "I-285 W"), _route(b, 33, "I-75 S"), _route(list(a), 35, "I-285 W"))
+    ours = _result("opennav", _route(a, 30, "I-285 W"), _route(b, 33, "I-75 S"), _route(list(a), 35, "I-285 W"))
+    s = score(ours, truth)
+    assert [x.ours_index for x in s.matches] == [0, 1, 2]
+    assert s.metrics["alternates"] == pytest.approx(1.0)
+    assert s.metrics["ranking"] == pytest.approx(1.0)
+
+
+def test_swapped_rankings_use_the_unique_matches():
+    a, b = _north(), _east()
+    truth = _result("google", _route(a, 30, "A"), _route(b, 33, "B"))
+    s = score(_result("opennav", _route(b, 30, "B"), _route(a, 33, "A")), truth)
+    assert [x.ours_index for x in s.matches] == [1, 0]
+    assert s.metrics["alternates"] == pytest.approx(1.0)
+    assert s.metrics["ranking"] == 0.0  # best not first, matched order fully inverted
+
+
+def test_all_below_threshold_means_no_credit_but_diagnostics():
+    a, b = _north(), _east()
+    short = _north(15)  # covers ~30 % of a: overlap (F1) ~0.46, under the 0.5 threshold
+    truth = _result("google", _route(a, 30, "A"), _route(b, 33, "B"))
+    s = score(_result("opennav", _route(short, 30, "S"), _route(_east(50, lat=34.0), 33, "X")), truth)
+    assert all(x.ours_index is None and x.overlap == 0.0 for x in s.matches)
+    assert s.matches[0].best_index == 0 and 0.4 < s.matches[0].best_overlap < 0.5
+    assert s.metrics["alternates"] == 0.0
+    assert s.metrics["ranking"] == pytest.approx(0.3)  # no best match; no pairs to disagree
+    assert set(s.to_dict()["matches"][0]) >= {"truth_index", "ours_index", "overlap", "duration_err",
+                                              "truth_summary", "ours_summary"}
+
+
+def test_exact_tie_prefers_lower_truth_index():
+    a = _north()
+    truth = _result("google", _route(a, 30, "A"), _route(list(a), 31, "A2"))
+    s = score(_result("opennav", _route(a, 30, "A")), truth)
+    assert [x.ours_index for x in s.matches] == [0, None]
+
+# ---- traversed fractions on the first/last edge (issue #5)
+class _Model:
+    """Just enough of CostModel for Router.path_times / path_free_times."""
+
+    def __init__(self, free_time, turn_s=0.0):
+        self.free_time = free_time
+        self.turn_s = turn_s
+
+    def turn_costs(self, e_in, e_out, routing=True):
+        return np.full(len(e_in), self.turn_s)
+
+
+def _stub_router(free, traffic, turn_s=0.0):
+    r = Router.__new__(Router)  # skip graph indexing: only the per-edge arrays matter here
+    r.model = _Model(np.array(free, dtype=float), turn_s)
+    r.edge_time = np.array(traffic, dtype=float)
+    return r
+
+
+def test_traversed_fractions_helper():
+    assert traversed_fractions(1, 0.25, 0.75) == pytest.approx([0.5])
+    assert traversed_fractions(1, 0.0, 1.0) == pytest.approx([1.0])
+    assert traversed_fractions(2, 0.25, 0.75) == pytest.approx([0.75, 0.75])
+    assert traversed_fractions(4, 0.1, 0.6) == pytest.approx([0.9, 1.0, 1.0, 0.6])
+
+
+def test_single_edge_scaled_once_for_time():
+    # 1,000 m edge: 100 s free flow, 140 s with traffic; the trip drives its middle half.
+    r = _stub_router(free=[100.0], traffic=[140.0])
+    p = Path(edges=[0], cost=0.0, start_frac=0.25, end_frac=0.75)
+    times, turns = r.path_times(p)
+    assert times == pytest.approx([70.0])  # was 52.5 s (140 * 0.75 * 0.5)
+    assert turns == pytest.approx([0.0])
+    assert r.path_free_times(p) == pytest.approx([50.0])  # was 37.5 s
+    assert r.edge_time[0] == 140.0 and r.model.free_time[0] == 100.0  # arrays not mutated
+
+
+def test_multi_edge_times_keep_turn_delay_unscaled():
+    r = _stub_router(free=[100.0, 200.0, 300.0], traffic=[140.0, 220.0, 360.0], turn_s=5.0)
+    free0, traffic0 = r.model.free_time.copy(), r.edge_time.copy()
+    p = Path(edges=[0, 1, 2], cost=0.0, start_frac=0.25, end_frac=0.5)
+    times, turns = r.path_times(p)
+    assert times == pytest.approx([140 * 0.75, 220.0, 360 * 0.5])
+    assert turns == pytest.approx([0.0, 5.0, 5.0])  # real turn delay, not scaled by the partial edges
+    assert r.path_free_times(p) == pytest.approx([75.0, 200.0, 150.0])
+    assert (r.model.free_time == free0).all() and (r.edge_time == traffic0).all()
+
+
+def test_single_edge_route_reports_half_the_edge(engine):
+    """End to end: a trip over the middle half of one edge reports half its length and time."""
+    g, model, router = engine
+
+    class Eng:
+        pass
+
+    eng = Eng()
+    eng.graph, eng.model, eng.router = g, model, router
+    # 0.25 -> 0.75 of the one-way Third Avenue edge (C -> F), which runs south along lon = 2S
+    o, d = (S * 0.75, 2 * S), (S * 0.25, 2 * S)
+    s, t = router.snap(*o), router.snap(*d)
+    cf = [e for e in range(g.n_edges) if g.seg_ids[g.seg_idx[e]] == "CF"][0]
+    fs, ft = dict(s.edges)[cf], dict(t.edges)[cf]
+    assert (ft - fs) == pytest.approx(0.5, abs=0.02)
+
+    edge_m = float(g.length_m[cf])
+    res = OpenNavProvider(traffic_model=False, alternatives=0).route_points(
+        eng, RouteRequest("x", "y"), o, d)
+    best = res.best
+    assert best.distance_m == pytest.approx((ft - fs) * edge_m, rel=1e-6)
+    assert best.duration_s == pytest.approx((ft - fs) * model.free_time[cf], rel=1e-6)
+    assert best.static_duration_s == pytest.approx(best.duration_s)
+    assert sum(st.distance_m for st in best.steps) == pytest.approx(best.distance_m, rel=1e-6)
+    assert sum(st.duration_s for st in best.steps) == pytest.approx(best.duration_s, rel=1e-6)

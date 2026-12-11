@@ -41,6 +41,20 @@ class Path:
     end_frac: float
 
 
+def traversed_fractions(n_edges: int, start_frac: float, end_frac: float) -> np.ndarray:
+    """Share of each path edge actually driven, given where the trip starts and ends.
+
+    One edge: end minus start (once). Longer paths: the remainder of the first
+    edge, whole interior edges, and the prefix of the last edge.
+    """
+    if n_edges == 1:
+        return np.array([end_frac - start_frac])
+    frac = np.ones(n_edges)
+    frac[0] = 1 - start_frac
+    frac[-1] = end_frac
+    return frac
+
+
 class Router:
     def __init__(self, g: RoadGraph, model: CostModel | None = None):
         self.g = g
@@ -260,9 +274,7 @@ class Router:
     def path_times(self, p: Path) -> tuple[np.ndarray, np.ndarray]:
         """Per-edge travel seconds and the turn seconds spent entering each edge (real time, no penalties)."""
         e = np.array(p.edges)
-        t = self.edge_time[e].copy()
-        t[0] *= (1 - p.start_frac)
-        t[-1] *= p.end_frac if len(e) > 1 else (p.end_frac - p.start_frac)
+        t = self.edge_time[e] * traversed_fractions(len(e), p.start_frac, p.end_frac)
         turns = np.zeros(len(e))
         if len(e) > 1:
             turns[1:] = self.model.turn_costs(e[:-1], e[1:], routing=False)
@@ -270,7 +282,4 @@ class Router:
 
     def path_free_times(self, p: Path) -> np.ndarray:
         e = np.array(p.edges)
-        t = self.model.free_time[e].copy()
-        t[0] *= (1 - p.start_frac)
-        t[-1] *= p.end_frac if len(e) > 1 else (p.end_frac - p.start_frac)
-        return t
+        return self.model.free_time[e] * traversed_fractions(len(e), p.start_frac, p.end_frac)

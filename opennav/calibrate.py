@@ -26,6 +26,7 @@ from .cases import Case, UnusableTruthError, latest_truth, list_cases
 from .engine import Engine
 from .engine.matching import match_polyline
 from .engine.profile import CostModel, Params
+from .engine.search import traversed_fractions
 from .providers import GoogleRoutesProvider
 
 
@@ -77,9 +78,7 @@ def collect(engine: Engine, case_ids: list[str] | None = None, log=print) -> lis
 def _route_design(model: CostModel, F: np.ndarray, m: MatchedRoute) -> np.ndarray:
     """Rows = Google steps; columns = edge features + turn components."""
     e = m.edges
-    frac = np.ones(len(e))
-    frac[0] = 1 - m.start_frac
-    frac[-1] = m.end_frac if len(e) > 1 else m.end_frac - m.start_frac
+    frac = traversed_fractions(len(e), m.start_frac, m.end_frac)
     Fe = F[e] * frac[:, None]
     C = np.zeros((len(e), len(model.TURN_COMPONENTS)))
     if len(e) > 1:
@@ -149,9 +148,7 @@ def _apply_traffic(p: Params, x) -> None:
 def route_time(engine: Engine, m: MatchedRoute, factor: np.ndarray) -> tuple[float, float]:
     model = engine.model
     e = m.edges
-    frac = np.ones(len(e))
-    frac[0] = 1 - m.start_frac
-    frac[-1] = m.end_frac if len(e) > 1 else m.end_frac - m.start_frac
+    frac = traversed_fractions(len(e), m.start_frac, m.end_frac)
     free = model.free_time[e] * frac
     turns = model.turn_costs(e[:-1], e[1:], routing=False).sum() if len(e) > 1 else 0.0
     return float((free * factor[e]).sum() + turns), float(free.sum() + turns)
