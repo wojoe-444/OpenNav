@@ -1,0 +1,8 @@
+{
+  "id": "downtown-to-marietta-wed-0800",
+  "origin": "33.76080,-84.39390",
+  "destination": "33.95260,-84.55015",
+  "departure": "wed 08:00",
+  "timezone": "America/New_York",
+  "notes": "Atlanta benchmark corridor 'marietta-downtown' (reverse direction, wed 08:00 America/New_York). Radial commute (roughly 16 mi straight-line) between a Cobb County suburb and the downtown core; inbound is the AM peak direction, outbound the PM peak. Endpoints are public landmarks (Centennial Olympic Park (Park Ave W) -> Marietta Square (West Park Square NW)); coordinates are drivable-road points snapped via OpenStreetMap (OSRM public nearest service). No observed values: none have been measured for this case."
+}
