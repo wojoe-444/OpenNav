@@ -5,6 +5,7 @@ import struct
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -15,7 +16,7 @@ from opennav.engine.profile import CostModel, Params
 from opennav.engine.search import Router
 from opennav.models import Route, RouteRequest, RouteResult, Step
 from opennav.providers.opennav_local import OpenNavProvider
-from opennav.scoring import coverage, norm_road, score, summary_score
+from opennav.scoring import coverage, format_score, match_routes, norm_road, score, summary_score
 
 
 def wkb(coords):
@@ -146,3 +147,105 @@ def test_scoring_identical_and_different():
     assert score(swapped, truth).metrics["ranking"] < 0.5
     assert norm_road("Hillsdale Parkway Southeast") == "hillsdale pkwy"
     assert summary_score("I-75 S and I-85 S", "I-75 S and I-85 S") == 1.0
+
+
+# --- one-to-one alternate matching -------------------------------------------------
+
+def _north(n=50, lon=-84.0):
+    return [(33.0 + i * 0.001, lon) for i in range(n)]
+
+
+def _east(n=50, lat=33.0):
+    return [(lat, -84.0 + i * 0.001) for i in range(n)]
+
+
+def _result(provider, *routes):
+    return RouteResult(RouteRequest("o", "d"), provider, list(routes))
+
+
+def test_match_routes_beats_greedy():
+    # Greedy (by best pair, or per-row argmax) hands o0 to t0 and strands t1;
+    # the maximum-total assignment is t0->o1, t1->o0.
+    ov = np.array([[0.90, 0.80],
+                   [0.85, 0.10]])
+    assert match_routes(ov) == {0: 1, 1: 0}
+
+
+def test_match_routes_threshold_and_unmatched_rows():
+    ov = np.array([[0.49, 0.20],
+                   [0.50, 0.30],
+                   [0.10, 0.10]])
+    assert match_routes(ov) == {1: 0}  # 0.50 is eligible, 0.49 is not
+    assert match_routes(np.zeros((2, 0))) == {}
+    assert match_routes(np.zeros((0, 2))) == {}
+
+
+def test_match_routes_exact_ties_are_deterministic():
+    ov = np.ones((2, 2))
+    assert match_routes(ov) == {0: 0, 1: 1}
+    assert match_routes(np.ones((2, 1))) == {0: 0}  # one route, two identical rows: lower index wins
+    assert match_routes(np.ones((1, 2))) == {0: 0}
+    assert match_routes(np.ones((3, 3))) == {0: 0, 1: 1, 2: 2}
+
+
+def test_two_official_routes_one_modeled_route_gets_credit_once():
+    a = _north()
+    truth = _result("google", _route(a, 30, "I-285 W"), _route(list(a), 33, "I-285 W alt"))
+    ours = _result("opennav", _route(a, 30, "I-285 W"))
+    s = score(ours, truth)
+    assert [x.ours_index for x in s.matches] == [0, None]
+    assert s.matches[0].overlap == pytest.approx(1.0)
+    assert s.matches[1].overlap == 0.0 and s.matches[1].duration_err is None
+    assert s.matches[1].ours_summary is None
+    # diagnostics keep the best overlap even though the route was already claimed
+    assert s.matches[1].best_overlap == pytest.approx(1.0) and s.matches[1].best_index == 0
+    assert s.metrics["alternates"] == pytest.approx(0.5)
+    assert "not found (best overlap 100%)" in format_score("x", s)
+
+
+def test_missing_alternate_is_not_covered_by_the_best_route():
+    # The old independent argmax gave this a perfect alternates score.
+    a, b = _north(), _east()
+    truth = _result("google", _route(a, 30, "I-285 W"), _route(b, 33, "I-75 S"))
+    s = score(_result("opennav", _route(a, 30, "I-285 W")), truth)
+    assert s.metrics["alternates"] == pytest.approx(0.5)
+    assert s.matches[1].ours_index is None
+
+
+def test_identical_distinct_routes_keep_full_credit():
+    a, b = _north(), _east()
+    truth = _result("google", _route(a, 30, "I-285 W"), _route(b, 33, "I-75 S"), _route(list(a), 35, "I-285 W"))
+    ours = _result("opennav", _route(a, 30, "I-285 W"), _route(b, 33, "I-75 S"), _route(list(a), 35, "I-285 W"))
+    s = score(ours, truth)
+    assert [x.ours_index for x in s.matches] == [0, 1, 2]
+    assert s.metrics["alternates"] == pytest.approx(1.0)
+    assert s.metrics["ranking"] == pytest.approx(1.0)
+
+
+def test_swapped_rankings_use_the_unique_matches():
+    a, b = _north(), _east()
+    truth = _result("google", _route(a, 30, "A"), _route(b, 33, "B"))
+    s = score(_result("opennav", _route(b, 30, "B"), _route(a, 33, "A")), truth)
+    assert [x.ours_index for x in s.matches] == [1, 0]
+    assert s.metrics["alternates"] == pytest.approx(1.0)
+    assert s.metrics["ranking"] == 0.0  # best not first, matched order fully inverted
+
+
+def test_all_below_threshold_means_no_credit_but_diagnostics():
+    a, b = _north(), _east()
+    short = _north(15)  # covers ~30 % of a: overlap (F1) ~0.46, under the 0.5 threshold
+    truth = _result("google", _route(a, 30, "A"), _route(b, 33, "B"))
+    s = score(_result("opennav", _route(short, 30, "S"), _route(_east(50, lat=34.0), 33, "X")), truth)
+    assert all(x.ours_index is None and x.overlap == 0.0 for x in s.matches)
+    assert s.matches[0].best_index == 0 and 0.4 < s.matches[0].best_overlap < 0.5
+    assert s.metrics["alternates"] == 0.0
+    assert s.metrics["ranking"] == pytest.approx(0.3)  # no best match; no pairs to disagree
+    assert set(s.to_dict()["matches"][0]) >= {"truth_index", "ours_index", "overlap", "duration_err",
+                                              "truth_summary", "ours_summary"}
+
+
+def test_exact_tie_prefers_lower_truth_index():
+    a = _north()
+    truth = _result("google", _route(a, 30, "A"), _route(list(a), 31, "A2"))
+    s = score(_result("opennav", _route(a, 30, "A")), truth)
+    assert [x.ours_index for x in s.matches] == [0, None]
