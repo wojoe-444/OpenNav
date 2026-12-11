@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -40,7 +40,8 @@ class OpenNavProvider(RoutingProvider):
     stores_responses = False  # our own answers are recomputed, never stored as ground truth
 
     def __init__(self, region: str | None = None, alternatives: int = 2, traffic_model: bool = True,
-                 params=None, geocoder=None):
+                 params=None, geocoder=None, clock: Callable[[], datetime] | None = None):
+        self._clock = clock or datetime.now  # local wall clock, as the traffic model reads it
         self.region = region
         self.n_alternatives = alternatives
         self.traffic_model = traffic_model
@@ -92,12 +93,14 @@ class OpenNavProvider(RoutingProvider):
         except ValueError as e:
             raise ProviderError(str(e)) from None
         n_alt = self.n_alternatives if request.alternatives else 0
+        # "now" is resolved once so routing and congestion labels share one departure
+        departure = request.departure or self._clock()
         try:
-            paths = router.search(s, t, request.departure, traffic=self.traffic_model, alternatives=n_alt)
+            paths = router.search(s, t, departure, traffic=self.traffic_model, alternatives=n_alt)
         except ValueError as e:
             raise ProviderError(str(e)) from None
         guide = Guidance(g)
-        factor = eng.model.traffic_factor(request.departure) if self.traffic_model else None
+        factor = eng.model.traffic_factor(departure) if self.traffic_model else None
         routes, run_lists = [], []
         for p in paths:
             times, turns = router.path_times(p)

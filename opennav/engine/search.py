@@ -224,7 +224,13 @@ class Router:
 
     # ---- per-query weights
     def _weights(self, when: datetime | None, traffic: bool) -> np.ndarray:
-        key = (when.replace(minute=(when.minute // 15) * 15, second=0, microsecond=0) if when else None, traffic)
+        # Cache on exactly what the model reads: local weekday + clock minute of `when`
+        # (None = now) and the traffic switch. Traffic off is free flow at any time.
+        if traffic:
+            when = when or datetime.now()
+            key = (when.weekday(), when.hour * 60 + when.minute, True)
+        else:
+            key = (None, None, False)
         if key != self._cache_key:
             self.edge_time = self.model.edge_times(when, traffic=traffic)
             self.arc_w = self.turn_route + self.edge_time[self.t_out]
