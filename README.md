@@ -79,6 +79,20 @@ route ranking. Reports go to `<data dir>/reports/`. To add a test case, add
 `cases/<id>.json` and run `opennav case run <id>` once to store Google's answer
 locally.
 
+To compare two saved reports (for example before and after an engine change),
+without loading the engine or calling any provider:
+
+```bash
+opennav score-diff <data dir>/reports/score__20261110T120000Z.json <data dir>/reports/score__20261111T120000Z.json
+opennav score-diff before.json after.json --format json
+```
+
+Only case ids in both reports are compared (the shared count, both means and the
+signed total and per-metric changes are shown), worst total regression first with
+ties broken by id. Cases only in one report are listed as added or removed. A
+metric missing on either side is reported as unavailable, never as zero. Exit
+status is 2 for a malformed report or when no case ids are shared.
+
 A stored response is replayed at the time it was requested for, not at the
 replayer's clock: its explicit departure if it has one, otherwise (a "now" trip)
 its `fetched_at` UTC timestamp converted to the case timezone. Legacy records with
