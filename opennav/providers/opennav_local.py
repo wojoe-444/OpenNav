@@ -114,10 +114,7 @@ class OpenNavProvider(RoutingProvider):
             runs = guide.last_runs
             total = float(lengths.sum())
             summary, shares = guide.summary(runs, total)
-            geom = [(s.lat, s.lon)]
-            for e in p.edges:
-                geom += [(float(a), float(b)) for a, b in g.edge_geom(e)]
-            geom.append((t.lat, t.lon))
+            geom = router.path_geometry(p, s, t)
             r = Route(
                 duration_s=float(edge_t.sum()), static_duration_s=float(edge_static.sum()),
                 distance_m=total, summary=summary, warnings=warnings_for(g, p.edges),
