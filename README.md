@@ -176,6 +176,23 @@ Departure accepts `now`, `wed 08:00`, `friday 5:30pm`, `9am`, or an ISO time
 like `2026-11-18T08:00` (local to `--tz`, default `America/New_York`).
 Google only models traffic for departures in the future.
 
+### Departure sweep (local, modeled)
+
+Compare when to leave using only OpenNav's own engine (no API calls):
+
+```bash
+opennav sweep "33.8976,-84.4945" "33.6392,-84.4430" --start "wed 07:00" --count 5 --interval-min 15 --tz America/New_York
+```
+
+`--start` is required (`now` is not accepted), `--interval-min` must be positive
+and `--count` is 1-96. Endpoints are resolved and the engine loaded once; each
+departure is then routed independently. Each row shows departure, arrival, ETA,
+delay versus free flow and the preferred road, flags `EARLIEST ARRIVAL` and
+`SHORTEST DRIVE` separately (waiting can shorten the drive yet arrive later;
+ties are all flagged) and notes where the preferred road changes. Add
+`--format json` for machine-readable output. These are **modeled predictions**
+from OpenNav's time-of-day traffic model, not observed traffic.
+
 ## Notes and limits
 
 - Google's Routes API gives traffic-aware time for the whole route but only
