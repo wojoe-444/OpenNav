@@ -79,6 +79,17 @@ route ranking. Reports go to `<data dir>/reports/`. To add a test case, add
 `cases/<id>.json` and run `opennav case run <id>` once to store Google's answer
 locally.
 
+Alternates are matched **one-to-one**: Google's routes are paired with ours by a
+deterministic maximum-total-overlap assignment (pairs under 0.5 overlap are not
+eligible, rows may stay unmatched; exact ties go to the lower index). A modeled
+route earns credit for at most one official route, so a missing alternative scores
+0 instead of borrowing the best route. The alternates metric is the mean credited
+overlap over Google's routes, and ranking is computed from these unique matches.
+Each match also records `best_overlap` / `best_index` (the most-overlapping modeled
+route regardless of the assignment) as a diagnostic; unmatched rows have
+`ours_index` null and `overlap` 0. Scores for cases with alternates can therefore
+drop compared with earlier reports.
+
 Geocoding: the scorer uses Google's resolved endpoints so routing is measured
 on its own. `opennav/geocode.py` covers addresses present in Overture's
 address points (City of Atlanta yes, most of Cobb County not yet).
