@@ -5,6 +5,7 @@
   opennav case list
   opennav score [CASE ...] [-v]          compare our engine with stored Google responses
   opennav score-diff BEFORE AFTER        compare two score reports, worst regressions first
+  opennav evaluate --split PATH          fit on the split's train ids, score its held-out ids (nothing saved)
   opennav data build [--region atlanta]  download OSM road data (Overture) and build the graph
   opennav serve [--port 8765]            local web app: official vs modeled routes, for visual review
 """
@@ -85,6 +86,11 @@ def main(argv: list[str] | None = None) -> int:
     cal.add_argument("cases", nargs="*")
     cal.add_argument("--dry-run", action="store_true", help="do not write opennav/engine/params.json")
 
+    ev = sub.add_parser("evaluate", help="corridor holdout: fit on train ids, measure on held-out ids (never saves)")
+    ev.add_argument("--split", required=True, metavar="PATH", help="versioned JSON with explicit train and holdout case ids")
+    ev.add_argument("--region", default="atlanta")
+    ev.add_argument("--format", choices=["text", "json"], default="text")
+
     dt = sub.add_parser("data", help="road data management")
     dsub = dt.add_subparsers(dest="data_cmd", required=True)
     db = dsub.add_parser("build", help="download (if needed) and build a region's road graph")
@@ -122,6 +128,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "calibrate":
             from .calibrate import calibrate
             calibrate(args.cases or None, save=not args.dry_run)
+            return 0
+
+        if args.cmd == "evaluate":
+            from .holdout import evaluate, format_evaluation, load_split
+            # With --format json, stdout carries only the JSON document; fit progress goes to stderr.
+            log = (lambda *a: print(*a, file=sys.stderr)) if args.format == "json" else print
+            ev = evaluate(load_split(args.split), region=args.region, log=log)
+            print(json.dumps(ev.to_dict(), indent=2) if args.format == "json" else format_evaluation(ev))
             return 0
 
         if args.cmd == "data":

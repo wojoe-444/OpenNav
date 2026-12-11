@@ -48,7 +48,8 @@ def collect(engine: Engine, case_ids: list[str] | None = None, log=print) -> lis
     out = []
     g, router = engine.graph, engine.router
     router._weights(None, False)
-    for cid in case_ids or list_cases():
+    # None means every case; an explicit (even empty) selection is never widened to all cases.
+    for cid in (list_cases() if case_ids is None else case_ids):
         try:
             found = latest_truth(Case.load(cid), GoogleRoutesProvider())
         except UnusableTruthError as e:

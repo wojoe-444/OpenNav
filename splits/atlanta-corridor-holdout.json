@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "description": "Example corridor holdout: decatur-lenox (both directions, 08:00 and 17:30) is kept out of fitting; the other corridors and the pilot case train.",
+  "train": [
+    "capitol-to-ponce-wed-0800",
+    "capitol-to-ponce-wed-1730",
+    "ponce-to-capitol-wed-0800",
+    "ponce-to-capitol-wed-1730",
+    "marietta-to-downtown-wed-0800",
+    "marietta-to-downtown-wed-1730",
+    "downtown-to-marietta-wed-0800",
+    "downtown-to-marietta-wed-1730",
+    "smyrna-to-atl"
+  ],
+  "holdout": [
+    "decatur-to-lenox-wed-0800",
+    "decatur-to-lenox-wed-1730",
+    "lenox-to-decatur-wed-0800",
+    "lenox-to-decatur-wed-1730"
+  ]
+}
