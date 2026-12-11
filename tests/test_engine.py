@@ -5,6 +5,7 @@ import struct
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -12,7 +13,7 @@ import pytest
 from opennav.engine.graph import F_RESTRICTED, build_graph, car_access
 from opennav.engine.guidance import abbreviate, ref_direction
 from opennav.engine.profile import CostModel, Params
-from opennav.engine.search import Router
+from opennav.engine.search import Path, Router, traversed_fractions
 from opennav.models import Route, RouteRequest, RouteResult, Step
 from opennav.providers.opennav_local import OpenNavProvider
 from opennav.scoring import coverage, norm_road, score, summary_score
@@ -146,3 +147,78 @@ def test_scoring_identical_and_different():
     assert score(swapped, truth).metrics["ranking"] < 0.5
     assert norm_road("Hillsdale Parkway Southeast") == "hillsdale pkwy"
     assert summary_score("I-75 S and I-85 S", "I-75 S and I-85 S") == 1.0
+
+
+# ---- traversed fractions on the first/last edge (issue #5)
+class _Model:
+    """Just enough of CostModel for Router.path_times / path_free_times."""
+
+    def __init__(self, free_time, turn_s=0.0):
+        self.free_time = free_time
+        self.turn_s = turn_s
+
+    def turn_costs(self, e_in, e_out, routing=True):
+        return np.full(len(e_in), self.turn_s)
+
+
+def _stub_router(free, traffic, turn_s=0.0):
+    r = Router.__new__(Router)  # skip graph indexing: only the per-edge arrays matter here
+    r.model = _Model(np.array(free, dtype=float), turn_s)
+    r.edge_time = np.array(traffic, dtype=float)
+    return r
+
+
+def test_traversed_fractions_helper():
+    assert traversed_fractions(1, 0.25, 0.75) == pytest.approx([0.5])
+    assert traversed_fractions(1, 0.0, 1.0) == pytest.approx([1.0])
+    assert traversed_fractions(2, 0.25, 0.75) == pytest.approx([0.75, 0.75])
+    assert traversed_fractions(4, 0.1, 0.6) == pytest.approx([0.9, 1.0, 1.0, 0.6])
+
+
+def test_single_edge_scaled_once_for_time():
+    # 1,000 m edge: 100 s free flow, 140 s with traffic; the trip drives its middle half.
+    r = _stub_router(free=[100.0], traffic=[140.0])
+    p = Path(edges=[0], cost=0.0, start_frac=0.25, end_frac=0.75)
+    times, turns = r.path_times(p)
+    assert times == pytest.approx([70.0])  # was 52.5 s (140 * 0.75 * 0.5)
+    assert turns == pytest.approx([0.0])
+    assert r.path_free_times(p) == pytest.approx([50.0])  # was 37.5 s
+    assert r.edge_time[0] == 140.0 and r.model.free_time[0] == 100.0  # arrays not mutated
+
+
+def test_multi_edge_times_keep_turn_delay_unscaled():
+    r = _stub_router(free=[100.0, 200.0, 300.0], traffic=[140.0, 220.0, 360.0], turn_s=5.0)
+    free0, traffic0 = r.model.free_time.copy(), r.edge_time.copy()
+    p = Path(edges=[0, 1, 2], cost=0.0, start_frac=0.25, end_frac=0.5)
+    times, turns = r.path_times(p)
+    assert times == pytest.approx([140 * 0.75, 220.0, 360 * 0.5])
+    assert turns == pytest.approx([0.0, 5.0, 5.0])  # real turn delay, not scaled by the partial edges
+    assert r.path_free_times(p) == pytest.approx([75.0, 200.0, 150.0])
+    assert (r.model.free_time == free0).all() and (r.edge_time == traffic0).all()
+
+
+def test_single_edge_route_reports_half_the_edge(engine):
+    """End to end: a trip over the middle half of one edge reports half its length and time."""
+    g, model, router = engine
+
+    class Eng:
+        pass
+
+    eng = Eng()
+    eng.graph, eng.model, eng.router = g, model, router
+    # 0.25 -> 0.75 of the one-way Third Avenue edge (C -> F), which runs south along lon = 2S
+    o, d = (S * 0.75, 2 * S), (S * 0.25, 2 * S)
+    s, t = router.snap(*o), router.snap(*d)
+    cf = [e for e in range(g.n_edges) if g.seg_ids[g.seg_idx[e]] == "CF"][0]
+    fs, ft = dict(s.edges)[cf], dict(t.edges)[cf]
+    assert (ft - fs) == pytest.approx(0.5, abs=0.02)
+
+    edge_m = float(g.length_m[cf])
+    res = OpenNavProvider(traffic_model=False, alternatives=0).route_points(
+        eng, RouteRequest("x", "y"), o, d)
+    best = res.best
+    assert best.distance_m == pytest.approx((ft - fs) * edge_m, rel=1e-6)
+    assert best.duration_s == pytest.approx((ft - fs) * model.free_time[cf], rel=1e-6)
+    assert best.static_duration_s == pytest.approx(best.duration_s)
+    assert sum(st.distance_m for st in best.steps) == pytest.approx(best.distance_m, rel=1e-6)
+    assert sum(st.duration_s for st in best.steps) == pytest.approx(best.duration_s, rel=1e-6)
