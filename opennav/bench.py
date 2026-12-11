@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from .cases import Case, data_dir, latest_truth, list_cases
+from .cases import Case, UnusableTruthError, data_dir, latest_truth, list_cases
 from .models import RouteRequest
 from .providers import GoogleRoutesProvider, OpenNavProvider
 from .scoring import Score, format_score, score
@@ -46,7 +46,11 @@ def run_all(case_ids: list[str] | None = None, verbose: bool = False, own_geocod
     results = []
     for cid in case_ids or list_cases():
         case = Case.load(cid)
-        r = run_case(case, provider, own_geocoder)
+        try:
+            r = run_case(case, provider, own_geocoder)
+        except UnusableTruthError as e:
+            out(f"{cid}: skipped ({e})")
+            continue
         if r is None:
             out(f"{cid}: skipped (no stored Google response; run `opennav case run {cid}` once)")
             continue

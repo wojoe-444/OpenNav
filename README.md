@@ -79,6 +79,12 @@ route ranking. Reports go to `<data dir>/reports/`. To add a test case, add
 `cases/<id>.json` and run `opennav case run <id>` once to store Google's answer
 locally.
 
+A stored response is replayed at the time it was requested for, not at the
+replayer's clock: its explicit departure if it has one, otherwise (a "now" trip)
+its `fetched_at` UTC timestamp converted to the case timezone. Legacy records with
+neither are skipped with a message naming the file (use `--refresh` to refetch);
+stored files are never modified.
+
 Geocoding: the scorer uses Google's resolved endpoints so routing is measured
 on its own. `opennav/geocode.py` covers addresses present in Overture's
 address points (City of Atlanta yes, most of Cobb County not yet).

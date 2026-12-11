@@ -22,7 +22,7 @@ import numpy as np
 from scipy.optimize import lsq_linear, minimize
 from scipy.spatial import cKDTree
 
-from .cases import Case, latest_truth, list_cases
+from .cases import Case, UnusableTruthError, latest_truth, list_cases
 from .engine import Engine
 from .engine.matching import match_polyline
 from .engine.profile import CostModel, Params
@@ -48,7 +48,11 @@ def collect(engine: Engine, case_ids: list[str] | None = None, log=print) -> lis
     g, router = engine.graph, engine.router
     router._weights(None, False)
     for cid in case_ids or list_cases():
-        found = latest_truth(Case.load(cid), GoogleRoutesProvider())
+        try:
+            found = latest_truth(Case.load(cid), GoogleRoutesProvider())
+        except UnusableTruthError as e:
+            log(f"skipped {cid}: {e}")
+            continue
         if not found:
             continue
         truth = found[0]
