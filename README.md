@@ -79,6 +79,12 @@ route ranking. Reports go to `<data dir>/reports/`. To add a test case, add
 `cases/<id>.json` and run `opennav case run <id>` once to store Google's answer
 locally.
 
+A stored response is replayed at the time it was requested for, not at the
+replayer's clock: its explicit departure if it has one, otherwise (a "now" trip)
+its `fetched_at` UTC timestamp converted to the case timezone. Legacy records with
+neither are skipped with a message naming the file (use `--refresh` to refetch);
+stored files are never modified.
+
 Alternates are matched **one-to-one**: Google's routes are paired with ours by a
 deterministic maximum-total-overlap assignment (pairs under 0.5 overlap are not
 eligible, rows may stay unmatched; exact ties go to the lower index). A modeled
