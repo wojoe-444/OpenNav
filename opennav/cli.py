@@ -1,6 +1,7 @@
 """Command line entry point.
 
   opennav route "ORIGIN" "DESTINATION" --depart "wed 08:00" [--provider google|osrm]
+  opennav sweep "ORIGIN" "DESTINATION" --start "wed 07:00" --count 5 --interval-min 15 [--tz ZONE]
   opennav case run smyrna-to-atl [--refresh] [--json out.json] [--geojson out.geojson] [--map out.html]
   opennav case list
   opennav score [CASE ...] [-v]          compare our engine with stored Google responses
@@ -63,6 +64,15 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--no-alternatives", action="store_true")
     _add_output_args(r)
 
+    sw = sub.add_parser("sweep", help="compare departure times with OpenNav's local model (modeled, no API calls)")
+    sw.add_argument("origin")
+    sw.add_argument("destination")
+    sw.add_argument("--start", required=True, help='first departure, e.g. "wed 07:00" ("now" is not accepted)')
+    sw.add_argument("--count", type=int, default=5, help="number of departures, 1-96 (default 5)")
+    sw.add_argument("--interval-min", type=float, default=15, help="minutes between departures, > 0 (default 15)")
+    sw.add_argument("--tz", default="America/New_York")
+    sw.add_argument("--format", choices=["text", "json"], default="text")
+
     c = sub.add_parser("case", help="named test cases with stored ground truth")
     csub = c.add_subparsers(dest="case_cmd", required=True)
     csub.add_parser("list")
@@ -109,6 +119,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "serve":
             from .viewer.server import serve
             serve(args.host, args.port, open_browser=not args.no_browser, warm=args.warm)
+            return 0
+
+        if args.cmd == "sweep":
+            from .providers import OpenNavProvider
+            from .sweep import run_sweep, to_text
+            sw = run_sweep(OpenNavProvider(), args.origin, args.destination, args.start,
+                           args.count, args.interval_min, args.tz)
+            print(json.dumps(sw.to_dict(), indent=2) if args.format == "json" else to_text(sw))
             return 0
 
         if args.cmd == "score":
