@@ -114,7 +114,7 @@ class OpenNavProvider(RoutingProvider):
                 steps=steps, geometry=geom,
             )
             if factor is not None:
-                r.congestion = _congestion(g, p.edges, factor, guide, runs)
+                r.congestion = _congestion(p.edges, lengths, factor, runs)
             routes.append(r)
             run_lists.append(shares)
         order = sorted(range(len(routes)), key=lambda i: routes[i].duration_s)
@@ -131,22 +131,36 @@ class OpenNavProvider(RoutingProvider):
         return traffic.annotate(result)
 
 
-def _congestion(g, edges, factor, guide, runs) -> list[CongestedSegment]:
-    out = []
-    road_of = {}
+def _congestion(edges, lengths, factor, runs) -> list[CongestedSegment]:
+    """Contiguous slow/jam stretches along the route, in traveled meters.
+
+    ``lengths[i]`` is the clipped length actually driven on ``edges[i]`` (partial first/last
+    edges, repeated edges counted per traversal). Roads come from the step runs by position,
+    since the same edge can appear twice with different roads. A normal-speed edge ends the
+    current stretch; stretches merge only when road and severity agree, then the 400 m
+    minimum applies to the merged total."""
+    road_at: list[str | None] = []
     for r in runs:
-        for e in r.edges:
-            road_of[e] = r.label or None
-    for e in edges:
+        road_at += [r.label or None] * len(r.edges)
+    if len(road_at) != len(edges):  # runs always partition the route; stay safe if that ever changes
+        road_at = [None] * len(edges)
+    out: list[CongestedSegment] = []
+    cur: CongestedSegment | None = None
+    for i, e in enumerate(edges):
+        m = float(lengths[i])
+        if m <= 0:
+            continue
         f = factor[e]
         level = "TRAFFIC_JAM" if f >= 1.8 else ("SLOW" if f >= 1.3 else None)
         if level is None:
+            cur = None
             continue
-        road = road_of.get(e)
-        if out and out[-1].road == road and out[-1].level == level:
-            out[-1].distance_m += float(g.length_m[e])
+        road = road_at[i]
+        if cur is not None and cur.road == road and cur.level == level:
+            cur.distance_m += m
         else:
-            out.append(CongestedSegment(road=road, level=level, distance_m=float(g.length_m[e])))
+            cur = CongestedSegment(road=road, level=level, distance_m=m)
+            out.append(cur)
     return [c for c in out if c.distance_m >= 400]
 
 
