@@ -12,8 +12,11 @@ average scaled to 0-100. Metrics are chosen to reflect what a user sees:
   steps           sequence similarity of the roads named in the step list,
                   blended with maneuver agreement and step-count ratio
   warnings        Jaccard of route warnings (highway, restricted roads)
-  alternates      for every Google route, best overlap with any of our routes
+  alternates      Google's routes matched one-to-one to ours (maximum total overlap,
+                  pairs under MATCH_MIN_OVERLAP are not eligible); unmatched Google
+                  routes score 0, so one modeled route can't cover several of them
   ranking         did we pick the same route as best, and order alternates alike
+                  (computed from the one-to-one matches)
 
 Adding a case = adding cases/<id>.json and storing one Google response for it.
 """
@@ -25,6 +28,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
 from .models import Route, RouteResult
@@ -40,6 +44,10 @@ WEIGHTS = {
     "alternates": 10,
     "ranking": 5,
 }
+
+
+# A modeled route can stand in for an official one only if they share at least this much path.
+MATCH_MIN_OVERLAP = 0.5
 
 
 def _xy(points: list[tuple[float, float]]) -> np.ndarray:
@@ -179,11 +187,15 @@ def jaccard(a: list[str], b: list[str]) -> float:
 @dataclass
 class RouteMatch:
     truth_index: int
-    ours_index: int | None
-    overlap: float
+    ours_index: int | None  # modeled route assigned to this official route; None = unmatched
+    overlap: float  # credit: overlap with the assigned route, 0 when unmatched
     duration_err: float | None
     truth_summary: str
-    ours_summary: str | None
+    ours_summary: str | None  # of the assigned route
+    # Diagnostics, independent of the assignment: the modeled route that overlaps this
+    # official route most (even if another official route claimed it) and by how much.
+    best_overlap: float = 0.0
+    best_index: int | None = None
 
 
 @dataclass
@@ -199,6 +211,27 @@ class Score:
                 "matches": [m.__dict__ for m in self.matches]}
 
 
+def match_routes(ov: np.ndarray, min_overlap: float = MATCH_MIN_OVERLAP) -> dict[int, int]:
+    """One-to-one assignment {truth index: ours index} maximising total overlap.
+
+    `ov[t, o]` is the overlap of official route t with modeled route o. Only pairs
+    with overlap >= `min_overlap` are eligible and rows may stay unmatched. Exact
+    ties resolve deterministically: toward pairs on the diagonal (same rank), then
+    lower indices, so identical routes pair up in order.
+    """
+    nt, no = ov.shape
+    if not nt or not no:
+        return {}
+    eligible = ov >= min_overlap
+    ti, oi = np.indices((nt, no))
+    tie = np.abs(ti - oi) * (no + 1) + oi  # smaller is preferred
+    scale = int(tie.max()) * min(nt, no) + 1  # beats any sum of tie-break terms
+    w = np.rint(ov * 1e9).astype(np.int64) * scale - tie
+    w = np.where(eligible, w, 0)
+    rows, cols = linear_sum_assignment(w, maximize=True)
+    return {int(r): int(c) for r, c in zip(rows, cols) if eligible[r, c]}
+
+
 def score(ours: RouteResult, truth: RouteResult) -> Score:
     ob, tb = ours.best, truth.best
     m: dict[str, float] = {}
@@ -211,15 +244,20 @@ def score(ours: RouteResult, truth: RouteResult) -> Score:
     m.update(steps_score(ob, tb))
     m["warnings"] = jaccard(ob.warnings, tb.warnings)
 
-    # match every truth route to our most-overlapping route
+    # match official routes to ours one-to-one, so one modeled route earns credit once
+    ov = np.array([[overlap(o, t) for o in ours.routes] for t in truth.routes]).reshape(
+        len(truth.routes), len(ours.routes))
+    assigned = match_routes(ov)
     matches = []
-    ov = np.array([[overlap(o, t) for o in ours.routes] for t in truth.routes])
     for ti, t in enumerate(truth.routes):
-        oi = int(np.argmax(ov[ti])) if len(ours.routes) else None
+        oi = assigned.get(ti)
         o = ours.routes[oi] if oi is not None else None
-        matches.append(RouteMatch(ti, oi if o and ov[ti, oi] >= 0.5 else None, float(ov[ti, oi]) if o else 0.0,
-                                  (o.duration_s - t.duration_s) / t.duration_s if o else None,
-                                  t.summary, o.summary if o else None))
+        bi = int(np.argmax(ov[ti])) if ov.shape[1] else None
+        matches.append(RouteMatch(
+            ti, oi, float(ov[ti, oi]) if oi is not None else 0.0,
+            (o.duration_s - t.duration_s) / t.duration_s if o else None,
+            t.summary, o.summary if o else None,
+            best_overlap=float(ov[ti, bi]) if bi is not None else 0.0, best_index=bi))
     m["alternates"] = float(np.mean([x.overlap for x in matches])) if matches else 0.0
     # ranking: best-route agreement plus order agreement of matched routes
     same_best = 1.0 if matches and matches[0].ours_index == 0 else 0.0
@@ -251,7 +289,7 @@ def format_score(case_id: str, s: Score) -> str:
     for mt in s.matches:
         tag = "best" if mt.truth_index == 0 else f"alt {mt.truth_index}"
         if mt.ours_index is None:
-            lines.append(f"  google {tag} ({mt.truth_summary}): not found (best overlap {mt.overlap:.0%})")
+            lines.append(f"  google {tag} ({mt.truth_summary}): not found (best overlap {mt.best_overlap:.0%})")
         else:
             otag = "best" if mt.ours_index == 0 else f"alt {mt.ours_index}"
             lines.append(f"  google {tag} ({mt.truth_summary}) -> ours {otag} ({mt.ours_summary}), "

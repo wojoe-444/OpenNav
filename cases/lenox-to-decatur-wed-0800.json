@@ -1,0 +1,8 @@
+{
+  "id": "lenox-to-decatur-wed-0800",
+  "origin": "33.84513,-84.35827",
+  "destination": "33.77494,-84.29604",
+  "departure": "wed 08:00",
+  "timezone": "America/New_York",
+  "notes": "Atlanta benchmark corridor 'decatur-lenox' (reverse direction, wed 08:00 America/New_York). Cross-town trip (roughly 6 mi straight-line) between two inner suburbs, tangential rather than radial to downtown. Endpoints are public landmarks (Lenox Square area (Lenox Rd NE) -> Decatur Square (East Court Square)); coordinates are drivable-road points snapped via OpenStreetMap (OSRM public nearest service). No observed values: none have been measured for this case."
+}
