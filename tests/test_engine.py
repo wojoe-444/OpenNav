@@ -13,7 +13,7 @@ import pytest
 from opennav.engine.graph import F_RESTRICTED, build_graph, car_access
 from opennav.engine.guidance import abbreviate, ref_direction
 from opennav.engine.profile import CostModel, Params
-from opennav.engine.search import Path, Router, traversed_fractions
+from opennav.engine.search import Path, Router, Snap, traversed_fractions
 from opennav.models import Route, RouteRequest, RouteResult, Step
 from opennav.providers.opennav_local import OpenNavProvider
 from opennav.scoring import coverage, format_score, match_routes, norm_road, score, summary_score
@@ -323,3 +323,112 @@ def test_single_edge_route_reports_half_the_edge(engine):
     assert best.static_duration_s == pytest.approx(best.duration_s)
     assert sum(st.distance_m for st in best.steps) == pytest.approx(best.distance_m, rel=1e-6)
     assert sum(st.duration_s for st in best.steps) == pytest.approx(best.duration_s, rel=1e-6)
+
+
+# ---- no backwards shortcuts on the same directed edge (issue #6)
+ONEWAY = [{"access_type": "denied", "when": {"heading": "backward"}, "between": None}]
+
+
+def _router(tmp_path, rows, banned=()):
+    path = tmp_path / "segments.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    g = build_graph(path, log=lambda *_: None)
+    g.banned = set(g.banned) | set(banned)
+    return g, Router(g, CostModel(g, Params()))
+
+
+def _edges(g, seg_id):
+    return [e for e in range(g.n_edges) if g.seg_ids[g.seg_idx[e]] == seg_id]
+
+
+def _snap(*edges):
+    return Snap(lat=0.0, lon=0.0, dist_m=0.0, edges=[(int(e), float(f)) for e, f in edges])
+
+
+def _two_way(tmp_path):
+    rows = [seg("AB", [(0, 0), (S, 0)], [("A", 0), ("B", 1)], name="Oak Lane"),
+            seg("BC", [(S, 0), (2 * S, 0)], [("B", 0), ("C", 1)], name="Oak Lane")]
+    g, router = _router(tmp_path, rows)
+    fwd, rev = (sorted(_edges(g, "AB"), key=lambda e: not g.forward[e]))
+    assert g.forward[fwd] and not g.forward[rev]
+    return g, router, fwd, rev
+
+
+def test_destination_behind_origin_takes_reverse_edge_not_a_negative_shortcut(tmp_path):
+    g, router, fwd, rev = _two_way(tmp_path)
+    # origin at 0.8 along the road, destination at 0.2 (same place seen from the reverse edge)
+    src = _snap((fwd, 0.8), (rev, 0.2))
+    dst = _snap((fwd, 0.2), (rev, 0.8))
+    paths = router.search(src, dst, None, traffic=False, alternatives=2)
+    best = paths[0]
+    assert best.edges == [rev] and (best.start_frac, best.end_frac) == (0.2, 0.8)
+    assert best.cost == pytest.approx(0.6 * router.edge_time[rev])
+    assert best.cost > 0
+    for p in paths:  # no alternative reintroduces the backwards shortcut
+        assert p.edges != [fwd] and p.cost >= best.cost - 1e-9
+        assert not (len(p.edges) == 1 and p.end_frac < p.start_frac)
+
+
+def test_destination_ahead_of_origin_takes_forward_edge(tmp_path):
+    g, router, fwd, rev = _two_way(tmp_path)
+    src = _snap((fwd, 0.2), (rev, 0.8))
+    dst = _snap((fwd, 0.8), (rev, 0.2))
+    paths = router.search(src, dst, None, traffic=False, alternatives=2)
+    assert paths[0].edges == [fwd] and (paths[0].start_frac, paths[0].end_frac) == (0.2, 0.8)
+    assert paths[0].cost == pytest.approx(0.6 * router.edge_time[fwd])
+    assert all(p.edges != [rev] for p in paths)
+
+
+def test_backwards_choice_is_also_enforced_with_matching_override(tmp_path):
+    g, router, fwd, rev = _two_way(tmp_path)
+    router._weights(None, False)
+    override = (router.edge_time.copy(), router.arc_w.copy())
+    src = _snap((fwd, 0.8), (rev, 0.2))
+    dst = _snap((fwd, 0.2), (rev, 0.8))
+    best = router.search(src, dst, None, alternatives=0, override=override)[0]
+    assert best.edges == [rev] and best.cost == pytest.approx(0.6 * override[0][rev])
+
+
+def test_one_way_dead_end_backwards_has_no_route(tmp_path):
+    rows = [seg("IN", [(-S, 0), (0, 0)], [("Z", 0), ("A", 1)], access=ONEWAY),
+            seg("AB", [(0, 0), (S, 0)], [("A", 0), ("B", 1)], access=ONEWAY)]
+    g, router = _router(tmp_path, rows)
+    (ab,) = _edges(g, "AB")
+    with pytest.raises(ValueError, match="no route found"):
+        router.search(_snap((ab, 0.8)), _snap((ab, 0.2)), None, traffic=False)
+    # the forward trip on the same edge still works
+    p = router.search(_snap((ab, 0.2)), _snap((ab, 0.8)), None, traffic=False)[0]
+    assert p.edges == [ab] and p.cost == pytest.approx(0.6 * router.edge_time[ab])
+
+
+def _loop_rows():
+    P = {"A": (0, 0), "B": (S, 0), "C": (S / 2, S)}
+    return [seg("AB", [P["A"], P["B"]], [("A", 0), ("B", 1)], access=ONEWAY),
+            seg("BC", [P["B"], P["C"]], [("B", 0), ("C", 1)], access=ONEWAY),
+            seg("CA", [P["C"], P["A"]], [("C", 0), ("A", 1)], access=ONEWAY)]
+
+
+def test_one_way_loop_returns_through_the_starting_edge(tmp_path):
+    g, router = _router(tmp_path, _loop_rows())
+    (ab,), (bc,), (ca,) = _edges(g, "AB"), _edges(g, "BC"), _edges(g, "CA")
+    paths = router.search(_snap((ab, 0.8)), _snap((ab, 0.2)), None, traffic=False, alternatives=2)
+    best = paths[0]
+    assert best.edges == [ab, bc, ca, ab]
+    assert (best.start_frac, best.end_frac) == (0.8, 0.2)
+    # 20 % of AB to leave, the full BC and CA with their turns, then 20 % of AB to arrive
+    expected = 0.2 * router.edge_time[ab] + router._step_costs(best.edges).sum() - 0.8 * router.edge_time[ab]
+    assert best.cost == pytest.approx(expected)
+    assert best.cost > router.edge_time[bc] + router.edge_time[ca]
+    times, _ = router.path_times(best)
+    assert times == pytest.approx(router.edge_time[best.edges] * [0.2, 1, 1, 0.2])
+    assert len(paths) == 1  # no alternative can use the same edge twice
+
+
+def test_turn_restriction_still_blocks_the_loop_return(tmp_path):
+    g, router = _router(tmp_path, _loop_rows())
+    (ab,), (ca,) = _edges(g, "AB"), _edges(g, "CA")
+    router.g.banned = {(ca, ab)}
+    router._build_turns()
+    router._cache_key = None
+    with pytest.raises(ValueError, match="no route found"):
+        router.search(_snap((ab, 0.8)), _snap((ab, 0.2)), None, traffic=False)

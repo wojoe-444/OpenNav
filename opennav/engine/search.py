@@ -179,23 +179,35 @@ class Router:
         n = g.n_edges
         S, T = n, n + 1
         t = self.edge_time
-        rows = [self.t_in, np.full(len(src.edges), S), np.array([e for e, _ in dst.edges])]
-        cols = [self.t_out, np.array([e for e, _ in src.edges]), np.full(len(dst.edges), T)]
+        frac_s = dict(src.edges)
+        frac_t = dict(dst.edges)
+        # A destination edge that is also a start edge, with the destination behind the origin,
+        # cannot be finished straight from S: that would subtract an unused suffix and give a
+        # negative cost. Such an edge is only a legal finish after leaving it and coming back,
+        # so it gets a separate "arrival" copy (node n+2+i, reached through turns only).
+        back = [e for e, f in dst.edges if e in frac_s and f < frac_s[e]]
+        alias = {n + 2 + i: e for i, e in enumerate(back)}
+        direct = [(e, f) for e, f in dst.edges if e not in back]
         offset = float(max(t[e] for e, _ in dst.edges)) + 1.0
+        rows = [self.t_in, np.full(len(src.edges), S), np.array([e for e, _ in direct], dtype=np.int64)]
+        cols = [self.t_out, np.array([e for e, _ in src.edges]), np.full(len(direct), T)]
         wts = [w,
                np.array([(1 - f) * t[e] for e, f in src.edges]),
-               np.array([offset - (1 - f) * t[e] for e, f in dst.edges])]
+               np.array([offset - (1 - f) * t[e] for e, f in direct])]
+        for node, e in alias.items():
+            into = self.t_out == e
+            rows += [self.t_in[into], np.array([node])]
+            cols += [np.full(int(into.sum()), node), np.array([T])]
+            wts += [w[into], np.array([offset - (1 - frac_t[e]) * t[e]])]
         r = np.concatenate(rows)
         c = np.concatenate(cols)
         ww = np.maximum(np.concatenate(wts), 1e-6)  # scipy treats 0 as "no arc"
-        A = csr_matrix((ww, (r, c)), shape=(n + 2, n + 2))
+        A = csr_matrix((ww, (r, c)), shape=(n + 2 + len(alias),) * 2)
         df, pf = dijkstra(A, directed=True, indices=S, return_predecessors=True)
         if not np.isfinite(df[T]):
             raise ValueError("no route found between origin and destination")
         best_cost = df[T] - offset
-        best = self._trace(pf, S, T)
-        frac_s = dict(src.edges)
-        frac_t = dict(dst.edges)
+        best = self._trace(pf, S, T, alias)
         paths = [Path(best, best_cost, frac_s[best[0]], frac_t[best[-1]])]
         if alternatives <= 0:
             return paths
@@ -213,8 +225,8 @@ class Router:
             if covered[v]:
                 continue
             # via path: S..v forward, v..T backward
-            head = self._trace(pf, S, v)
-            tail = self._trace(pb, T, v)[::-1][1:]  # pb is a tree towards T on the transpose
+            head = self._trace(pf, S, v, alias)
+            tail = self._trace(pb, T, v, alias)[::-1][1:]  # pb is a tree towards T on the transpose
             p = head + tail
             covered[p] = True
             if not p or p[0] not in frac_s or p[-1] not in frac_t:
@@ -260,15 +272,16 @@ class Router:
         e_out = np.array(p[1:])
         return self.model.turn_costs(e_in, e_out, routing=True) + self.edge_time[e_out]
 
-    @staticmethod
-    def _trace(pred, s: int, t: int) -> list[int]:
+    def _trace(self, pred, s: int, t: int, alias: dict[int, int] | None = None) -> list[int]:
+        """Edges on the predecessor chain t -> s; virtual S/T dropped, arrival copies mapped to their edge."""
+        n = self.g.n_edges
+        alias = alias or {}
         out = []
         v = t
         while v != s and v >= 0:
             out.append(int(v))
             v = pred[v]
-        out = out[::-1]
-        return [e for e in out if e < len(pred) - 2]
+        return [alias.get(e, e) for e in out[::-1] if e < n or e in alias]
 
     # ---- reporting
     def path_times(self, p: Path) -> tuple[np.ndarray, np.ndarray]:
