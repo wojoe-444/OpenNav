@@ -13,6 +13,7 @@ longer than the best, share little with it, and are locally optimal.
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -90,6 +91,19 @@ class Router:
         self._build_turns()
         self._build_snap_index()
         self._cache_key = None
+
+    def with_model(self, model: CostModel) -> "Router":
+        """A router for the same graph under another cost model.
+
+        Shares the model-independent structure (turn arcs `t_in`/`t_out`, snap index; read-only)
+        and owns everything the model determines: `model`, `turn_route` and the per-query
+        weight cache."""
+        r = copy.copy(self)
+        r.model = model
+        r.turn_route = model.turn_costs(r.t_in, r.t_out, routing=True)
+        r._cache_key = None
+        r.edge_time = r.arc_w = None
+        return r
 
     # ---- static structure
     def _build_turns(self) -> None:

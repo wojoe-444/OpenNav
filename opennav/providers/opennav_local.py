@@ -64,12 +64,8 @@ class OpenNavProvider(RoutingProvider):
         from ..data.regions import region_for
         from ..engine import Engine
         eng = Engine.load(self.region or region_for(points))
-        if self.params is not None and eng.model.p is not self.params:
-            eng.model.p = self.params
-            eng.model.recompute()
-            eng.router.turn_route = eng.model.turn_costs(eng.router.t_in, eng.router.t_out, routing=True)
-            eng.router._cache_key = None
-        return eng
+        # Custom parameters get their own cached engine (never the shared default one).
+        return eng if self.params is None else eng.with_params(self.params)
 
     # ---- RoutingProvider
     def fetch_raw(self, request: RouteRequest) -> dict[str, Any]:
