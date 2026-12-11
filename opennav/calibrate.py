@@ -190,9 +190,9 @@ def fit_traffic(engine: Engine, routes: list[MatchedRoute], log=print) -> Params
 
 
 def calibrate(case_ids: list[str] | None = None, region: str = "atlanta", save: bool = True, log=print) -> Params:
-    engine = Engine.load(region)
-    engine.model.p = Params.load()
-    engine.model.recompute()
+    # Fit on a private fork: the shared per-region engine (and its params) must stay untouched,
+    # whether or not the result is saved.
+    engine = Engine.load(region).fork(Params.load())
     routes = collect(engine, case_ids, log=log)
     if not routes:
         raise ValueError("no ground truth to calibrate against")
