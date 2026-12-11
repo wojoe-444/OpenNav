@@ -69,6 +69,30 @@ ships in `opennav/viewer/static/`. The source is the React app in `web/`
 [MonoRail](https://github.com/wojoe-444/MonoRail) and adding a view is a new
 module or panel.
 
+### Departure sweep: `opennav sweep`
+
+Compare when to leave using only OpenNav's own predictions (no provider calls):
+
+```bash
+opennav sweep "33.8976,-84.4945" "33.6392,-84.4430" --start "wed 07:00" --count 5 --interval-min 15 --tz America/New_York
+```
+
+```text
+Depart    Arrive    ETA     Delay   Via
+Wed 07:00 Wed 07:40 40 min  +15 min I-75 S        earliest arrival
+Wed 07:15 Wed 07:47 32 min  +7 min  I-75 S
+Wed 07:30 Wed 07:50 20 min  +2 min  Roswell Rd    shortest drive
+```
+
+(Illustrative output.) The start is required ("now" is rejected), spacing must be
+positive and the count 1-96; departures are spaced by real elapsed minutes (across
+midnight and daylight-saving changes) and shown in `--tz`. Endpoints are resolved and
+the engine loaded once, then each departure is routed independently. Delay is versus
+free flow. The earliest arrival and the shortest drive are marked separately (leaving
+later can mean a shorter drive but a later arrival); tied samples are all marked.
+`--format json` gives the same table. **These are modeled predictions from OpenNav's
+traffic model, not live or observed traffic.**
+
 ### Scoring against ground truth
 
 `opennav score` runs our engine on every case that has a stored Google response

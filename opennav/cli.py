@@ -5,6 +5,7 @@
   opennav case list
   opennav score [CASE ...] [-v]          compare our engine with stored Google responses
   opennav score-diff BEFORE AFTER        compare two score reports, worst regressions first
+  opennav sweep ORIGIN DEST --start "wed 07:00" [--count 5] [--interval-min 15]   modeled departure sweep
   opennav data build [--region atlanta]  download OSM road data (Overture) and build the graph
   opennav serve [--port 8765]            local web app: official vs modeled routes, for visual review
 """
@@ -81,6 +82,15 @@ def main(argv: list[str] | None = None) -> int:
     sd.add_argument("after", help="newer report")
     sd.add_argument("--format", choices=["text", "json"], default="text")
 
+    sw = sub.add_parser("sweep", help="modeled departure-time sweep with the local engine")
+    sw.add_argument("origin")
+    sw.add_argument("destination")
+    sw.add_argument("--start", required=True, help='first departure, e.g. "wed 07:00" or "2026-11-18T07:00" (not "now")')
+    sw.add_argument("--count", type=int, default=5, help="number of departures, 1-96 (default 5)")
+    sw.add_argument("--interval-min", type=float, default=15, help="minutes between departures (default 15)")
+    sw.add_argument("--tz", default="America/New_York")
+    sw.add_argument("--format", choices=["text", "json"], default="text")
+
     cal = sub.add_parser("calibrate", help="fit speeds, delays and traffic to stored ground truth")
     cal.add_argument("cases", nargs="*")
     cal.add_argument("--dry-run", action="store_true", help="do not write opennav/engine/params.json")
@@ -117,6 +127,14 @@ def main(argv: list[str] | None = None) -> int:
             d = diff_files(args.before, args.after)
             print(json.dumps(d.to_dict(), indent=2) if args.format == "json"
                   else format_diff(d, Path(args.before).name, Path(args.after).name))
+            return 0
+
+        if args.cmd == "sweep":
+            from .providers import OpenNavProvider
+            from .sweep import format_sweep, run_sweep
+            start = parse_departure(args.start, args.tz)
+            res = run_sweep(OpenNavProvider(), args.origin, args.destination, start, args.count, args.interval_min)
+            print(json.dumps(res.to_dict(), indent=2) if args.format == "json" else format_sweep(res))
             return 0
 
         if args.cmd == "calibrate":
