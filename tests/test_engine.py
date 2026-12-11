@@ -16,7 +16,7 @@ from opennav.engine.profile import CostModel, Params
 from opennav.engine.search import Path, Router, Snap, traversed_fractions
 from opennav.models import Route, RouteRequest, RouteResult, Step
 from opennav.providers.opennav_local import OpenNavProvider
-from opennav.scoring import coverage, norm_road, score, summary_score
+from opennav.scoring import coverage, format_score, match_routes, norm_road, score, summary_score
 
 
 def wkb(coords):
@@ -148,6 +148,107 @@ def test_scoring_identical_and_different():
     assert norm_road("Hillsdale Parkway Southeast") == "hillsdale pkwy"
     assert summary_score("I-75 S and I-85 S", "I-75 S and I-85 S") == 1.0
 
+
+# --- one-to-one alternate matching -------------------------------------------------
+
+def _north(n=50, lon=-84.0):
+    return [(33.0 + i * 0.001, lon) for i in range(n)]
+
+
+def _east(n=50, lat=33.0):
+    return [(lat, -84.0 + i * 0.001) for i in range(n)]
+
+
+def _result(provider, *routes):
+    return RouteResult(RouteRequest("o", "d"), provider, list(routes))
+
+
+def test_match_routes_beats_greedy():
+    # Greedy (by best pair, or per-row argmax) hands o0 to t0 and strands t1;
+    # the maximum-total assignment is t0->o1, t1->o0.
+    ov = np.array([[0.90, 0.80],
+                   [0.85, 0.10]])
+    assert match_routes(ov) == {0: 1, 1: 0}
+
+
+def test_match_routes_threshold_and_unmatched_rows():
+    ov = np.array([[0.49, 0.20],
+                   [0.50, 0.30],
+                   [0.10, 0.10]])
+    assert match_routes(ov) == {1: 0}  # 0.50 is eligible, 0.49 is not
+    assert match_routes(np.zeros((2, 0))) == {}
+    assert match_routes(np.zeros((0, 2))) == {}
+
+
+def test_match_routes_exact_ties_are_deterministic():
+    ov = np.ones((2, 2))
+    assert match_routes(ov) == {0: 0, 1: 1}
+    assert match_routes(np.ones((2, 1))) == {0: 0}  # one route, two identical rows: lower index wins
+    assert match_routes(np.ones((1, 2))) == {0: 0}
+    assert match_routes(np.ones((3, 3))) == {0: 0, 1: 1, 2: 2}
+
+
+def test_two_official_routes_one_modeled_route_gets_credit_once():
+    a = _north()
+    truth = _result("google", _route(a, 30, "I-285 W"), _route(list(a), 33, "I-285 W alt"))
+    ours = _result("opennav", _route(a, 30, "I-285 W"))
+    s = score(ours, truth)
+    assert [x.ours_index for x in s.matches] == [0, None]
+    assert s.matches[0].overlap == pytest.approx(1.0)
+    assert s.matches[1].overlap == 0.0 and s.matches[1].duration_err is None
+    assert s.matches[1].ours_summary is None
+    # diagnostics keep the best overlap even though the route was already claimed
+    assert s.matches[1].best_overlap == pytest.approx(1.0) and s.matches[1].best_index == 0
+    assert s.metrics["alternates"] == pytest.approx(0.5)
+    assert "not found (best overlap 100%)" in format_score("x", s)
+
+
+def test_missing_alternate_is_not_covered_by_the_best_route():
+    # The old independent argmax gave this a perfect alternates score.
+    a, b = _north(), _east()
+    truth = _result("google", _route(a, 30, "I-285 W"), _route(b, 33, "I-75 S"))
+    s = score(_result("opennav", _route(a, 30, "I-285 W")), truth)
+    assert s.metrics["alternates"] == pytest.approx(0.5)
+    assert s.matches[1].ours_index is None
+
+
+def test_identical_distinct_routes_keep_full_credit():
+    a, b = _north(), _east()
+    truth = _result("google", _route(a, 30, "I-285 W"), _route(b, 33, "I-75 S"), _route(list(a), 35, "I-285 W"))
+    ours = _result("opennav", _route(a, 30, "I-285 W"), _route(b, 33, "I-75 S"), _route(list(a), 35, "I-285 W"))
+    s = score(ours, truth)
+    assert [x.ours_index for x in s.matches] == [0, 1, 2]
+    assert s.metrics["alternates"] == pytest.approx(1.0)
+    assert s.metrics["ranking"] == pytest.approx(1.0)
+
+
+def test_swapped_rankings_use_the_unique_matches():
+    a, b = _north(), _east()
+    truth = _result("google", _route(a, 30, "A"), _route(b, 33, "B"))
+    s = score(_result("opennav", _route(b, 30, "B"), _route(a, 33, "A")), truth)
+    assert [x.ours_index for x in s.matches] == [1, 0]
+    assert s.metrics["alternates"] == pytest.approx(1.0)
+    assert s.metrics["ranking"] == 0.0  # best not first, matched order fully inverted
+
+
+def test_all_below_threshold_means_no_credit_but_diagnostics():
+    a, b = _north(), _east()
+    short = _north(15)  # covers ~30 % of a: overlap (F1) ~0.46, under the 0.5 threshold
+    truth = _result("google", _route(a, 30, "A"), _route(b, 33, "B"))
+    s = score(_result("opennav", _route(short, 30, "S"), _route(_east(50, lat=34.0), 33, "X")), truth)
+    assert all(x.ours_index is None and x.overlap == 0.0 for x in s.matches)
+    assert s.matches[0].best_index == 0 and 0.4 < s.matches[0].best_overlap < 0.5
+    assert s.metrics["alternates"] == 0.0
+    assert s.metrics["ranking"] == pytest.approx(0.3)  # no best match; no pairs to disagree
+    assert set(s.to_dict()["matches"][0]) >= {"truth_index", "ours_index", "overlap", "duration_err",
+                                              "truth_summary", "ours_summary"}
+
+
+def test_exact_tie_prefers_lower_truth_index():
+    a = _north()
+    truth = _result("google", _route(a, 30, "A"), _route(list(a), 31, "A2"))
+    s = score(_result("opennav", _route(a, 30, "A")), truth)
+    assert [x.ours_index for x in s.matches] == [0, None]
 
 # ---- traversed fractions on the first/last edge (issue #5)
 class _Model:
@@ -357,3 +458,142 @@ def test_loop_route_from_a_neighbouring_edge_into_the_start_edge(loop):
     paths = router.search(_snap((rp, 0.5), (pq_, 0.8)), _snap((pq_, 0.2)), None, traffic=False, alternatives=0)
     assert paths[0].edges == [rp, pq_] and (paths[0].start_frac, paths[0].end_frac) == (0.5, 0.2)
     _assert_valid(router, paths)
+
+# ---- route geometry is clipped at the snapped endpoints
+
+def _zigzag(x0, y0, n, dx, dy):
+    """n equal-length segments alternating up/down: vertex k sits exactly at fraction k/n."""
+    return [(x0 + k * dx, y0 + (dy if k % 2 else 0.0)) for k in range(n + 1)]
+
+
+def _lerp(coords, frac):
+    """(lat, lon) at a length fraction of an equal-segment (lon, lat) polyline."""
+    n = len(coords) - 1
+    i = min(int(frac * n), n - 1)
+    u = frac * n - i
+    (x0, y0), (x1, y1) = coords[i], coords[i + 1]
+    return y0 + u * (y1 - y0), x0 + u * (x1 - x0)
+
+
+def _chain(tmp_path):
+    """A -- curved -- B -- straight -- C -- curved -- D (two-way, residential)."""
+    one = _zigzag(0.0, 0.0, 5, 0.002, 0.001)                                  # A..B
+    two = [one[-1], (one[-1][0], 0.006)]                                      # B..C, due north
+    three = [two[-1]] + [(two[-1][0] + 0.003 * (k + 1), 0.006 + (0.002 if k % 2 == 0 else 0.0)) for k in range(4)]
+    rows = [
+        seg("ONE", one, [("A", 0), ("B", 1)], name="Curve Road"),
+        seg("TWO", two, [("B", 0), ("C", 1)], name="Mid Street"),
+        seg("THREE", three, [("C", 0), ("D", 1)], name="End Road"),
+    ]
+    path = tmp_path / "chain.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    g = build_graph(path, log=lambda *_: None)
+    model = CostModel(g, Params())
+    return g, model, Router(g, model), one, two, three
+
+
+def _metres(router, pts):
+    xy = np.asarray(pts, dtype=float) * np.asarray(router._k)
+    return float(np.hypot(*np.diff(xy, axis=0).T).sum())
+
+
+def _trip(tmp_path, o, d):
+    g, model, router, *shapes = _chain(tmp_path)
+
+    class Eng:
+        pass
+
+    eng = Eng()
+    eng.graph, eng.model, eng.router = g, model, router
+    res = OpenNavProvider(traffic_model=False, alternatives=0).route_points(eng, RouteRequest("x", "y"), o, d)
+    return g, router, res.best, shapes
+
+
+def _has(geom, vertex_lonlat, tol=1e-9):
+    lat, lon = vertex_lonlat[1], vertex_lonlat[0]
+    return any(abs(a - lat) < tol and abs(b - lon) < tol for a, b in geom)
+
+
+def test_clip_polyline_keeps_only_inner_vertices():
+    from opennav.engine.search import slice_polyline
+    geo = np.array([(0.0, 0.0), (1.0, 1.0), (0.0, 2.0), (1.0, 3.0), (0.0, 4.0)])
+    out = slice_polyline(geo, 0.125, 0.875, (1.0, 1.0))
+    assert out == pytest.approx(np.array([[0.5, 0.5], [1.0, 1.0], [0.0, 2.0], [1.0, 3.0], [0.5, 3.5]]))
+    inner = slice_polyline(geo, 0.25, 0.75, (1.0, 1.0))  # ends land exactly on vertices: no duplicates
+    assert inner == pytest.approx(np.array([[1.0, 1.0], [0.0, 2.0], [1.0, 3.0]]))
+    assert slice_polyline(geo, 0.0, 1.0, (1.0, 1.0)).tolist() == geo.tolist()  # no duplicate ends
+    assert slice_polyline(geo, 0.6, 0.4, (1.0, 1.0)).shape == (2, 2)  # degenerate: a point
+
+
+def test_single_curved_edge_clipped_25_to_75_and_reverse(tmp_path):
+    # Paths are built by hand: on a two-way edge the search can currently pick the reversed
+    # directed edge for a forward trip (issue #6), which is not what this test is about.
+    g, model, router, one, _, _ = _chain(tmp_path)
+    start, end = _lerp(one, 0.25), _lerp(one, 0.75)
+    s, t = router.snap(*start), router.snap(*end)
+    fwd, rev = (next(e for e in range(g.n_edges) if g.seg_ids[g.seg_idx[e]] == "ONE" and g.forward[e] == f)
+                for f in (True, False))
+
+    def clipped(e, a, b):
+        return router.path_geometry(Path([e], 0.0, dict(a.edges)[e], dict(b.edges)[e]), a, b)
+
+    forward = clipped(fwd, s, t)
+    # vertices at 0, .2, .8, 1 lie outside the trip; .4 and .6 lie inside
+    for k in (0, 1, 4, 5):
+        assert not _has(forward, one[k]), k
+    for k in (2, 3):
+        assert _has(forward, one[k]), k
+    assert len(forward) == 4  # snapped start, two bends, snapped end
+    assert forward[0] == pytest.approx(start, abs=1e-7) and forward[-1] == pytest.approx(end, abs=1e-7)
+    assert _metres(router, forward) == pytest.approx(0.5 * float(g.length_m[fwd]), rel=0.01)
+
+    backward = clipped(rev, t, s)  # the reverse trip drives the opposite directed edge
+    assert np.array(backward) == pytest.approx(np.array(forward[::-1]), abs=1e-7)
+    for k in (0, 1, 4, 5):
+        assert not _has(backward, one[k]), k
+    assert _metres(router, backward) == pytest.approx(0.5 * float(g.length_m[rev]), rel=0.01)
+
+
+def test_multi_edge_trip_clips_first_and_last_only(tmp_path):
+    one = _zigzag(0.0, 0.0, 5, 0.002, 0.001)
+    o = _lerp(one, 0.25)
+    three = [(0.01, 0.006)] + [(0.01 + 0.003 * (k + 1), 0.006 + (0.002 if k % 2 == 0 else 0.0)) for k in range(4)]
+    d = _lerp(three, 0.6)
+    g, router, best, (one_, two, three_) = _trip(tmp_path, o, d)
+    geom = best.geometry
+    assert one_ == one and three_ == three
+    # first edge: only the bends after 25%; last edge: only the bends before 60%
+    for k in (0, 1):
+        assert not _has(geom, one[k]), k
+    for k in (2, 3, 4, 5):
+        assert _has(geom, one[k]), k
+    assert _has(geom, two[1])  # interior edge kept whole, including both junctions
+    for k in (0, 1, 2):
+        assert _has(geom, three[k]), k
+    for k in (3, 4):
+        assert not _has(geom, three[k]), k
+    assert geom[0] == pytest.approx(o, abs=1e-7) and geom[-1] == pytest.approx(d, abs=1e-7)
+    # no repeated joins at B or C
+    assert all(a != b for a, b in zip(geom, geom[1:]))
+    # drawn length agrees with the traversed length the route reports
+    assert _metres(router, geom) == pytest.approx(best.distance_m, rel=0.01)
+
+
+def test_every_alternative_is_clipped_at_the_snapped_endpoints(engine):
+    g, model, router = engine
+
+    class Eng:
+        pass
+
+    eng = Eng()
+    eng.graph, eng.model, eng.router = g, model, router
+    o, d = (0.005, 0.015), (0.0002, 0.0005)  # this trip has two alternatives on the grid
+    s, t = router.snap(*o), router.snap(*d)
+    res = OpenNavProvider(traffic_model=True, alternatives=2).route_points(eng, RouteRequest(
+        "x", "y", departure=datetime(2026, 11, 18, 8, tzinfo=ZoneInfo("America/New_York"))), o, d)
+    assert len(res.routes) >= 3
+    for r in res.routes:
+        assert r.geometry[0] == pytest.approx((s.lat, s.lon), abs=1e-9)
+        assert r.geometry[-1] == pytest.approx((t.lat, t.lon), abs=1e-9)
+        assert all(a != b for a, b in zip(r.geometry, r.geometry[1:]))
+        assert _metres(router, r.geometry) == pytest.approx(r.distance_m, rel=0.02)

@@ -9,6 +9,18 @@ in the user's app data dir (see data_dir()), overridable with $OPENNAV_DATA_DIR.
 
 Running a case reuses the newest stored payload for that provider unless
 refresh=True, so a paid API is called once per case, not once per run.
+
+Replay time. A stored payload is always replayed at the departure it was
+requested for, never at the clock of whoever replays it:
+  1. an explicit departure (the payload's "departure", or for legacy records
+     without that key, request_body.departureTime) wins;
+  2. otherwise the trip was requested for "now", i.e. the provider fetch time,
+     so the payload's "fetched_at" (UTC ISO 8601, e.g.
+     "2026-11-11T18:55:00.123456+00:00") is converted to the case timezone;
+  3. a record with neither usable value cannot be replayed deterministically and
+     raises UnusableTruthError. latest_truth skips such records (falling back to
+     the next-newest usable one) and raises only if none is usable. Stored files
+     are never rewritten.
 """
 
 from __future__ import annotations
@@ -88,23 +100,78 @@ def stored_payloads(case_id: str, provider: str) -> list[Path]:
     return sorted((truth_dir() / case_id).glob(f"{provider}__*.json"))
 
 
-def latest_truth(case: Case, provider: RoutingProvider) -> tuple[RouteResult, dict[str, Any], Path] | None:
-    """Newest stored ground-truth response for a case, parsed, or None."""
+class UnusableTruthError(ValueError):
+    """A stored payload has no departure and no usable fetch timestamp to replay it at."""
+
+
+def _load_usable(case: Case, provider: RoutingProvider) -> tuple[dict[str, Any], RouteRequest, Path] | None:
+    """Newest stored payload that can be replayed deterministically, or None if there are none stored.
+
+    Unusable (legacy) records are skipped, newest first. If records exist but none is
+    usable, raises UnusableTruthError naming each file and why.
+    """
     existing = stored_payloads(case.id, provider.name)
-    if not existing:
+    problems: list[str] = []
+    for path in reversed(existing):
+        try:
+            raw = json.loads(path.read_text())
+            return raw, _request_from_payload(case, raw), path
+        except (ValueError, TypeError) as e:  # JSONDecodeError and UnusableTruthError are ValueErrors
+            problems.append(f"{path.name}: {e}")
+    if problems:
+        raise UnusableTruthError(
+            f"No replayable stored {provider.name} response for case {case.id!r} "
+            f"(re-run with --refresh to fetch a new one): " + "; ".join(problems))
+    return None
+
+
+def latest_truth(case: Case, provider: RoutingProvider) -> tuple[RouteResult, dict[str, Any], Path] | None:
+    """Newest replayable stored ground-truth response for a case, parsed, or None if nothing is stored.
+
+    Raises UnusableTruthError if responses are stored but none can be replayed.
+    """
+    found = _load_usable(case, provider)
+    if found is None:
         return None
-    raw = json.loads(existing[-1].read_text())
-    return provider.parse(_request_from_payload(case, raw), raw), raw, existing[-1]
+    raw, req, path = found
+    return provider.parse(req, raw), raw, path
+
+
+def _parse_stamp(value: Any, what: str, naive_tz: ZoneInfo | None) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise UnusableTruthError(f"{what} is not an ISO 8601 string: {value!r}")
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        raise UnusableTruthError(f"{what} is not ISO 8601: {value!r}") from None
+    if dt.tzinfo is None:
+        if naive_tz is None:
+            raise UnusableTruthError(f"{what} has no UTC offset, so it is ambiguous: {value!r}")
+        dt = dt.replace(tzinfo=naive_tz)
+    return dt
+
+
+def request_time(case: Case, raw: dict[str, Any]) -> datetime:
+    """The moment a stored payload was requested for, in the case timezone (see module docstring)."""
+    zone = ZoneInfo(case.timezone)
+    explicit = raw.get("departure")
+    if explicit is None and "departure" not in raw:
+        explicit = (raw.get("request_body") or {}).get("departureTime")  # legacy records
+    if explicit is not None:
+        # A naive explicit departure is local to the case, like a case's own departure spec.
+        return _parse_stamp(explicit, "departure", zone).astimezone(zone)
+    if raw.get("fetched_at") is None:
+        raise UnusableTruthError("no departure and no fetched_at, so the requested time is unknown")
+    return _parse_stamp(raw["fetched_at"], "fetched_at", None).astimezone(zone)
 
 
 def _request_from_payload(case: Case, raw: dict[str, Any]) -> RouteRequest:
-    """Rebuild the request actually sent, so a cached answer is labelled with its real departure time."""
-    dep = raw.get("departure")
-    return RouteRequest(
-        origin=case.origin,
-        destination=case.destination,
-        departure=datetime.fromisoformat(dep).astimezone(ZoneInfo(case.timezone)) if dep else None,
-    )
+    """Rebuild the request actually sent, so a cached answer is labelled with its real departure time.
+
+    A "now" trip has no departure; it is replayed at its fetch time in the case timezone, so the
+    result does not depend on when it is replayed. Raises UnusableTruthError if that is unknowable.
+    """
+    return RouteRequest(origin=case.origin, destination=case.destination, departure=request_time(case, raw))
 
 
 def run_case(case: Case, provider: RoutingProvider, refresh: bool = False) -> tuple[RouteResult, Path, bool]:
@@ -114,11 +181,11 @@ def run_case(case: Case, provider: RoutingProvider, refresh: bool = False) -> tu
     """
     if not getattr(provider, "stores_responses", True):
         return provider.route(case.request()), None, True
-    existing = stored_payloads(case.id, provider.name)
-    if existing and not refresh:
-        path = existing[-1]
-        raw = json.loads(path.read_text())
-        return provider.parse(_request_from_payload(case, raw), raw), path, False
+    if not refresh:
+        found = _load_usable(case, provider)
+        if found is not None:
+            raw, req, path = found
+            return provider.parse(req, raw), path, False
 
     req = case.request()
     raw = provider.fetch_raw(req)

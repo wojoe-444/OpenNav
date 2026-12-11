@@ -55,6 +55,34 @@ def traversed_fractions(n_edges: int, start_frac: float, end_frac: float) -> np.
     return frac
 
 
+def slice_polyline(geo: np.ndarray, f0: float, f1: float, k: tuple[float, float]) -> np.ndarray:
+    """The part of a (lat, lon) polyline between two length fractions.
+
+    Fractions use the snap convention: distance along the line in the local metric
+    projection (lat, lon scaled by `k`) divided by the line's total length. The result
+    starts and ends at the interpolated points; original vertices strictly between
+    them are kept. If f1 <= f0 the slice is the single point at f0.
+    """
+    geo = np.asarray(geo, dtype=float)
+    xy = geo * np.asarray(k)
+    cum = np.r_[0.0, np.cumsum(np.hypot(*np.diff(xy, axis=0).T))]
+    total = float(cum[-1])
+    if total <= 0:
+        return geo[:1].copy()
+    d0 = float(np.clip(f0, 0.0, 1.0)) * total
+    d1 = max(float(np.clip(f1, 0.0, 1.0)) * total, d0)
+
+    def at(d: float) -> np.ndarray:
+        i = int(np.clip(np.searchsorted(cum, d, side="right") - 1, 0, len(cum) - 2))
+        seg = cum[i + 1] - cum[i]
+        u = 0.0 if seg <= 0 else (d - cum[i]) / seg
+        return geo[i] + u * (geo[i + 1] - geo[i])
+
+    eps = 1e-6  # metres: a vertex this close to an end is that end
+    inner = geo[(cum > d0 + eps) & (cum < d1 - eps)]
+    return np.vstack([at(d0), inner, at(d1)])
+
+
 class Router:
     def __init__(self, g: RoadGraph, model: CostModel | None = None):
         self.g = g
@@ -156,6 +184,29 @@ class Router:
             frac = float((seglens[:i].sum() + t[i] * seglens[i]) / max(seglens.sum(), 1e-9))
             out.append((e, frac))
         return Snap(lat=float(p[0] / self._k[0]), lon=float(p[1] / self._k[1]), dist_m=dist, edges=out)
+
+    def path_geometry(self, p: Path, src: Snap, dst: Snap) -> list[tuple[float, float]]:
+        """(lat, lon) polyline of the driven part of a path.
+
+        The first and last edges are clipped where the trip actually joins and leaves
+        them, so the line runs from the exact snapped start to the exact snapped end
+        without detours to intersections outside the trip. Interior edges are whole.
+        """
+        g, edges = self.g, p.edges
+        n = len(edges)
+        parts = []
+        for i, e in enumerate(edges):
+            f0 = p.start_frac if i == 0 else 0.0
+            f1 = p.end_frac if i == n - 1 else 1.0
+            part = slice_polyline(g.edge_geom(e), f0, f1, self._k)
+            if i == 0:
+                part[0] = (src.lat, src.lon)
+            if i == n - 1:
+                part[-1] = (dst.lat, dst.lon)
+            parts.append(part)
+        pts = np.vstack(parts)
+        keep = np.r_[True, np.any(np.abs(np.diff(pts, axis=0)) > 1e-9, axis=1)]  # drop repeated joins
+        return [(float(a), float(b)) for a, b in pts[keep]]
 
     # ---- per-query weights
     def _weights(self, when: datetime | None, traffic: bool) -> np.ndarray:

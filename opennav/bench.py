@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from itertools import count
 from pathlib import Path
 
-from .cases import Case, data_dir, latest_truth, list_cases, stored_payloads
+from .cases import Case, UnusableTruthError, data_dir, latest_truth, list_cases, stored_payloads
 from .models import RouteRequest
 from .providers import GoogleRoutesProvider, OpenNavProvider
 from .scoring import Score, format_score, score
@@ -69,32 +69,6 @@ def _write_report(payload: dict) -> Path:
             continue
 
 
-def eta_summary(errors_s: dict[str, float]) -> dict | None:
-    """Mean absolute error and signed bias (minutes) of modeled minus official best duration."""
-    if not errors_s:
-        return None
-    n = len(errors_s)
-    return {"count": n,
-            "mae_min": sum(abs(e) for e in errors_s.values()) / n / 60,
-            "bias_min": sum(errors_s.values()) / n / 60}
-
-
-def _write_report(payload: dict) -> Path:
-    """Write a new report without ever overwriting one made in the same second."""
-    folder = data_dir() / "reports"
-    folder.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    text = json.dumps(payload, indent=2)
-    for n in count(1):
-        rep = folder / (f"score__{stamp}.json" if n == 1 else f"score__{stamp}-{n}.json")
-        try:
-            with open(rep, "x", encoding="utf-8") as f:
-                f.write(text)
-            return rep
-        except FileExistsError:
-            continue
-
-
 def run_all(case_ids: list[str] | None = None, verbose: bool = False, own_geocoder: bool = False,
             provider: OpenNavProvider | None = None, out=print) -> list[tuple[str, Score]]:
     selected = list(case_ids or list_cases())
@@ -104,7 +78,11 @@ def run_all(case_ids: list[str] | None = None, verbose: bool = False, own_geocod
     responses: dict[str, str | None] = {}
     for cid in selected:
         case = Case.load(cid)
-        r = run_case(case, provider, own_geocoder)
+        try:
+            r = run_case(case, provider, own_geocoder)
+        except UnusableTruthError as e:
+            out(f"{cid}: skipped ({e})")
+            continue
         if r is None:
             out(f"{cid}: skipped (no stored Google response; run `opennav case run {cid}` once)")
             skipped.append(cid)
