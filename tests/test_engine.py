@@ -597,3 +597,80 @@ def test_every_alternative_is_clipped_at_the_snapped_endpoints(engine):
         assert r.geometry[-1] == pytest.approx((t.lat, t.lon), abs=1e-9)
         assert all(a != b for a, b in zip(r.geometry, r.geometry[1:]))
         assert _metres(router, r.geometry) == pytest.approx(r.distance_m, rel=0.02)
+
+
+# ---- congestion alerts count contiguous, traveled meters only
+
+def _cong(edges, lengths, factors, labels):
+    """Run `_congestion` on a synthetic path: edge ids, clipped lengths, one factor per
+    edge id, and a road label per traversal (grouped into runs like guidance does)."""
+    from types import SimpleNamespace
+
+    from opennav.providers.opennav_local import _congestion
+    runs, prev = [], object()
+    for i, e in enumerate(edges):
+        if not runs or labels[i] != prev:
+            runs.append(SimpleNamespace(label=labels[i], edges=[]))
+        runs[-1].edges.append(e)
+        prev = labels[i]
+    return _congestion(edges, np.array(lengths, dtype=float), np.array(factors, dtype=float), runs)
+
+
+def test_congestion_merges_adjacent_slow_stretches_below_the_minimum():
+    out = _cong([0, 1], [250, 250], [1.5, 1.5], ["Main St", "Main St"])
+    assert len(out) == 1
+    assert (out[0].road, out[0].level, out[0].distance_m) == ("Main St", "SLOW", 500.0)
+    # each half alone is under 400 m
+    assert _cong([0], [250], [1.5], ["Main St"]) == []
+
+
+def test_congestion_free_flow_gap_breaks_the_stretch():
+    out = _cong([0, 1, 2], [250, 300, 250], [1.5, 1.0, 1.5], ["Main St"] * 3)
+    assert out == []  # two 250 m stretches, never merged across the normal-speed edge
+    out = _cong([0, 1, 2, 3], [450, 300, 450, 100], [1.5, 1.0, 1.5, 1.5], ["Main St"] * 4)
+    assert [c.distance_m for c in out] == [450.0, 550.0]
+
+
+def test_congestion_severity_or_road_change_does_not_merge():
+    out = _cong([0, 1], [250, 250], [1.5, 2.0], ["Main St", "Main St"])
+    assert out == []  # SLOW 250 + TRAFFIC_JAM 250: neither reaches 400 m alone
+    out = _cong([0, 1], [450, 450], [1.5, 2.0], ["Main St", "Main St"])
+    assert [(c.level, c.distance_m) for c in out] == [("SLOW", 450.0), ("TRAFFIC_JAM", 450.0)]
+    out = _cong([0, 1], [450, 450], [1.5, 1.5], ["Main St", "Oak Ln"])
+    assert [(c.road, c.distance_m) for c in out] == [("Main St", 450.0), ("Oak Ln", 450.0)]
+
+
+def test_congestion_thresholds_are_unchanged():
+    out = _cong([0, 1, 2], [500, 500, 500], [1.29, 1.3, 1.8], ["a", "b", "c"])
+    assert [(c.road, c.level) for c in out] == [("b", "SLOW"), ("c", "TRAFFIC_JAM")]
+
+
+def test_congestion_counts_repeated_edges_per_traversal():
+    # edge 0 is driven twice (clipped to 250 m each time) with a free-flow edge between
+    out = _cong([0, 1, 0], [250, 300, 250], [1.5, 1.0], ["Main St"] * 3)
+    assert out == []
+    out = _cong([0, 0], [250, 250], [1.5], ["Main St"] * 2)
+    assert [c.distance_m for c in out] == [500.0]
+
+
+def test_short_trip_on_a_long_slow_edge_raises_no_alert(engine, monkeypatch):
+    g, model, router = engine
+
+    class Eng:
+        pass
+
+    eng = Eng()
+    eng.graph, eng.model, eng.router = g, model, router
+    monkeypatch.setattr(model, "traffic_factor", lambda dep: np.full(g.n_edges, 1.5))
+    req = RouteRequest("x", "y", departure=datetime(2026, 11, 18, 8, tzinfo=ZoneInfo("America/New_York")))
+    prov = OpenNavProvider(traffic_model=True, alternatives=0)
+    # the one-way Third Avenue edge (~1.1 km): drive about 100 m of it
+    short = prov.route_points(eng, req, (S * 0.75, 2 * S), (S * 0.65, 2 * S)).best
+    assert 50 < short.distance_m < 200
+    assert short.congestion == []
+    # driving about half of it is long enough to report, in traveled meters
+    longer = prov.route_points(eng, req, (S * 0.9, 2 * S), (S * 0.4, 2 * S)).best
+    assert len(longer.congestion) == 1
+    assert longer.congestion[0].distance_m == pytest.approx(longer.distance_m, rel=1e-6)
+    cf = [e for e in range(g.n_edges) if g.seg_ids[g.seg_idx[e]] == "CF"][0]
+    assert longer.congestion[0].distance_m < 0.6 * float(g.length_m[cf])  # not the whole edge
