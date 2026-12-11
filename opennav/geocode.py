@@ -8,7 +8,6 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 
-import numpy as np
 import pyarrow.parquet as pq
 
 from .data.regions import REGIONS, region_dir
@@ -46,15 +45,33 @@ class OvertureGeocoder:
             return None
         num, street, rest = m.group(1), _norm(m.group(2)), m.group(3) or ""
         pc = re.search(r"\b(\d{5})\b", rest)
+        zip5 = pc.group(1) if pc else None
+        exact: dict[tuple[float, float], tuple[float, float]] = {}
+        prefix: dict[tuple[float, float], tuple[float, float]] = {}
         for region in self.regions:
             idx = self._table(region)
             if not idx:
                 continue
-            hits = [h for (n, s), v in idx.items() if n == num and (s == street or s.startswith(street + " "))
-                    for h in v]
-            if pc:
-                hits = [h for h in hits if h[2] == pc.group(1)] or []
-            if hits:
-                a = np.array([(h[0], h[1]) for h in hits])
-                return float(a[:, 0].mean()), float(a[:, 1].mean())
-        return None
+            for (n, s), v in idx.items():
+                if n != num:
+                    continue
+                if s == street:
+                    bucket = exact
+                elif s.startswith(street + " "):
+                    bucket = prefix
+                else:
+                    continue
+                for lat, lon, h_pc in v:
+                    # ZIP filtering happens before ranking, so an exact match in the
+                    # wrong ZIP can never shadow a prefix match in the requested one.
+                    if zip5 and (h_pc or "").strip()[:5] != zip5:
+                        continue
+                    # Round away float noise so identical points from duplicate rows
+                    # or overlapping regions collapse to one candidate.
+                    bucket.setdefault((round(float(lat), 7), round(float(lon), 7)), (float(lat), float(lon)))
+        # Exact street names beat longer prefix matches ("main" vs "main street east").
+        best = exact or prefix
+        # Several distinct candidates is ambiguous: never invent a midpoint.
+        if len(best) != 1:
+            return None
+        return next(iter(best.values()))
