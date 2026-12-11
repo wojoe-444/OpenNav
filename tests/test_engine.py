@@ -13,7 +13,7 @@ import pytest
 from opennav.engine.graph import F_RESTRICTED, build_graph, car_access
 from opennav.engine.guidance import abbreviate, ref_direction
 from opennav.engine.profile import CostModel, Params
-from opennav.engine.search import Path, Router, traversed_fractions
+from opennav.engine.search import Path, Router, Snap, traversed_fractions
 from opennav.models import Route, RouteRequest, RouteResult, Step
 from opennav.providers.opennav_local import OpenNavProvider
 from opennav.scoring import coverage, format_score, match_routes, norm_road, score, summary_score
@@ -325,6 +325,140 @@ def test_single_edge_route_reports_half_the_edge(engine):
     assert sum(st.duration_s for st in best.steps) == pytest.approx(best.duration_s, rel=1e-6)
 
 
+# ---- no backwards shortcut on the same directed edge (issue #6)
+ONE_WAY = [{"access_type": "denied", "when": {"heading": "backward"}, "between": None}]
+
+
+def _graph(tmp_path, rows):
+    path = tmp_path / "segments.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    return build_graph(path, log=lambda *_: None)
+
+
+def _edge(g, seg_id, forward=True):
+    (e,) = [e for e in range(g.n_edges) if g.seg_ids[g.seg_idx[e]] == seg_id and bool(g.forward[e]) == forward]
+    return e
+
+
+def _snap(*edges_fracs):
+    return Snap(lat=0.0, lon=0.0, dist_m=0.0, edges=[(int(e), float(f)) for e, f in edges_fracs])
+
+
+def _recomputed_cost(router, p):
+    """Routing cost rebuilt from scratch: driven share of each edge plus the turn costs between edges."""
+    e = np.array(p.edges)
+    cost = float((router.edge_time[e] * traversed_fractions(len(e), p.start_frac, p.end_frac)).sum())
+    if len(e) > 1:
+        cost += float(router.model.turn_costs(e[:-1], e[1:], routing=True).sum())
+    return cost
+
+
+def _assert_valid(router, paths):
+    for p in paths:
+        assert p.cost >= 0
+        assert p.cost == pytest.approx(_recomputed_cost(router, p), rel=1e-9, abs=1e-6)
+        if len(p.edges) == 1:
+            assert p.end_frac >= p.start_frac  # never a one-edge trip that drives backwards
+    assert all(paths[0].cost <= p.cost + 1e-9 for p in paths[1:])
+
+
+def test_bidirectional_destination_behind_origin_takes_reverse_edge(engine):
+    g, _, router = engine
+    fwd, rev = _edge(g, "AB", True), _edge(g, "AB", False)
+    behind = router.search(_snap((fwd, 0.8), (rev, 0.2)), _snap((fwd, 0.2), (rev, 0.8)), None, traffic=False)
+    best = behind[0]
+    assert best.edges == [rev]
+    assert (best.start_frac, best.end_frac) == (0.2, 0.8)
+    assert best.cost == pytest.approx(0.6 * router.edge_time[rev])  # 60% of the reverse edge, not negative
+    _assert_valid(router, behind)
+
+    ahead = router.search(_snap((fwd, 0.2), (rev, 0.8)), _snap((fwd, 0.8), (rev, 0.2)), None, traffic=False)
+    assert ahead[0].edges == [fwd]
+    assert ahead[0].cost == pytest.approx(0.6 * router.edge_time[fwd])
+    _assert_valid(router, ahead)
+
+
+def test_alternatives_never_reintroduce_the_backwards_shortcut(engine):
+    g, _, router = engine
+    fwd, rev = _edge(g, "AB", True), _edge(g, "AB", False)
+    # Wide-open alternative settings so every candidate that could be offered is considered.
+    paths = router.search(_snap((fwd, 0.8), (rev, 0.2)), _snap((fwd, 0.2), (rev, 0.8)), None, traffic=False,
+                          alternatives=5, max_stretch=50.0, max_share=1.0)
+    assert paths[0].edges == [rev]
+    assert not any(p.edges == [fwd] for p in paths)
+    _assert_valid(router, paths)
+    # And in the opposite orientation, from every edge both ends can use.
+    paths = router.search(_snap((fwd, 0.2), (rev, 0.8)), _snap((fwd, 0.8), (rev, 0.2)), None, traffic=False,
+                          alternatives=5, max_stretch=50.0, max_share=1.0)
+    assert not any(p.edges == [rev] for p in paths)
+    _assert_valid(router, paths)
+
+
+def test_matching_override_weights_also_avoid_the_shortcut(engine):
+    g, _, router = engine
+    fwd, rev = _edge(g, "AB", True), _edge(g, "AB", False)
+    router._weights(None, False)
+    w = router.edge_time.copy()
+    (best,) = router.search(_snap((fwd, 0.8), (rev, 0.2)), _snap((fwd, 0.2), (rev, 0.8)), None, alternatives=0,
+                            override=(w, router.turn_route * 0.01 + w[router.t_out]))
+    assert best.edges == [rev] and best.cost == pytest.approx(0.6 * w[rev])
+
+
+def test_one_way_dead_end_has_no_route_when_destination_is_behind(tmp_path):
+    P = {"A": (0, 0), "B": (S, 0), "C": (2 * S, 0)}
+    g = _graph(tmp_path, [
+        seg("AB", [P["A"], P["B"]], [("A", 0), ("B", 1)]),
+        seg("BC", [P["B"], P["C"]], [("B", 0), ("C", 1)], access=ONE_WAY),  # one-way into a dead end
+    ])
+    router = Router(g, CostModel(g, Params()))
+    bc = _edge(g, "BC")
+    with pytest.raises(ValueError, match="no route found"):
+        router.search(_snap((bc, 0.8)), _snap((bc, 0.2)), None, traffic=False)
+    with pytest.raises(ValueError, match="no route found"):
+        router.search(_snap((bc, 0.8)), _snap((bc, 0.2)), None, traffic=False, alternatives=0)
+    # the same trip in the legal direction still works
+    (ok,) = router.search(_snap((bc, 0.2)), _snap((bc, 0.8)), None, traffic=False, alternatives=0)
+    assert ok.edges == [bc] and ok.cost == pytest.approx(0.6 * router.edge_time[bc])
+
+
+@pytest.fixture()
+def loop(tmp_path):
+    P = {"P": (0, 0), "Q": (S, 0), "R": (S / 2, S)}
+    g = _graph(tmp_path, [
+        seg("PQ", [P["P"], P["Q"]], [("P", 0), ("Q", 1)], access=ONE_WAY),
+        seg("QR", [P["Q"], P["R"]], [("Q", 0), ("R", 1)], access=ONE_WAY),
+        seg("RP", [P["R"], P["P"]], [("R", 0), ("P", 1)], access=ONE_WAY),
+    ])
+    return g, Router(g, CostModel(g, Params()))
+
+
+def test_one_way_loop_returns_through_the_starting_edge(loop):
+    g, router = loop
+    pq_, qr, rp = _edge(g, "PQ"), _edge(g, "QR"), _edge(g, "RP")
+    paths = router.search(_snap((pq_, 0.8)), _snap((pq_, 0.2)), None, traffic=False)
+    best = paths[0]
+    assert best.edges == [pq_, qr, rp, pq_]  # all the way round, re-entering the starting edge
+    assert (best.start_frac, best.end_frac) == (0.8, 0.2)
+    t = router.edge_time
+    turns = router.model.turn_costs(np.array([pq_, qr, rp]), np.array([qr, rp, pq_]), routing=True).sum()
+    assert best.cost == pytest.approx(0.2 * t[pq_] + t[qr] + t[rp] + 0.2 * t[pq_] + turns)
+    assert best.cost > t[qr] + t[rp]  # longer than the (illegal) direct backwards hop
+    _assert_valid(router, paths)
+    assert not any(p.edges == [pq_] for p in paths)
+
+    (direct,) = router.search(_snap((pq_, 0.2)), _snap((pq_, 0.8)), None, traffic=False, alternatives=0)
+    assert direct.edges == [pq_]
+    assert direct.cost == pytest.approx(0.6 * t[pq_])
+
+
+def test_loop_route_from_a_neighbouring_edge_into_the_start_edge(loop):
+    """The start edge's real node stays reachable: another origin edge can still drive into it."""
+    g, router = loop
+    pq_, qr, rp = _edge(g, "PQ"), _edge(g, "QR"), _edge(g, "RP")
+    paths = router.search(_snap((rp, 0.5), (pq_, 0.8)), _snap((pq_, 0.2)), None, traffic=False, alternatives=0)
+    assert paths[0].edges == [rp, pq_] and (paths[0].start_frac, paths[0].end_frac) == (0.5, 0.2)
+    _assert_valid(router, paths)
+
 # ---- route geometry is clipped at the snapped endpoints
 
 def _zigzag(x0, y0, n, dx, dy):
@@ -463,3 +597,80 @@ def test_every_alternative_is_clipped_at_the_snapped_endpoints(engine):
         assert r.geometry[-1] == pytest.approx((t.lat, t.lon), abs=1e-9)
         assert all(a != b for a, b in zip(r.geometry, r.geometry[1:]))
         assert _metres(router, r.geometry) == pytest.approx(r.distance_m, rel=0.02)
+
+
+# ---- congestion alerts count contiguous, traveled meters only
+
+def _cong(edges, lengths, factors, labels):
+    """Run `_congestion` on a synthetic path: edge ids, clipped lengths, one factor per
+    edge id, and a road label per traversal (grouped into runs like guidance does)."""
+    from types import SimpleNamespace
+
+    from opennav.providers.opennav_local import _congestion
+    runs, prev = [], object()
+    for i, e in enumerate(edges):
+        if not runs or labels[i] != prev:
+            runs.append(SimpleNamespace(label=labels[i], edges=[]))
+        runs[-1].edges.append(e)
+        prev = labels[i]
+    return _congestion(edges, np.array(lengths, dtype=float), np.array(factors, dtype=float), runs)
+
+
+def test_congestion_merges_adjacent_slow_stretches_below_the_minimum():
+    out = _cong([0, 1], [250, 250], [1.5, 1.5], ["Main St", "Main St"])
+    assert len(out) == 1
+    assert (out[0].road, out[0].level, out[0].distance_m) == ("Main St", "SLOW", 500.0)
+    # each half alone is under 400 m
+    assert _cong([0], [250], [1.5], ["Main St"]) == []
+
+
+def test_congestion_free_flow_gap_breaks_the_stretch():
+    out = _cong([0, 1, 2], [250, 300, 250], [1.5, 1.0, 1.5], ["Main St"] * 3)
+    assert out == []  # two 250 m stretches, never merged across the normal-speed edge
+    out = _cong([0, 1, 2, 3], [450, 300, 450, 100], [1.5, 1.0, 1.5, 1.5], ["Main St"] * 4)
+    assert [c.distance_m for c in out] == [450.0, 550.0]
+
+
+def test_congestion_severity_or_road_change_does_not_merge():
+    out = _cong([0, 1], [250, 250], [1.5, 2.0], ["Main St", "Main St"])
+    assert out == []  # SLOW 250 + TRAFFIC_JAM 250: neither reaches 400 m alone
+    out = _cong([0, 1], [450, 450], [1.5, 2.0], ["Main St", "Main St"])
+    assert [(c.level, c.distance_m) for c in out] == [("SLOW", 450.0), ("TRAFFIC_JAM", 450.0)]
+    out = _cong([0, 1], [450, 450], [1.5, 1.5], ["Main St", "Oak Ln"])
+    assert [(c.road, c.distance_m) for c in out] == [("Main St", 450.0), ("Oak Ln", 450.0)]
+
+
+def test_congestion_thresholds_are_unchanged():
+    out = _cong([0, 1, 2], [500, 500, 500], [1.29, 1.3, 1.8], ["a", "b", "c"])
+    assert [(c.road, c.level) for c in out] == [("b", "SLOW"), ("c", "TRAFFIC_JAM")]
+
+
+def test_congestion_counts_repeated_edges_per_traversal():
+    # edge 0 is driven twice (clipped to 250 m each time) with a free-flow edge between
+    out = _cong([0, 1, 0], [250, 300, 250], [1.5, 1.0], ["Main St"] * 3)
+    assert out == []
+    out = _cong([0, 0], [250, 250], [1.5], ["Main St"] * 2)
+    assert [c.distance_m for c in out] == [500.0]
+
+
+def test_short_trip_on_a_long_slow_edge_raises_no_alert(engine, monkeypatch):
+    g, model, router = engine
+
+    class Eng:
+        pass
+
+    eng = Eng()
+    eng.graph, eng.model, eng.router = g, model, router
+    monkeypatch.setattr(model, "traffic_factor", lambda dep: np.full(g.n_edges, 1.5))
+    req = RouteRequest("x", "y", departure=datetime(2026, 11, 18, 8, tzinfo=ZoneInfo("America/New_York")))
+    prov = OpenNavProvider(traffic_model=True, alternatives=0)
+    # the one-way Third Avenue edge (~1.1 km): drive about 100 m of it
+    short = prov.route_points(eng, req, (S * 0.75, 2 * S), (S * 0.65, 2 * S)).best
+    assert 50 < short.distance_m < 200
+    assert short.congestion == []
+    # driving about half of it is long enough to report, in traveled meters
+    longer = prov.route_points(eng, req, (S * 0.9, 2 * S), (S * 0.4, 2 * S)).best
+    assert len(longer.congestion) == 1
+    assert longer.congestion[0].distance_m == pytest.approx(longer.distance_m, rel=1e-6)
+    cf = [e for e in range(g.n_edges) if g.seg_ids[g.seg_idx[e]] == "CF"][0]
+    assert longer.congestion[0].distance_m < 0.6 * float(g.length_m[cf])  # not the whole edge

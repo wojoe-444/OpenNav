@@ -415,7 +415,14 @@ def test_calibrate_matches_use_the_replayed_fetch_time(tmp_path, monkeypatch, go
 
     _store(tmp_path, monkeypatch, _now_payload(google_payload, "2026-11-12T02:30:00+00:00"))
     monkeypatch.setattr(calibrate, "list_cases", lambda: ["smyrna-to-atl"])
-    monkeypatch.setattr(calibrate, "match_polyline", lambda router, geom: (_ for _ in ()).throw(StopIteration()))
+
+    class StopHere(Exception):
+        pass
+
+    def stop(router, geom):
+        raise StopHere
+
+    monkeypatch.setattr(calibrate, "match_polyline", stop)
 
     class Router:
         def _weights(self, *a):
@@ -433,6 +440,6 @@ def test_calibrate_matches_use_the_replayed_fetch_time(tmp_path, monkeypatch, go
         return found
 
     monkeypatch.setattr(calibrate, "latest_truth", spy)
-    with pytest.raises(StopIteration):  # stop once truth is loaded; matching needs a real graph
+    with pytest.raises(StopHere):  # stop once truth is loaded; matching needs a real graph
         calibrate.collect(Eng(), log=lambda *_: None)
     assert seen["departure"] == datetime(2026, 11, 11, 21, 30, tzinfo=ET)
