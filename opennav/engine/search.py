@@ -244,28 +244,48 @@ class Router:
         n = g.n_edges
         S, T = n, n + 1
         t = self.edge_time
-        rows = [self.t_in, np.full(len(src.edges), S), np.array([e for e, _ in dst.edges])]
-        cols = [self.t_out, np.array([e for e, _ in src.edges]), np.full(len(dst.edges), T)]
-        offset = float(max(t[e] for e, _ in dst.edges)) + 1.0
-        wts = [w,
-               np.array([(1 - f) * t[e] for e, f in src.edges]),
-               np.array([offset - (1 - f) * t[e] for e, f in dst.edges])]
+        # Each origin edge gets its own "start copy" node (n + 2 + i). The virtual source feeds only
+        # these copies, never the real edge node, so a trip that starts on edge e is a different search
+        # state from one that comes back to e later (a loop). The copy has e's outgoing turns, and a
+        # direct arc to the target only when the target is not behind the origin on that same edge.
+        # Without the copy, S -> e -> T with ft < fs costs offset + (ft - fs) * t < offset: a negative
+        # "suffix" that beats the valid reverse direction.
+        src_edges = [int(e) for e, _ in src.edges]
+        k = len(src_edges)
+        frac_s = {int(e): f for e, f in src.edges}
+        frac_t = {int(e): f for e, f in dst.edges}
+        offset = float(max(t[e] for e in frac_t)) + 1.0
+        rows, cols, wts = [self.t_in, np.full(k, S)], [self.t_out, n + 2 + np.arange(k)], [w, None]
+        wts[1] = np.array([(1 - frac_s[e]) * t[e] for e in src_edges])
+        for i, e in enumerate(src_edges):
+            lo, hi = np.searchsorted(self.t_in, [e, e + 1])  # t_in is sorted by incoming edge
+            rows.append(np.full(hi - lo, n + 2 + i))
+            cols.append(self.t_out[lo:hi])
+            wts.append(w[lo:hi])
+            if e in frac_t and frac_t[e] >= frac_s[e]:  # target ahead of origin on the same edge
+                rows.append(np.array([n + 2 + i]))
+                cols.append(np.array([T]))
+                wts.append(np.array([offset - (1 - frac_t[e]) * t[e]]))
+        dst_e = np.array(list(frac_t), dtype=np.int64)
+        rows.append(dst_e)
+        cols.append(np.full(len(dst_e), T))
+        wts.append(np.array([offset - (1 - frac_t[int(e)]) * t[e] for e in dst_e]))
         r = np.concatenate(rows)
         c = np.concatenate(cols)
         ww = np.maximum(np.concatenate(wts), 1e-6)  # scipy treats 0 as "no arc"
-        A = csr_matrix((ww, (r, c)), shape=(n + 2, n + 2))
+        N = n + 2 + k
+        A = csr_matrix((ww, (r, c)), shape=(N, N))
         df, pf = dijkstra(A, directed=True, indices=S, return_predecessors=True)
         if not np.isfinite(df[T]):
             raise ValueError("no route found between origin and destination")
         best_cost = df[T] - offset
-        best = self._trace(pf, S, T)
-        frac_s = dict(src.edges)
-        frac_t = dict(dst.edges)
+        best = self._trace(pf, S, T, n, src_edges)
         paths = [Path(best, best_cost, frac_s[best[0]], frac_t[best[-1]])]
         if alternatives <= 0:
             return paths
         db, pb = dijkstra(A.T.tocsr(), directed=True, indices=T, return_predecessors=True)
-        total = df[:n] + db[:n] - offset
+        total = df + db - offset
+        total[[S, T]] = np.inf
         ok = np.isfinite(total) & (total <= best_cost * (1 + max_stretch))
         cand = np.nonzero(ok)[0]
         cand = cand[np.argsort(total[cand])]
@@ -275,11 +295,12 @@ class Router:
         best_len = L[best].sum()
         chosen_sets = [set(best)]
         for v in cand:
-            if covered[v]:
+            ev = src_edges[v - n - 2] if v >= n + 2 else int(v)
+            if covered[ev]:
                 continue
             # via path: S..v forward, v..T backward
-            head = self._trace(pf, S, v)
-            tail = self._trace(pb, T, v)[::-1][1:]  # pb is a tree towards T on the transpose
+            head = self._trace(pf, S, v, n, src_edges)
+            tail = self._trace(pb, T, v, n, src_edges)[::-1][1:]  # pb is a tree towards T on the transpose
             p = head + tail
             covered[p] = True
             if not p or p[0] not in frac_s or p[-1] not in frac_t:
@@ -292,7 +313,9 @@ class Router:
                 continue
             if any(L[list(set(p) & s)].sum() / pl > 0.9 for s in chosen_sets[1:]):
                 continue
-            if not self._locally_optimal(p, df, db, total[v], best_cost):
+            # forward distance of each path edge; the first edge is the origin's start copy
+            nodes = [n + 2 + src_edges.index(p[0])] + p[1:]
+            if not self._locally_optimal(p, df[nodes], best_cost):
                 continue
             paths.append(Path(p, float(total[v]), frac_s[p[0]], frac_t[p[-1]]))
             chosen_sets.append(set(p))
@@ -300,13 +323,12 @@ class Router:
                 break
         return paths
 
-    def _locally_optimal(self, p, df, db, cost, best_cost, frac: float = 0.25) -> bool:
+    def _locally_optimal(self, p, dfp, best_cost, frac: float = 0.25) -> bool:
         """T-test: the detour around the via point must itself be a shortest path.
 
         Checks that a stretch of ~frac*best_cost on both sides of the via node is
         optimal by comparing forward distances, which rules out silly loops.
         """
-        dfp = df[p]
         if not np.all(np.isfinite(dfp)):
             return False
         # accumulated cost along the path vs optimal distance to each edge
@@ -326,14 +348,17 @@ class Router:
         return self.model.turn_costs(e_in, e_out, routing=True) + self.edge_time[e_out]
 
     @staticmethod
-    def _trace(pred, s: int, t: int) -> list[int]:
+    def _trace(pred, s: int, t: int, n_edges: int, src_edges: list[int]) -> list[int]:
+        """Edge ids on the predecessor chain s -> t; start-copy nodes map back to their edge."""
         out = []
         v = t
         while v != s and v >= 0:
-            out.append(int(v))
+            if v >= n_edges + 2:
+                out.append(src_edges[v - n_edges - 2])
+            elif v < n_edges:
+                out.append(int(v))
             v = pred[v]
-        out = out[::-1]
-        return [e for e in out if e < len(pred) - 2]
+        return out[::-1]
 
     # ---- reporting
     def path_times(self, p: Path) -> tuple[np.ndarray, np.ndarray]:
