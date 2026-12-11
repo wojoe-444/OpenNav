@@ -80,9 +80,36 @@ class HTTPRangeFile(io.RawIOBase):
         return self.pos
 
     def _fetch(self, start: int, end: int) -> bytes:
+        """Fetch bytes [start, end) and verify the server really returned them.
+
+        A server (or proxy) may ignore the Range header and send the whole object
+        as 200, or send a 206 for the wrong window or a short body. Passing any of
+        that on would silently corrupt the Parquet read, so raise instead; the
+        caller has not cached anything or moved the file position yet.
+        """
+        want = end - start
         r = _get(self.url, {"Range": f"bytes={start}-{end - 1}"})
-        self.bytes_fetched += len(r.content)
-        return r.content
+        data = r.content
+        what = f"{self.url} bytes {start}-{end - 1}/{self.size}"
+        if r.status_code == 206:
+            cr = r.headers.get("Content-Range", "")
+            m = re.fullmatch(r"\s*bytes\s+(\d+)-(\d+)/(\d+)\s*", cr)
+            if not m:
+                raise IOError(f"range read {what}: missing or malformed Content-Range {cr!r}")
+            first, last, total = map(int, m.groups())
+            if (first, last) != (start, end - 1):
+                raise IOError(f"range read {what}: server returned bytes {first}-{last} instead")
+            if total != self.size:
+                raise IOError(f"range read {what}: server reports object size {total}, "
+                              f"expected {self.size}")
+        elif not (start == 0 and end == self.size):
+            # 200 is only a correct answer when the range was the whole object.
+            raise IOError(f"range read {what}: server ignored the Range header "
+                          f"(HTTP {r.status_code}, {len(data)} bytes)")
+        if len(data) != want:
+            raise IOError(f"range read {what}: got {len(data)} bytes, expected {want}")
+        self.bytes_fetched += want
+        return data
 
     def read(self, n: int = -1) -> bytes:
         if n is None or n < 0:
