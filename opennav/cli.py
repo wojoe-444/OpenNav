@@ -4,6 +4,7 @@
   opennav case run smyrna-to-atl [--refresh] [--json out.json] [--geojson out.geojson] [--map out.html]
   opennav case list
   opennav score [CASE ...] [-v]          compare our engine with stored Google responses
+  opennav score-diff BEFORE AFTER        compare two score reports, worst regressions first
   opennav data build [--region atlanta]  download OSM road data (Overture) and build the graph
   opennav serve [--port 8765]            local web app: official vs modeled routes, for visual review
 """
@@ -75,6 +76,11 @@ def main(argv: list[str] | None = None) -> int:
     sc.add_argument("--own-geocoder", action="store_true", help="geocode with our geocoder instead of Google's points")
     sc.add_argument("--no-traffic", action="store_true", help="disable the traffic model")
 
+    sd = sub.add_parser("score-diff", help="compare two saved score reports (offline; shared case ids only)")
+    sd.add_argument("before", help="older report, e.g. <data dir>/reports/score__<stamp>.json")
+    sd.add_argument("after", help="newer report")
+    sd.add_argument("--format", choices=["text", "json"], default="text")
+
     cal = sub.add_parser("calibrate", help="fit speeds, delays and traffic to stored ground truth")
     cal.add_argument("cases", nargs="*")
     cal.add_argument("--dry-run", action="store_true", help="do not write opennav/engine/params.json")
@@ -105,6 +111,13 @@ def main(argv: list[str] | None = None) -> int:
             res = run_all(args.cases or None, verbose=args.verbose, own_geocoder=args.own_geocoder,
                           provider=OpenNavProvider(traffic_model=not args.no_traffic))
             return 0 if res else 1
+
+        if args.cmd == "score-diff":
+            from .report_diff import diff_files, format_diff
+            d = diff_files(args.before, args.after)
+            print(json.dumps(d.to_dict(), indent=2) if args.format == "json"
+                  else format_diff(d, Path(args.before).name, Path(args.after).name))
+            return 0
 
         if args.cmd == "calibrate":
             from .calibrate import calibrate

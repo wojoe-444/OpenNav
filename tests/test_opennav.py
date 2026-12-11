@@ -260,3 +260,186 @@ def test_data_dir_override(monkeypatch, tmp_path):
     assert cases.truth_dir() == tmp_path / "ground_truth"
     monkeypatch.delenv("OPENNAV_DATA_DIR")
     assert cases.ROOT not in cases.data_dir().parents  # never inside the repo by default
+
+
+# ---------- replaying stored "now" trips (issue #8) ----------
+
+UTC = ZoneInfo("UTC")
+
+
+def _store(tmp_path, monkeypatch, payload, stamp="20261111T185500Z", case_id="smyrna-to-atl"):
+    monkeypatch.setenv("OPENNAV_DATA_DIR", str(tmp_path))
+    path = cases.truth_dir() / case_id / f"google__{stamp}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload))
+    return path
+
+
+def _now_payload(google_payload, fetched_at, **extra):
+    """A trip requested for "now": no departure; only the provider fetch timestamp."""
+    p = {k: v for k, v in google_payload.items() if k != "departure"}
+    p["departure"] = None
+    p["fetched_at"] = fetched_at
+    p.update(extra)
+    return p
+
+
+@pytest.mark.parametrize("fetched_at, expected", [
+    # UTC date differs from the local date: 02:30Z on Nov 12 is 21:30 EST on Nov 11.
+    ("2026-11-12T02:30:00.123456+00:00", datetime(2026, 11, 11, 21, 30, 0, 123456, tzinfo=ET)),
+    # Winter offset (EST, UTC-5) and summer offset (EDT, UTC-4), same UTC hour.
+    ("2026-01-15T13:00:00+00:00", datetime(2026, 1, 15, 8, 0, tzinfo=ET)),
+    ("2026-07-15T12:00:00+00:00", datetime(2026, 7, 15, 8, 0, tzinfo=ET)),
+    # Spring-forward day: 06:59Z is 01:59 EST, 07:00Z is 03:00 EDT.
+    ("2026-03-08T06:59:00+00:00", datetime(2026, 3, 8, 1, 59, tzinfo=ET)),
+    ("2026-03-08T07:00:00+00:00", datetime(2026, 3, 8, 3, 0, tzinfo=ET)),
+])
+def test_now_trip_replays_at_fetch_time_in_case_timezone(tmp_path, monkeypatch, google_payload, fetched_at, expected):
+    _store(tmp_path, monkeypatch, _now_payload(google_payload, fetched_at))
+    case = cases.Case.load("smyrna-to-atl")
+    dep = cases.latest_truth(case, GoogleRoutesProvider())[0].request.departure
+    assert dep == expected                      # same instant
+    assert dep.utcoffset() == expected.utcoffset()  # and rendered in the case timezone, not UTC
+    assert dep.hour == expected.hour and dep.day == expected.day
+
+
+def test_now_trip_uses_case_timezone_not_new_york(tmp_path, monkeypatch, google_payload):
+    _store(tmp_path, monkeypatch, _now_payload(google_payload, "2026-11-12T02:30:00+00:00"))
+    case = cases.Case.load("smyrna-to-atl")
+    case.timezone = "America/Los_Angeles"
+    dep = cases.latest_truth(case, GoogleRoutesProvider())[0].request.departure
+    assert (dep.day, dep.hour, dep.minute) == (11, 18, 30)
+
+
+def test_explicit_departure_beats_fetched_at(tmp_path, monkeypatch, google_payload):
+    # fetched long after the (future) explicit departure was chosen; the explicit time wins.
+    p = dict(google_payload, fetched_at="2026-11-12T02:30:00+00:00", departure="2026-11-18T08:00:00-05:00")
+    _store(tmp_path, monkeypatch, p)
+    dep = cases.latest_truth(cases.Case.load("smyrna-to-atl"), GoogleRoutesProvider())[0].request.departure
+    assert dep == datetime(2026, 11, 18, 8, 0, tzinfo=ET) and dep.tzinfo is not None
+    assert dep.utcoffset() == datetime(2026, 11, 18, 8, 0, tzinfo=ET).utcoffset()
+
+
+def test_legacy_record_without_departure_key_uses_request_body(tmp_path, monkeypatch, google_payload):
+    p = {k: v for k, v in google_payload.items() if k != "departure"}
+    p["request_body"] = {"departureTime": "2026-11-18T13:00:00Z"}
+    _store(tmp_path, monkeypatch, p)
+    dep = cases.latest_truth(cases.Case.load("smyrna-to-atl"), GoogleRoutesProvider())[0].request.departure
+    assert dep == datetime(2026, 11, 18, 8, 0, tzinfo=ET)
+
+
+def test_now_trip_replay_ignores_the_clock(tmp_path, monkeypatch, google_payload):
+    """Identical replays under different clocks: neither the system clock nor `now` matters."""
+    import datetime as dtmod
+    _store(tmp_path, monkeypatch, _now_payload(google_payload, "2026-11-12T02:30:00+00:00"))
+    case = cases.Case.load("smyrna-to-atl")
+    first = cases.latest_truth(case, GoogleRoutesProvider())[0].request.departure
+
+    class FrozenLater(dtmod.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2030, 6, 1, 12, 0, tzinfo=tz or dtmod.timezone.utc)
+
+    monkeypatch.setattr(cases, "datetime", FrozenLater)
+    second = cases.latest_truth(case, GoogleRoutesProvider())[0].request.departure
+    res, _, fetched = cases.run_case(case, GoogleRoutesProvider(api_key="x"))
+    assert not fetched
+    assert first == second == res.request.departure
+    assert first.isoformat() == second.isoformat() == res.request.departure.isoformat()
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda p: (p.pop("departure"), p.pop("fetched_at")),                     # neither
+    lambda p: p.update(departure=None, fetched_at=None),
+    lambda p: p.update(departure=None, fetched_at="not a timestamp"),
+    lambda p: p.update(departure=None, fetched_at="2026-11-12T02:30:00"),    # no offset: ambiguous
+    lambda p: p.update(departure="garbage", fetched_at="2026-11-12T02:30:00+00:00"),  # no silent fallback
+    lambda p: p.update(departure=None, fetched_at=12345),
+])
+def test_unusable_record_is_a_clear_error_and_left_untouched(tmp_path, monkeypatch, google_payload, mutate):
+    p = dict(google_payload)
+    mutate(p)
+    path = _store(tmp_path, monkeypatch, p)
+    before = path.read_bytes()
+    case = cases.Case.load("smyrna-to-atl")
+    with pytest.raises(cases.UnusableTruthError) as e:
+        cases.latest_truth(case, GoogleRoutesProvider())
+    assert path.name in str(e.value) and "--refresh" in str(e.value)
+    with pytest.raises(ValueError):  # run_case without refresh fails the same way; the CLI reports ValueErrors
+        cases.run_case(case, GoogleRoutesProvider(api_key="x"))
+    assert path.read_bytes() == before
+
+
+def test_unusable_newest_record_falls_back_to_next_newest_usable(tmp_path, monkeypatch, google_payload):
+    old = _store(tmp_path, monkeypatch, _now_payload(google_payload, "2026-11-11T18:55:00+00:00"), stamp="20261111T185500Z")
+    bad = {k: v for k, v in google_payload.items() if k not in ("departure", "fetched_at")}
+    _store(tmp_path, monkeypatch, bad, stamp="20261201T000000Z")
+    found = cases.latest_truth(cases.Case.load("smyrna-to-atl"), GoogleRoutesProvider())
+    assert found[2] == old
+    assert found[0].request.departure == datetime(2026, 11, 11, 13, 55, tzinfo=ET)
+
+
+def test_no_stored_payload_is_still_none(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENNAV_DATA_DIR", str(tmp_path))
+    assert cases.latest_truth(cases.Case.load("smyrna-to-atl"), GoogleRoutesProvider()) is None
+
+
+def test_bench_scores_at_the_replayed_fetch_time(tmp_path, monkeypatch, google_payload):
+    """bench.run_case must route and score at the same timestamp the stored trip is replayed at."""
+    from opennav import bench
+
+    seen = {}
+
+    class FakeEngineProvider:
+        def resolve(self, text):
+            return (33.9, -84.5)
+
+        def engine(self, pts):
+            return object()
+
+        def route_points(self, eng, req, o, d):
+            seen["departure"] = req.departure
+            return GoogleRoutesProvider().parse(req, google_payload)
+
+    _store(tmp_path, monkeypatch, _now_payload(google_payload, "2026-11-12T02:30:00+00:00"))
+    monkeypatch.setattr(bench, "score", lambda ours, truth: "scored")
+    case = cases.Case.load("smyrna-to-atl")
+    ours, truth, s = bench.run_case(case, FakeEngineProvider(), own_geocoder=True)
+    assert s == "scored"
+    assert seen["departure"] == truth.request.departure == datetime(2026, 11, 11, 21, 30, tzinfo=ET)
+
+
+def test_calibrate_matches_use_the_replayed_fetch_time(tmp_path, monkeypatch, google_payload):
+    """calibrate.collect labels each matched route with latest_truth's departure (not None / not the clock)."""
+    from opennav import calibrate
+
+    _store(tmp_path, monkeypatch, _now_payload(google_payload, "2026-11-12T02:30:00+00:00"))
+    monkeypatch.setattr(calibrate, "list_cases", lambda: ["smyrna-to-atl"])
+
+    class StopHere(Exception):
+        pass
+
+    def stop(router, geom):
+        raise StopHere
+
+    monkeypatch.setattr(calibrate, "match_polyline", stop)
+
+    class Router:
+        def _weights(self, *a):
+            pass
+
+    class Eng:
+        graph, router = object(), Router()
+
+    seen = {}
+    real = calibrate.latest_truth
+
+    def spy(case, prov):
+        found = real(case, prov)
+        seen["departure"] = found[0].request.departure
+        return found
+
+    monkeypatch.setattr(calibrate, "latest_truth", spy)
+    with pytest.raises(StopHere):  # stop once truth is loaded; matching needs a real graph
+        calibrate.collect(Eng(), log=lambda *_: None)
+    assert seen["departure"] == datetime(2026, 11, 11, 21, 30, tzinfo=ET)
