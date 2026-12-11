@@ -260,3 +260,68 @@ def test_data_dir_override(monkeypatch, tmp_path):
     assert cases.truth_dir() == tmp_path / "ground_truth"
     monkeypatch.delenv("OPENNAV_DATA_DIR")
     assert cases.ROOT not in cases.data_dir().parents  # never inside the repo by default
+
+
+# ---------- coordinate parsing (OpenNavProvider) ----------
+
+class _StubGeocoder:
+    def __init__(self, hit=(33.75, -84.39)):
+        self.calls, self.hit = [], hit
+
+    def geocode(self, text):
+        self.calls.append(text)
+        return self.hit
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("33.75,-84.39", (33.75, -84.39)),
+    ("  33.75 ,  -84.39  ", (33.75, -84.39)),
+    ("+33.75,+84.39", (33.75, 84.39)),
+    ("0,0", (0.0, 0.0)),
+    ("-0.0, 0", (-0.0, 0.0)),
+    ("90,180", (90.0, 180.0)),
+    ("-90,-180", (-90.0, -180.0)),
+])
+def test_resolve_accepts_valid_coordinates_without_geocoding(text, expected):
+    from opennav.providers.opennav_local import OpenNavProvider
+    geo = _StubGeocoder()
+    assert OpenNavProvider(geocoder=geo).resolve(text) == expected
+    assert geo.calls == []
+
+
+@pytest.mark.parametrize("text", [
+    "nan,0", "0,nan", "NaN, NaN", "inf,0", "0,-inf", "Infinity,Infinity",
+    "90.0001,0", "-90.0001,0", "0,180.0001", "0,-180.0001", "91,200", "1e999,0", "0,-1e999",
+])
+def test_resolve_rejects_invalid_coordinates_before_geocoder_or_engine(text, monkeypatch):
+    from opennav.providers.opennav_local import OpenNavProvider
+    geo = _StubGeocoder()
+    prov = OpenNavProvider(geocoder=geo)
+
+    def no_engine(points):
+        raise AssertionError("engine must not be loaded for invalid coordinates")
+
+    monkeypatch.setattr(prov, "engine", no_engine)
+    with pytest.raises(ProviderError, match="invalid coordinates"):
+        prov.resolve(text)
+    with pytest.raises(ProviderError, match="invalid coordinates"):
+        prov.route(RouteRequest(origin=text, destination="33.75,-84.39"))
+    with pytest.raises(ProviderError, match="invalid coordinates"):
+        prov.route(RouteRequest(origin="33.75,-84.39", destination=text))
+    assert geo.calls == []
+
+
+@pytest.mark.parametrize("text", [
+    "123 Peachtree St NE, Atlanta, GA 30303",
+    "Atlanta, GA",
+    "1600 Pennsylvania Ave, Washington, DC",
+    "33.75,-84.39,10",
+    "nan, Atlanta",
+    "inf Street, Atlanta",
+    "",
+])
+def test_resolve_sends_addresses_to_geocoder(text):
+    from opennav.providers.opennav_local import OpenNavProvider
+    geo = _StubGeocoder(hit=(1.5, 2.5))
+    assert OpenNavProvider(geocoder=geo).resolve(text) == (1.5, 2.5)
+    assert geo.calls == [text]

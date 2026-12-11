@@ -7,6 +7,7 @@ into the local data dir (see `opennav data build`).
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -18,11 +19,23 @@ from .base import ProviderError, RoutingProvider
 
 
 def parse_latlon(text: str) -> tuple[float, float] | None:
+    """Parse "lat,lon". None if `text` is not a numeric pair (treat it as an address).
+
+    A numeric pair that is not a real position (NaN, infinity, |lat| > 90 or
+    |lon| > 180) raises ProviderError rather than being sent on to the geocoder
+    or the routing engine.
+    """
     try:
         lat, lon = (float(p) for p in text.split(","))
-        return lat, lon
     except ValueError:
         return None
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        raise ProviderError(f"invalid coordinates {text!r}: latitude and longitude must be finite numbers")
+    if not (-90.0 <= lat <= 90.0):
+        raise ProviderError(f"invalid coordinates {text!r}: latitude {lat:g} is outside -90..90")
+    if not (-180.0 <= lon <= 180.0):
+        raise ProviderError(f"invalid coordinates {text!r}: longitude {lon:g} is outside -180..180")
+    return lat, lon
 
 
 class OpenNavProvider(RoutingProvider):
@@ -40,7 +53,7 @@ class OpenNavProvider(RoutingProvider):
     # ---- geocoding
     def resolve(self, text: str) -> tuple[float, float]:
         ll = parse_latlon(text)
-        if ll:
+        if ll is not None:
             return ll
         if self._geocoder is None:
             from ..geocode import OvertureGeocoder
