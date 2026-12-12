@@ -41,7 +41,6 @@ import { OriginsSection } from './OriginsSection'
 import { CompareTable, PinnedSection, PointsSection, type ViewRun } from './ResultsSection'
 import { DepartureSection, OptionsSection, ThresholdsSection } from './SettingsSection'
 
-const ONLINE_KEY = 'opennav.isochrones.online'
 
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
@@ -80,13 +79,7 @@ export default function IsochronesPage() {
   const [busy, setBusy] = useState<'run' | 'compare' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [addMode, setAddMode] = useState(true)
-  const [online, setOnlineState] = useState(() => {
-    try {
-      return localStorage.getItem(ONLINE_KEY) === '1'
-    } catch {
-      return false
-    }
-  })
+  const [online, setOnline] = useState(false)
   const [layersOpen, setLayersOpen] = useState(false)
   const [upload, setUpload] = useState<{ skipped: number; error: string | null }>({ skipped: 0, error: null })
   const abort = useRef<AbortController | null>(null)
@@ -96,15 +89,6 @@ export default function IsochronesPage() {
   })
 
   useEffect(() => () => abort.current?.abort(), [])
-
-  const setOnline = (v: boolean) => {
-    setOnlineState(v)
-    try {
-      localStorage.setItem(ONLINE_KEY, v ? '1' : '0')
-    } catch {
-      return
-    }
-  }
 
   const validation = useMemo(() => buildRequest(form), [form])
   const currentKey = useMemo(() => (validation.request ? requestKey(validation.request) : null), [validation.request])
