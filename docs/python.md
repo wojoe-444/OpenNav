@@ -24,6 +24,12 @@ trip                  # in Jupyter: the same panel as HTML
 trip.map()            # interactive offline map of every route (renders inline in Jupyter)
 ```
 
+With the bundled Rust extension, opt in to native snapping, path search and alternatives
+for a single trip with `atl.route(origin, destination, native=True)`. The first call builds
+an in-memory index that the region reuses. Traffic weights and directions still use
+Python. Private overlays require the default Python router. Native routing raises an
+import error if the extension is unavailable.
+
 ## Try it offline in 60 seconds
 
 [`examples/quickstart.ipynb`](../examples/quickstart.ipynb) routes a trip, compares the
@@ -157,6 +163,14 @@ trips with the same origin and is faster than a Python loop.
 `nav.Region(engine, name, timezone=..., bbox=None)` wraps an `opennav.engine.Engine` you
 already have, for example one built from your own Overture extract or one with calibrated
 parameters (`Engine.load("atlanta").with_params(params)`).
+
+## Native line-graph search
+
+`opennav.accel` exposes the Rust search that ships in the `opennav` wheel (#64, #73): `Graph`,
+`Router`, `route` and `route_many` over a line graph that you supply. It is a separate,
+lower-level API: `nav.open`, `Region.route` and the CLI do not use it. Check
+`accel.available()` first. See `bindings/README.md` for the API and `docs/packaging.md` for
+platforms.
 
 ## Limitations
 

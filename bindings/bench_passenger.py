@@ -1,4 +1,4 @@
-"""Offline timing for the #81 passenger path: Python `Router` vs `opennav_native.passenger`.
+"""Offline timing for the #81 passenger path: Python `Router` vs `opennav.passenger`.
 
 Builds a synthetic jittered city grid with `opennav.engine.graph.build_graph` in a temporary
 directory (no downloads), then times snapping, `search` with and without alternatives, and the
@@ -27,7 +27,7 @@ from opennav.engine.profile import CostModel, Params  # noqa: E402
 from opennav.engine.search import Router  # noqa: E402
 from opennav.models import RouteRequest  # noqa: E402
 from opennav.providers.opennav_local import OpenNavProvider  # noqa: E402
-from opennav_native.passenger import native_engine  # noqa: E402
+from opennav.passenger import native_engine  # noqa: E402
 
 WHEN = datetime(2026, 11, 18, 8, 15, tzinfo=timezone(timedelta(hours=-5)))
 

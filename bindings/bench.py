@@ -18,7 +18,7 @@ import platform
 import random
 import time
 
-import opennav_native as on
+from opennav import accel as on  # the bundled extension, else a standalone opennav_native build
 
 
 def grid(nx: int, ny: int, seed: int):
@@ -116,7 +116,7 @@ def main() -> int:
             assert p.cost == q.cost and list(p.edges) == list(q.edges)
             assert abs(p.cost - r.cost) <= 1e-9 * max(1.0, abs(p.cost)), (p.cost, r.cost)
 
-    print(f"python {platform.python_version()} on {platform.machine()} {platform.system()}, opennav_native {on.__version__}")
+    print(f"python {platform.python_version()} on {platform.machine()} {platform.system()}, native {on.__version__} from {on.origin()[1]}")
     print(f"graph: {g.n_nodes:,} nodes, {g.n_edges:,} edges, {g.n_arcs:,} arcs; "
           f"overlay {a.tiles}x{a.tiles} tiles, {tiled.n_shortcuts:,} shortcuts")
     print(f"python-side generation {t_gen:.2f}s | Graph() {t_graph:.3f}s | Router() {t_router:.3f}s | "

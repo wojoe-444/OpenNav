@@ -3,7 +3,14 @@ name = "opennav-shortcuts"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "Prototype for #58: turn-aware hierarchical shortcuts with exact fallback. Isolated from the production engine; std only."
+rust-version = "1.82"
+description = "Offline turn-aware routing on OpenNav line graphs: a stable `api` module and the `opennav-shortcuts` CLI (#74), plus the #58 shortcut prototype. std only."
+repository = "https://github.com/wojoe-444/OpenNav"
+readme = "api.md"
+keywords = ["routing", "dijkstra", "offline", "navigation"]
+categories = ["command-line-utilities", "algorithms"]
+# What `cargo package` ships: enough to build, test and run the CLI offline. Not the Python tools.
+include = ["/Cargo.toml", "/Cargo.lock", "/src/**", "/tests/**", "/examples/**", "/fixtures/**", "/README.md", "/api.md", "/rustfmt.toml"]
 
 [lib]
 path = "src/lib.rs"

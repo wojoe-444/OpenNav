@@ -32,6 +32,8 @@ Run all cells to compare routes across a fictional town, display an interactive
 map with `trip.map()`, and see how departure time changes the estimated drive.
 After installation the example runs offline without a map download or API key.
 See the [Python guide](docs/python.md) for routing on real roads.
+To route with your own traffic observations, time costs or road closures without changing the
+shared model, see [private traffic overlays](docs/private-traffic.md).
 
 ## OpenNav engine (our own router)
 
@@ -250,8 +252,14 @@ private repo).
 
 ## Usage
 
+Install a prebuilt wheel (`opennav-*.whl` from the `opennav-dist` artifact of the Wheels workflow;
+no Rust needed, works air-gapped). It contains the package, its data, the CLI and the Rust
+extension `opennav.accel`. See [docs/packaging.md](docs/packaging.md) for platforms, offline
+installation, source builds and limitations. For development, from a checkout:
+
 ```bash
-pip install -e '.[dev]'
+pip install -e '.[dev]'                 # compiles the Rust extension if Rust is installed
+                                        # (OPENNAV_NATIVE=off for pure Python)
 export GOOGLE_MAPS_API_KEY=...        # key with the Routes API enabled
 
 # Pilot test case (calls Google once, then reuses the stored response)

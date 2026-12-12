@@ -18,7 +18,10 @@ from types import SimpleNamespace
 
 import pytest
 
-on = pytest.importorskip("opennav_native")
+from opennav import accel
+
+if not accel.available():
+    pytest.skip("Rust extension not installed", allow_module_level=True)
 for _mod in ("numpy", "scipy", "pyarrow", "shapely"):
     if importlib.util.find_spec(_mod) is None:
         pytest.skip(f"the Python oracle needs {_mod}", allow_module_level=True)
@@ -34,7 +37,7 @@ from opennav.engine.search import Router  # noqa: E402
 from opennav.engine.summary import route_summary  # noqa: E402
 from opennav.models import RouteRequest  # noqa: E402
 from opennav.providers.opennav_local import OpenNavProvider  # noqa: E402
-from opennav_native.passenger import CAPABILITIES, native_engine, supports  # noqa: E402
+from opennav.passenger import CAPABILITIES, native_engine, supports  # noqa: E402
 
 EST = timezone(timedelta(hours=-5))
 WHEN = [datetime(2026, 11, 18, 8, 15, tzinfo=EST), datetime(2026, 11, 22, 3, 0, tzinfo=EST),
@@ -160,7 +163,7 @@ def test_capabilities_are_explicit():
 def test_default_package_never_imports_the_extension():
     import subprocess
     code = ("import sys, opennav, opennav.engine, opennav.providers.opennav_local, opennav.cli; "
-            "print('opennav_native' in sys.modules)")
+            "print('opennav_native' in sys.modules or 'opennav._native' in sys.modules)")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=ROOT, check=True)
     assert out.stdout.strip() == "False"
 
@@ -240,6 +243,27 @@ def test_full_route_result_parity_on_fixture_networks(tmp_path, builder):
             assert route_summary(rs, o, d, when) == pytest.approx(route_summary(py, o, d, when), rel=1e-12)
             compared += 1
     assert compared > 0
+
+
+def test_region_native_trip_matches_python_and_reuses_router():
+    from examples.fernbrook import open_demo
+    region = open_demo()
+    args = ("Old Mill", "Lakeside Hospital")
+    assert region._native_engine is None
+    for when in ("2026-12-16T08:00", "2026-12-16T12:00"):
+        original = region.route(*args, depart=when)
+        fast = region.route(*args, depart=when, native=True)
+        actual, expected = fast.to_dict(), original.to_dict()
+        for result in (actual, expected):
+            result.pop("fetched_at", None)  # measured separately for each call
+        _assert_same_result(actual, expected)
+        cached = region._native_engine
+        assert cached is not None
+        region.route(*args, depart=when, native=True, alternatives=False)
+        assert region._native_engine is cached
+    from opennav.overlay import TrafficOverlay
+    with pytest.raises(ValueError, match="overlays"):
+        region.route(*args, native=True, overlay=TrafficOverlay())
 
 
 def test_full_route_result_parity_on_city_grid(tmp_path):

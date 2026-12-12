@@ -4,3 +4,9 @@ __pycache__/
 .env
 out/
 ground_truth/
+# In-place builds of the Rust extension (pip install -e .) and build outputs
+/opennav/_native*.pyd
+/opennav/_native*.so
+/build/
+/dist/
+/wheelhouse/
