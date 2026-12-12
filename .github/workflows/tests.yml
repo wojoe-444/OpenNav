@@ -24,6 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --manifest-path native/Cargo.toml --locked --offline
+      - run: cargo test --manifest-path bindings/Cargo.toml --locked
 
   wheel:
     runs-on: ubuntu-latest
@@ -73,6 +74,16 @@ jobs:
 
       - name: Install (editable, dev extra)
         run: python -m pip install -e ".[dev]"
+
+      - name: Build and import the PyO3 wheel before running binding parity tests
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m pip install ./bindings
+          python -I -c "from opennav_native import Router"
+
+      - name: Enable the offline quickstart test in a real Jupyter kernel
+        if: matrix.python-version == '3.12'
+        run: python -m pip install nbclient nbformat ipykernel
 
       - name: Run tests (data dir under runner temp)
         env:

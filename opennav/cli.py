@@ -1,6 +1,6 @@
 """Command line entry point.
 
-  opennav route "ORIGIN" "DESTINATION" --depart "wed 08:00" [--provider google|osrm]
+  opennav route "ORIGIN" "DESTINATION" --depart "wed 08:00"   OpenNav, offline (developer tools: --provider google|osrm)
   opennav sweep "ORIGIN" "DESTINATION" --start "wed 07:00" --count 5 --interval-min 15 [--tz ZONE]
   opennav batch INPUT OUTPUT [--group-window N]   stream a coordinate CSV to distance/ETA rows (offline, prebuilt regions)
   opennav isochrone --origin LAT,LON --minutes 15 30 --departure ISO [--output PATH]   drive-time bands (offline)
@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 from . import render
-from .cases import Case, compare_to_observed, list_cases, run_case
+from .cases import Case, compare_to_observed, latest_truth, list_cases, run_case
 from .models import RouteRequest, RouteResult
 from .providers import PROVIDERS, ProviderError, get_provider
 from .timeparse import parse_departure
@@ -44,8 +44,10 @@ def _emit(result: RouteResult, args) -> None:
         Path(args.map).write_text(render.to_html(result))
 
 
-def _add_output_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--provider", default="google", choices=sorted(PROVIDERS))
+def _add_output_args(p: argparse.ArgumentParser, default_provider: str | None) -> None:
+    p.add_argument("--provider", default=default_provider, choices=sorted(PROVIDERS),
+                   help=f"default {default_provider or 'stored Google response only'}. opennav is local and offline; google (paid API) and "
+                        "osrm (HTTP server) are developer tools that send the origin and destination out")
     p.add_argument("--osrm-url", help="OSRM server base URL (default $OSRM_URL or http://localhost:5000)")
     p.add_argument("--format", choices=["text", "json"], default="text")
     p.add_argument("--no-steps", action="store_true")
@@ -58,13 +60,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="opennav", description="Route lookup with pluggable providers.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    r = sub.add_parser("route", help="ad-hoc route lookup (always calls the provider)")
+    r = sub.add_parser("route", help="ad-hoc route lookup (OpenNav, offline, unless --provider says otherwise)")
     r.add_argument("origin")
     r.add_argument("destination")
     r.add_argument("--depart", default="now", help='"now", "wed 08:00", "2026-11-18T08:00", ...')
     r.add_argument("--tz", default="America/New_York")
     r.add_argument("--no-alternatives", action="store_true")
-    _add_output_args(r)
+    _add_output_args(r, "opennav")
 
     sw = sub.add_parser("sweep", help="compare departure times with OpenNav's local model (modeled, no API calls)")
     sw.add_argument("origin")
@@ -92,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     cr = csub.add_parser("run")
     cr.add_argument("case_id")
     cr.add_argument("--refresh", action="store_true", help="call the provider even if a stored response exists")
-    _add_output_args(cr)
+    _add_output_args(cr, None)
 
     sc = sub.add_parser("score", help="score our engine against stored ground truth")
     sc.add_argument("cases", nargs="*", help="case ids (default: all)")
@@ -116,7 +118,8 @@ def main(argv: list[str] | None = None) -> int:
 
     dt = sub.add_parser("data", help="road data management")
     dsub = dt.add_subparsers(dest="data_cmd", required=True)
-    db = dsub.add_parser("build", help="download (if needed) and build a region's road graph")
+    db = dsub.add_parser("build", help="download (if needed) and build a region's road graph; "
+                                       "the only command that downloads map data")
     db.add_argument("--region", default="atlanta")
     db.add_argument("--refresh", action="store_true", help="re-download the road data")
     db.add_argument("--addresses", action="store_true", help="also download address points for geocoding")
@@ -188,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.refresh:
                 for f in ("segments.parquet", "graph.pkl"):
                     (d / f).unlink(missing_ok=True)
-            print(f"graph ready: {ensure_region(args.region)}")
+            print(f"graph ready: {ensure_region(args.region, download=True)}")
             if args.addresses:
                 overture.fetch_addresses(REGIONS[args.region], d / "addresses.parquet")
             return 0
@@ -200,7 +203,11 @@ def main(argv: list[str] | None = None) -> int:
                 departure=parse_departure(args.depart, args.tz),
                 alternatives=not args.no_alternatives,
             )
-            _emit(get_provider(args.provider, **_provider_kwargs(args)).route(req), args)
+            provider = get_provider(args.provider, **_provider_kwargs(args))
+            if provider.online:
+                print(f"[{provider.name}: sending origin and destination to {provider.network_target()}]",
+                      file=sys.stderr)
+            _emit(provider.route(req), args)
             return 0
 
         if args.case_cmd == "list":
@@ -208,7 +215,21 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         case = Case.load(args.case_id)
-        result, path, fetched = run_case(case, get_provider(args.provider, **_provider_kwargs(args)), refresh=args.refresh)
+        if args.provider is None:
+            if args.refresh:
+                raise ValueError("choose a provider explicitly to refresh, e.g. --provider google (paid)")
+            stored = latest_truth(case, get_provider("google"))
+            if stored is None:
+                raise ValueError("no stored response. Use --provider google for a paid request "
+                                 "or --provider opennav for local routing")
+            result, _, path = stored
+            fetched = False
+        else:
+            provider = get_provider(args.provider, **_provider_kwargs(args))
+            if provider.online:
+                print(f"[{provider.name}: new requests send endpoints to {provider.network_target()}]",
+                      file=sys.stderr)
+            result, path, fetched = run_case(case, provider, refresh=args.refresh)
         if path is not None:
             print(f"[{'fetched and stored' if fetched else 'using stored'} response: {path}]", file=sys.stderr)
         _emit(result, args)

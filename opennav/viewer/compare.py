@@ -239,7 +239,8 @@ class Comparer:
             payload["official"] = None
             payload["official_error"] = unusable or (
                 f"No stored Google response for this case, so there is no score. Run "
-                f"`opennav case run {case_id}` once, or copy the file into the data dir's "
+                f"`opennav case run {case_id} --provider google` once (developer tool: one billed Google Routes API "
+                f"call, needs GOOGLE_MAPS_API_KEY), or copy the file into the data dir's "
                 f"ground_truth/{case_id}/.")
         else:
             truth, _, path = found

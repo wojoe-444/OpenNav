@@ -49,6 +49,12 @@ def _script(doc: str) -> str:
     return re.findall(r"<script>(.*?)</script>", doc, re.S)[-1]
 
 
+def test_template_markers_in_user_text_are_literal():
+    doc = render.to_html(_result(origin="__TITLE__"), title="__DATA__")
+    assert "<title>__DATA__</title>" in doc
+    assert _payload(doc)["origin"] == "__TITLE__"
+
+
 def test_no_remote_resources_and_csp():
     doc = render.to_html(_result())
     # The only URL in the page is the SVG namespace identifier, which is never fetched.
@@ -136,6 +142,7 @@ def test_notebook_display():
     m = render.show_map(res, height=480)
     out = m._repr_html_()
     assert out.startswith("<iframe ") and "height:480px" in out
+    assert 'sandbox="allow-scripts"' in out
     srcdoc = re.search(r'srcdoc="([^"]*)"', out).group(1)
     assert html.unescape(srcdoc) == render.to_html(res) == m.html
     assert "<script" not in out  # scripts only live inside the escaped srcdoc

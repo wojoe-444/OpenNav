@@ -1,8 +1,12 @@
 """OpenNav's own routing engine (OpenStreetMap data via Overture Maps).
 
     from opennav.engine import Engine
-    eng = Engine.load("atlanta")          # builds/fetches the region on first use
+    eng = Engine.load("atlanta")          # local data only; never downloads
     result = eng.route(request)
+
+Road data is downloaded only by the explicit `opennav data build --region NAME` command
+(`ensure_region(name, download=True)`). Everything else, `Engine.load` included, uses the
+local data dir and raises `RegionNotBuiltError` with the command to run when data is missing.
 """
 from __future__ import annotations
 
@@ -21,14 +25,36 @@ from .search import Router
 _LOADED: dict[str, "Engine"] = {}
 
 
-def ensure_region(name: str, log=print) -> Path:
-    """Download (if needed) and build the road graph for a region; returns the graph path."""
+class RegionNotBuiltError(FileNotFoundError):
+    """A region's road data is not in the local data dir, and the caller did not ask to download it."""
+
+
+def build_command(name: str) -> str:
+    return f"opennav data build --region {name}"
+
+
+def ensure_region(name: str, log=print, download: bool = False) -> Path:
+    """The road graph for a region; returns the graph path.
+
+    A current graph is used as is. A missing or outdated graph (graph.py newer than the pickle)
+    is rebuilt from the local segments file, which needs no network. Only with `download=True`
+    (the explicit `opennav data build` command) are missing segments downloaded from Overture;
+    otherwise a `RegionNotBuiltError` names the command to run.
+    """
+    if name not in REGIONS:
+        raise RegionNotBuiltError(f"unknown region {name!r}; configured regions: {sorted(REGIONS)}")
     d = region_dir(name)
     graph_path = d / "graph.pkl"
     seg_path = d / "segments.parquet"
     if graph_path.exists() and graph_path.stat().st_mtime >= Path(__file__).with_name("graph.py").stat().st_mtime:
         return graph_path
     if not seg_path.exists():
+        if not download:
+            state = "is out of date" if graph_path.exists() else "has not been built"
+            raise RegionNotBuiltError(
+                f"the road graph for region {name!r} {state} and its road data is not in {d}; "
+                f"run `{build_command(name)}` once (a one-time ~450 MB download from Overture Maps). "
+                "Routing never downloads data on its own.")
         overture.fetch_segments(REGIONS[name], seg_path, log=log)
     build_graph(seg_path, log=log).save(graph_path)
     return graph_path
@@ -60,6 +86,9 @@ class Engine:
 
     @classmethod
     def load(cls, region: str, log=print) -> "Engine":
+        """The shared default engine for a region, from local data only (never downloads).
+
+        Raises `RegionNotBuiltError` (with the build command) when the region's data is missing."""
         if region not in _LOADED:
             _LOADED[region] = cls(RoadGraph.load(ensure_region(region, log=log)))
         return _LOADED[region]

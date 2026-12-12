@@ -21,6 +21,15 @@ npm run dev
 which is committed so that running the viewer needs only Python. Rebuild and
 commit it with every UI change. `npm run lint` runs oxlint.
 
+`npm run check:offline` (after a build) is the offline regression check: it
+serves the built bundle on 127.0.0.1 with a fixture API, opens the comparison
+(overlay, side by side, light and dark) and isochrone views in headless
+Chrome/Edge with every other host unresolvable, and fails if any request leaves
+loopback or a map does not draw. A control run with a remote basemap must be
+caught. `--shots <dir>` saves screenshots; `CHROME_PATH` picks the browser;
+`OPENNAV_STATIC` points it at another build. `tests/test_viewer_offline.py`
+runs it when Node 22+ and a browser are present, plus static checks on the bundle.
+
 ## Layout
 
 | Path | What it is |
@@ -34,7 +43,9 @@ commit it with every UI change. `npm run lint` runs oxlint.
 | `src/modules/isochrones/` | The `#/isochrones` page: origins, bands, departure with UTC offset, pinned runs, point upload. Calls `POST /api/isochrones` (see `docs/isochrones.md`) |
 | `src/lib/isochrones.ts` | Request building and validation (limits mirror the API), area, band colors, GeoJSON upload parsing and download |
 | `src/components/map/IsochroneMap.tsx` | Leaflet map for isochrones: offline lat/lon grid by default, optional OSM tiles (off until switched on), draggable origin pins |
-| `src/components/map/RouteMap.tsx` | Leaflet map of polylines and pins (OpenFreeMap vector basemaps via MapLibre, or OSM raster tiles; see `BASEMAPS`) |
+| `src/components/map/RouteMap.tsx` | Leaflet map of polylines and pins. Default basemap is the offline grid; OpenFreeMap vector styles and OSM raster tiles are opt-in (see `BASEMAPS`) |
+| `src/components/map/grid.ts` | The offline background shared by both maps: lat/lon graticule with degree labels, themed, no requests |
+| `src/components/map/vectorBasemap.ts` | MapLibre GL vector styles, loaded by dynamic import only when a remote style is picked |
 | `src/components/ui/`, `layout/`, `theme/`, `src/lib/` | Taken from MonoRail |
 
 ## Adding a view
