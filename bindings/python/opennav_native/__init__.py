@@ -7,7 +7,10 @@
     routes = r.route_many([(src, dst), ...])                # Route or None per pair
 
 See bindings/README.md for build steps, the data contract and limitations.
+Opt-in passenger routing on a real RoadGraph (#81): `opennav_native.passenger.native_engine`.
 """
-from ._native import FRACTION_SLACK, Graph, NoRouteError, Route, Router, __version__
+from ._native import (FRACTION_SLACK, Graph, NoRouteError, PassengerGraph, PassengerPath, PassengerRouter, Route,
+                      Router, __version__)
 
-__all__ = ["FRACTION_SLACK", "Graph", "NoRouteError", "Route", "Router", "__version__"]
+__all__ = ["FRACTION_SLACK", "Graph", "NoRouteError", "PassengerGraph", "PassengerPath", "PassengerRouter", "Route",
+           "Router", "__version__"]

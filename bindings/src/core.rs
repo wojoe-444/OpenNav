@@ -123,6 +123,11 @@ impl Engine {
         &self.topo
     }
 
+    /// The weight set this engine routes with (read by the #81 passenger search).
+    pub fn weights(&self) -> &Weights {
+        &self.weights
+    }
+
     pub fn has_overlay(&self) -> bool {
         self.overlay.is_some()
     }

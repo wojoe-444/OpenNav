@@ -139,3 +139,84 @@ so changing the Python lists afterwards has no effect.
 * **Platforms.** Built and tested only on Windows x86-64 (Rust `stable-x86_64-pc-windows-gnu`,
   CPython 3.12, and the same wheel on 3.10 without SciPy: 26 passed, 3 live tests skipped). Linux and macOS builds use the same maturin commands but have not been run. No CI
   builds the wheel.
+
+## Passenger routing on a real `RoadGraph` (#81, opt-in)
+
+`opennav_native.passenger` runs the passenger pipeline of `opennav.engine` with snapping and
+search in Rust, on the same `RoadGraph` and `CostModel` objects the Python engine uses:
+
+```python
+from opennav.engine import Engine
+from opennav.engine.summary import route_summary
+from opennav.providers.opennav_local import OpenNavProvider
+from opennav_native.passenger import native_engine, supports
+
+eng = Engine.load("atlanta")             # local data only, as before
+fast = native_engine(eng)                # optional: native_engine(eng, tiles=tile_of_edge)
+assert supports("alternatives") and not supports("override_weights")
+result = OpenNavProvider().route_points(fast, request, origin, destination)   # full RouteResult
+dist_m, eta_s = route_summary(fast, origin, destination, departure)
+```
+
+`native_engine(eng)` has the `graph`, `model` and `router` attributes that `route_points` and
+`route_summary` read, so the result is the usual `RouteResult` (steps, summary, warnings,
+congestion, geometry, alternates). Nothing in `opennav` imports `opennav_native` (a test checks
+this in a fresh interpreter), so default behaviour does not change.
+
+| Piece | Where it runs | Oracle it mirrors |
+|---|---|---|
+| Snapping: k nearest densified vertices, projection, both directions of the piece, highway/ramp exclusion | Rust (`passenger.rs`, `SnapIndex`; grid index instead of `cKDTree`) | `Router.snap` |
+| Best path: line graph, exact turn costs, banned turns, start copies, partial first/last edges | Rust (`core::Engine`, the #58/#64 search, optional shortcut overlay) | `Router.search(alternatives=0)` |
+| Via-node alternatives: forward and backward full Dijkstra, stretch, share and local-optimality filters | Rust (`PassengerRouter::search`) | `Router.search` |
+| Per-traversal times and turn seconds | Rust | `Router.path_times` |
+| Traffic and turn **weights** (time-of-day model, params) | Python `CostModel`, passed in as arrays, cached per departure minute | `Router._weights` |
+| Guidance text, summary, warnings, congestion, geometry slicing, alternate naming | Python, unchanged code | `OpenNavProvider.route_points` |
+| `search(..., override=...)` (map matching, calibration) | not supported: `NotImplementedError` | |
+
+`CAPABILITIES` in `opennav_native.passenger` holds that table for checks at run time.
+
+### Evidence (offline, synthetic networks, Windows x86-64, Python 3.12, release build)
+
+* `cargo test --offline`: 5 more Rust tests (numpy-compatible sum and interpolation, snapping a
+  hand-built square, best path plus one alternative, stretch filter, errors).
+* `pytest bindings/tests/test_passenger.py` (13 tests) against the live Python engine. Networks
+  are built with `build_graph` from synthetic segments in `tmp_path`: the five fixture networks,
+  plus 12x9 jittered city grids with a motorway row, a US-41 primary, one-ways, gated roads and
+  4% random banned turns. Traffic changes by edge and hour.
+  * Snap parity (edges, fractions, point, distance) for every trip, including `allow_highway` and
+    the "no drivable road" case.
+  * `search` with 0 and 2 alternatives at three departure times and free flow. Seeds 11 and 23:
+    472 identical best paths and alternative sets, 329 alternatives, **0 ties, 0 mismatches**.
+    Times and turn seconds match to 1e-12.
+  * Full `route_points` output (every step's text, distance and duration, summary, warnings,
+    congestion, geometry, labels) is equal for all fixture queries and 15+ city trips with
+    alternates. `route_summary` matches to 1e-12.
+  * Shortcut tiles give the same best-path cost; NoRoute, empty-snap and override errors.
+* `python bindings/bench_passenger.py` (synthetic grid, warm weights, same machine):
+
+  | Graph | snap | best path | 2 alternatives | `route_points` with guidance | parity |
+  |---|---:|---:|---:|---:|---|
+  | 5,875 edges, 16,185 turns, 100 trips | 2,347 → 50,472 /s (x21) | 1,825 → 6,910 /s (x3.8) | 567 → 1,048 /s (x1.8) | 111 → 158 /s (x1.4) | 100/100 identical |
+  | 53,734 edges, 150,569 turns, 60 trips | 2,799 → 51,317 /s (x18) | 190 → 654 /s (x3.4) | 78 → 105 /s (x1.3) | 38 → 41 /s (x1.1) | 60/60 identical |
+
+  Python → native. Setup: `native_engine` 0.02 s / 0.11 s, compared with 1.0 s / 4.0 s to build
+  the Python `Router`. With alternatives, the two full Dijkstra searches and the Python guidance
+  take most of the time, so the gain there is small.
+
+### Limitations and remaining work for #81
+
+* **Traffic weights and guidance are still Python.** Rust routes on the weights `CostModel`
+  produces, and the provider's guidance code builds steps from the Rust paths. Moving the
+  time-of-day model and the guidance text into Rust is the remaining part of #81.
+* **Not checked on real map data or held-out Google cases.** That needs a built region (a
+  download), which this change does not use. Run `bench_passenger.py`'s checks on a region
+  graph before relying on it for Atlanta.
+* **Snap ties.** The grid index returns the same k nearest vertices as `cKDTree` except when
+  distances tie exactly at the k-th place. Ties between equal-cost paths can also resolve
+  differently than SciPy. None occurred in the tests above.
+* **Memory and #52.** Alternatives run two full searches with dense O(edges) arrays per query,
+  like the Python router. Each cached departure minute keeps one weight set (at most 4). This
+  does not move the 1 GB / 100,000 trips per hour goal.
+* The local-optimality test uses arc costs floored at 1e-6, while Python uses the raw
+  turn + edge cost. They differ only on arcs that cost less than a microsecond.
+* Built and tested on Windows only, like the rest of `bindings/`.
