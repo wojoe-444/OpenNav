@@ -1,0 +1,20 @@
+# Build file for the optional in-process extension only. The root `opennav` package does not
+# depend on it and is packaged separately by the root pyproject.toml.
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "opennav-native"
+version = "0.1.0"
+description = "In-process Python bindings for OpenNav's native Rust line-graph search"
+requires-python = ">=3.10"
+classifiers = ["Programming Language :: Rust", "Programming Language :: Python :: Implementation :: CPython", "Private :: Do Not Upload"]
+
+[project.optional-dependencies]
+test = ["pytest>=7", "numpy>=1.24"]
+
+[tool.maturin]
+features = ["python"]
+python-source = "python"
+module-name = "opennav_native._native"
