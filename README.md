@@ -43,7 +43,27 @@ opennav data build --region atlanta     # one time, data goes to the local data 
 opennav route "33.8976,-84.4945" "33.6392,-84.4430" --provider opennav --depart "wed 08:00"
 opennav score -v                        # compare with every stored Google response
 opennav calibrate                       # refit engine/params.json to all stored cases
+opennav evaluate --split splits/atlanta-corridor-holdout.json   # does a fit generalize? (never saves)
 ```
+
+## Corridor holdout: `opennav evaluate`
+
+`opennav calibrate` fits and scores on the same cases, so it cannot tell you whether a fit
+generalizes. `opennav evaluate --split PATH` keeps whole corridors (both directions, every
+departure time) out of the fit and measures them before and after:
+
+```json
+{"version": 1, "train": ["capitol-to-ponce-wed-0800", "..."], "holdout": ["decatur-to-lenox-wed-0800", "..."]}
+```
+
+`splits/atlanta-corridor-holdout.json` is a worked example. Before anything is fitted the split
+is rejected if a list is empty, has duplicate or unknown ids, the two lists overlap, or a train
+case shares its endpoints with a holdout case (same places in either direction, any time: reversed
+endpoint leakage). Each side must also have at least one case with a usable stored Google response.
+The fit then uses the training ids only, on a private copy of the engine with `save=False`; the
+same held-out ids are scored with the shipped parameters and again with the fitted ones. The
+report gives the case counts and the score and ETA MAE deltas (negative ETA MAE delta = better on
+unseen corridors). `opennav/engine/params.json` is never written, and neither is a score report.
 
 ## Visual review: `opennav serve`
 
@@ -128,6 +148,7 @@ opennav/
   data/              Overture download over HTTPS, region registry
   scoring.py         metrics vs ground truth; bench.py runs all cases
   calibrate.py       fits engine/params.json to ground truth
+  holdout.py         `opennav evaluate`: fit on train ids, score held-out corridors
   traffic.py         congestion by road, per-step delay estimates, route comparison notes
   cases.py           named test cases + stored provider responses + reference checks
   render.py          text panel, GeoJSON, standalone Leaflet map
@@ -135,6 +156,7 @@ opennav/
   cli.py             `opennav` command
 web/                 React review app (Vite, Tailwind, shadcn/ui), builds into opennav/viewer/static
 cases/               test case definitions (committed)
+splits/              versioned train/holdout case-id lists for `opennav evaluate`
 ```
 
 Every backend maps its answer into the same model, so adding Valhalla,

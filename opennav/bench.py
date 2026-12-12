@@ -71,7 +71,7 @@ def _write_report(payload: dict) -> Path:
 
 def run_all(case_ids: list[str] | None = None, verbose: bool = False, own_geocoder: bool = False,
             provider: OpenNavProvider | None = None, out=print) -> list[tuple[str, Score]]:
-    selected = list(case_ids or list_cases())
+    selected = list_cases() if case_ids is None else list(case_ids)
     results: list[tuple[str, Score]] = []
     skipped: list[str] = []
     errors_s: dict[str, float] = {}  # unrounded modeled - official best duration, seconds
