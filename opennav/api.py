@@ -311,6 +311,20 @@ class Region:
             raise ValueError(str(e)) from None
         return Trip(result=result, origin=o, destination=d, departure=when)
 
+    # ---- reachability
+    def isochrone(self, place: Place, minutes, *, depart: datetime | str | None = None,
+                  arrive: datetime | str | None = None, direction: str | None = None,
+                  traffic: bool | None = None):
+        """Drive-time bands around `place`: an `opennav.region_isochrone.Isochrone`.
+
+        `minutes` is one number or a list. Give `depart` (default: now) or `arrive`, parsed like
+        `route`'s `depart`. `direction` defaults to "outbound" (drive away from `place`) with `depart`
+        and "inbound" (drive to `place`) with `arrive`. With `arrive`, band m uses the traffic
+        snapshot at arrive - m. See docs/isochrone-api.md.
+        """
+        from .region_isochrone import isochrone
+        return isochrone(self, place, minutes, depart=depart, arrive=arrive, direction=direction, traffic=traffic)
+
     # ---- many-to-many (see opennav/matrix.py and docs/matrix.md)
     def _matrix_inputs(self, origins, destinations, depart):
         def points(name, places):

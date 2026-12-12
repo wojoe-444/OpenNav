@@ -6,6 +6,9 @@ function, `opennav.isochrones.isochrones(origins, thresholds, departure, *, dire
 profile, points)`, and share one request validator (`opennav/isochrone_cli.py`), so they accept and
 reject the same inputs.
 
+In a notebook, `Region.isochrone` wraps the same function for one place with departure or arrival
+times: see [isochrone-api.md](isochrone-api.md).
+
 Everything is offline and modeled. Nothing is downloaded or built: a request is answered only if the
 prebuilt road graph of the region that covers the origins already exists (`opennav data build`).
 Results are predictions from OpenNav's time-of-day traffic model, not observed traffic.
