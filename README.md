@@ -12,6 +12,12 @@ returns what a maps app shows for that trip:
 - alternate routes
 - route geometry (encoded polyline, GeoJSON, or an HTML map)
 
+The interactive HTML map draws routes and directions over a grid without
+requesting street tiles or remote scripts. In a trusted notebook, display a
+`RouteResult` with `opennav.render.show_map(result)` after importing
+`opennav.render`. If the frontend blocks scripted frames, save the map with
+`opennav.render.show_map(result).save("route.html")` and open it locally.
+
 ## OpenNav engine (our own router)
 
 `--provider opennav` is our own routing engine, built to match Google's answers
@@ -151,7 +157,7 @@ opennav/
   holdout.py         `opennav evaluate`: fit on train ids, score held-out corridors
   traffic.py         congestion by road, per-step delay estimates, route comparison notes
   cases.py           named test cases + stored provider responses + reference checks
-  render.py          text panel, GeoJSON, standalone Leaflet map
+  render.py          text panel, GeoJSON, offline SVG map and notebook display
   viewer/            `opennav serve`: comparison payloads, local HTTP + JSON API, built web app
   cli.py             `opennav` command
 web/                 React review app (Vite, Tailwind, shadcn/ui), builds into opennav/viewer/static

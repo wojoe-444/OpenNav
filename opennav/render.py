@@ -186,9 +186,9 @@ def to_html(result: RouteResult, *, title: str | None = None, attribution: str |
     payload = map_payload(result, attribution)
     if title is None:
         title = f"{payload['origin']} to {payload['destination']} · OpenNav"
-    return (_HTML.replace("__CSP__", _CSP)
-            .replace("__TITLE__", _ascii_html(title))
-            .replace("__DATA__", _script_json(payload)))
+    # Never expand template markers inside user-provided titles or route data.
+    before, after = _HTML.replace("__CSP__", _CSP).split("__DATA__")
+    return before.replace("__TITLE__", _ascii_html(title)) + _script_json(payload) + after
 
 
 class RouteMap:
@@ -207,7 +207,7 @@ class RouteMap:
         self.html = to_html(result, title=title, attribution=attribution)
 
     def _repr_html_(self) -> str:
-        return (f'<iframe srcdoc="{html.escape(self.html, quote=True)}" '
+        return (f'<iframe sandbox="allow-scripts" srcdoc="{html.escape(self.html, quote=True)}" '
                 f'style="width:100%;height:{self.height}px;border:1px solid rgba(127,127,127,.35);'
                 f'border-radius:8px" title="OpenNav route map" loading="lazy"></iframe>')
 
