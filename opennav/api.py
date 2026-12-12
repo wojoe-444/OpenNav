@@ -311,6 +311,61 @@ class Region:
             raise ValueError(str(e)) from None
         return Trip(result=result, origin=o, destination=d, departure=when)
 
+    # ---- many-to-many (see opennav/matrix.py and docs/matrix.md)
+    def _matrix_inputs(self, origins, destinations, depart):
+        def points(name, places):
+            if isinstance(places, (str, bytes)) or not hasattr(places, "__iter__"):
+                raise TypeError(f"{name} must be a list of places, not {type(places).__name__}")
+            out = []
+            for k, p in enumerate(places):
+                try:
+                    out.append(self.resolve(p))
+                except (ValueError, LookupError) as e:
+                    raise type(e)(f"{name}[{k}]: {e}") from None
+            return out
+        o = points("origins", origins)
+        d = o if destinations is None else points("destinations", destinations)
+        return o, d, self.departure(depart)
+
+    def _matrix_chunks(self, o, d, when, chunk_rows, alternatives):
+        from .matrix import iter_matrix_chunks
+
+        def recommended(origin, destination):
+            best = self.route(origin, destination, depart=when, alternatives=True).result.best
+            return best.distance_m, best.duration_s
+
+        return iter_matrix_chunks(self.engine, o, d, when, chunk_rows=chunk_rows,
+                                  traffic=self._provider.traffic_model,
+                                  route_one=recommended if alternatives else None)
+
+    def iter_matrix(self, origins, destinations=None, depart: datetime | str | None = None, *,
+                    chunk_rows: int = 64, alternatives: bool = False):
+        """Stream the origin x destination matrix as `MatrixChunk`s of whole origin rows, in order.
+
+        Every input is resolved (and validated) before any routing; `destinations=None` means
+        `origins`. One departure (default: now, region-local) applies to every cell.
+        Set alternatives=True to match the recommended route, at higher cost."""
+        from .matrix import check_chunk_rows
+        check_chunk_rows(chunk_rows)
+        o, d, when = self._matrix_inputs(origins, destinations, depart)
+        return self._matrix_chunks(o, d, when, chunk_rows, alternatives)
+
+    def matrix(self, origins, destinations=None, depart: datetime | str | None = None, *,
+               chunk_rows: int = 64, alternatives: bool = False):
+        """Travel time and distance for every origin x destination pair, as one dense `Matrix`.
+
+        Cell (i, j) matches `route(origins[i], destinations[j], depart, alternatives=alternatives)`,
+        in meters and seconds; cells with no route are NaN with a `status`. Refuses more than
+        `opennav.matrix.MAX_MATRIX_CELLS` cells: use `iter_matrix` for those."""
+        from .matrix import MAX_MATRIX_CELLS, Matrix, check_chunk_rows
+        check_chunk_rows(chunk_rows)
+        o, d, when = self._matrix_inputs(origins, destinations, depart)
+        if len(o) * len(d) > MAX_MATRIX_CELLS:
+            raise ValueError(f"{len(o)} x {len(d)} = {len(o) * len(d):,} cells is more than "
+                             f"{MAX_MATRIX_CELLS:,}; stream it with Region.iter_matrix instead")
+        chunks = self._matrix_chunks(o, d, when, chunk_rows, alternatives)
+        return Matrix.from_chunks(o, d, when, chunks)
+
 
 def regions() -> dict[str, bool]:
     """Configured regions and whether each one's prebuilt road data is on this machine."""

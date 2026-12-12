@@ -69,6 +69,11 @@ segments are present, it is rebuilt locally (no network).
 
 The engine is cached per process, so calling `nav.open("atlanta")` again is cheap.
 
+To see, install, update or remove region data from Python, use `nav.installed_regions()`,
+`nav.inspect(name)`, `nav.download(name, addresses=True)`, `nav.update(name)` and
+`nav.remove(name)`; see [regions.md](regions.md). Only `download` and `update` use the network.
+After an update or removal the cached engine is dropped. Call `nav.open` again to use the new data.
+
 ## Inputs
 
 Origins and destinations accept:

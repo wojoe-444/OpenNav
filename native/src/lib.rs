@@ -24,6 +24,7 @@ pub mod partition;
 pub mod router;
 pub mod search;
 mod tiled;
+mod transit;
 
 pub use graph::{Mismatch, Topology, Weights, WeightsKey};
 pub use overlay::Overlay;

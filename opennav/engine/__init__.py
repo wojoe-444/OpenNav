@@ -4,9 +4,9 @@
     eng = Engine.load("atlanta")          # local data only; never downloads
     result = eng.route(request)
 
-Road data is downloaded only by the explicit `opennav data build --region NAME` command
-(`ensure_region(name, download=True)`). Everything else, `Engine.load` included, uses the
-local data dir and raises `RegionNotBuiltError` with the command to run when data is missing.
+Download road data explicitly with region download, region update or data build.
+`Engine.load` uses local files and raises `RegionNotBuiltError` with the command to
+run when data is missing.
 """
 from __future__ import annotations
 

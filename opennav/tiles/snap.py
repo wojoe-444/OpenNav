@@ -174,9 +174,11 @@ def _hysteresis_walk(cands: list) -> tuple:
 
 
 def box_distances(boxes, query, scale):
-    lower, upper = boxes[:, [0, 2]] * scale, boxes[:, [1, 3]] * scale
-    gap = np.maximum(np.maximum(lower - query, query - upper), 0.0)
-    return np.hypot(gap[:, 0], gap[:, 1])
+    s0, s1 = scale[0], scale[1]
+    q0, q1 = query[0], query[1]
+    g0 = np.maximum(np.maximum(boxes[:, 0] * s0 - q0, q0 - boxes[:, 1] * s0), 0.0)
+    g1 = np.maximum(np.maximum(boxes[:, 2] * s1 - q1, q1 - boxes[:, 3] * s1), 0.0)
+    return np.hypot(g0, g1)
 
 
 def _raw_batches(router, order, tdist, q, k, r_max, kth):
