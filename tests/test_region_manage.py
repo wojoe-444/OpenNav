@@ -223,6 +223,26 @@ def test_failed_first_download_leaves_nothing(fake):
     assert leftovers(nav.inspect(NAME).path.parent) == []
 
 
+def test_legacy_refresh_is_staged(fake):
+    args = ["data", "build", "--region", NAME, "--refresh", "--addresses"]
+    assert cli.main(args) == 0
+    d = nav.inspect(NAME).path
+    before = snapshot(d)
+    fake.fail = "addresses"
+    assert cli.main(args) == 2
+    assert snapshot(d) == before
+
+
+def test_update_preserves_unmanaged_files(fake):
+    d = nav.download(NAME, log=quiet).path
+    (d / "notes.txt").write_text("keep me")
+    before = snapshot(d)
+    fake.calls.clear()
+    with pytest.raises(manage.RegionDataError, match="unmanaged entry"):
+        nav.update(NAME, log=quiet)
+    assert snapshot(d) == before and not fake.calls
+
+
 def test_update_requires_an_installation(fake):
     with pytest.raises(manage.RegionDataError, match="not installed; use download"):
         nav.update(NAME, log=quiet)
@@ -280,6 +300,10 @@ def test_unconfigured_leftover_region_is_listed_and_removable(fake):
     assert info.status == "ready"  # inventory reads metadata only; it does not validate graphs
     with pytest.raises(manage.RegionDataError, match="unknown region"):
         nav.download("old-city", log=quiet)
+    with pytest.raises(manage.RegionDataError, match="unmanaged entry"):
+        nav.remove("old-city", log=quiet)
+    assert (d / "notes.txt").read_text() == "not ours"
+    (d / "notes.txt").unlink()
     nav.remove("old-city", log=quiet)
     assert not d.exists()
 

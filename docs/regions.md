@@ -44,6 +44,8 @@ atlanta: ready
 ```
 
 `opennav data build --region NAME` still works as before (download if missing, then build).
+With `--refresh`, it stages and verifies the replacement before swapping it in.
+Without `--addresses`, a refresh keeps existing address data.
 `opennav region` is the managed path, with staged updates, a manifest and removal.
 
 ## Python
@@ -90,7 +92,9 @@ errors propagate as they happen. In every case the existing installation is unch
 - **Safe paths.** Region names must match `[a-z0-9][a-z0-9_-]*` (max 64 characters). Region
   directories that are links, or that resolve outside the data dir, are refused. A per-region
   lock file (`regions/.<name>.lock`) stops two processes from changing a region at once.
-  Inventory ignores anything in `regions/` it did not create.
+  A whole-region replacement or removal stops if it finds unrelated files in
+  the region folder. Move those files elsewhere before retrying. After a crash,
+  check that no process is changing the region before removing a stale lock file.
 - **Cheap inventory.** Listing and inspection read file sizes and Parquet footers only. They
   never load a graph, so they stay fast and small next to the 1 GB budget in #52.
 

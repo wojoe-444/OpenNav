@@ -398,6 +398,7 @@ def _transaction(name: str, decide: Callable[[RegionInfo], set[str]], *, release
         fetch = decide(before)
         if not fetch:
             return before
+        _check_managed_files(d)
         build = "segments" in fetch
         replaced = {"graph"} | fetch if build else set(fetch)
         _check_space(root, sum(c.bytes for k, c in before.components.items() if k in replaced and c.present))
@@ -443,12 +444,22 @@ def _transaction(name: str, decide: Callable[[RegionInfo], set[str]], *, release
         return _info(name, d)
 
 
+def _check_managed_files(d: Path) -> None:
+    """Never discard unrelated files alongside a region."""
+    if d.exists():
+        managed = {MANIFEST, *(fname for fname, _ in COMPONENTS.values())}
+        for child in d.iterdir():
+            if child.name not in managed or child.is_symlink() or not child.is_file():
+                raise RegionDataError(f"refusing to replace or remove {d}: unmanaged entry {child.name!r}")
+
+
 def _swap(stage: Path, d: Path) -> None:
     """Replace `d` with `stage`: move the old dir aside, move the new one in, delete the old one.
     If the second rename fails the old dir is moved back; a crash in between is undone by `_recover`."""
     backup = d.parent / f"{_BACKUP}{d.name}-{secrets.token_hex(4)}"
     had_old = d.exists()
     if had_old:
+        _check_managed_files(d)
         try:
             os.replace(d, backup)
         except OSError as e:
@@ -522,6 +533,7 @@ def remove(name: str, *, addresses_only: bool = False, log: Callable[..., Any] =
                 os.replace(tmp, d / MANIFEST)
             log(f"{name}: removed address points ({human_bytes(before.components['addresses'].bytes)})")
         else:
+            _check_managed_files(d)
             trash = d.parent / f"{_STAGING}{name}-{secrets.token_hex(4)}"
             try:
                 os.replace(d, trash)  # one rename: the region disappears atomically

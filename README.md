@@ -55,10 +55,10 @@ opennav evaluate --split splits/atlanta-corridor-holdout.json   # does a fit gen
 ## Offline by default
 
 Routing, geocoding, sweeps, batch, isochrones, scoring and the viewer's model all run on local
-data only. Exactly one command downloads map data: `opennav data build --region NAME` (road
-segments, ~450 MB once for Atlanta), plus `--addresses` for the address points the geocoder
-uses. Everything else reads the local data dir and, when something is missing, stops with an
-error that names the command to run:
+data only. To fetch road data, use `opennav region download NAME` or
+`opennav data build --region NAME` (~450 MB for Atlanta). Add `--addresses` for
+local geocoding. Use `opennav region update NAME` to refresh an installation.
+Routing stops with setup instructions when data is missing.
 
 ```text
 $ opennav route 33.8976,-84.4945 33.6392,-84.4430 --depart "wed 08:00"

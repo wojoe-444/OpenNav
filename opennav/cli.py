@@ -119,8 +119,7 @@ def main(argv: list[str] | None = None) -> int:
 
     dt = sub.add_parser("data", help="road data management")
     dsub = dt.add_subparsers(dest="data_cmd", required=True)
-    db = dsub.add_parser("build", help="download (if needed) and build a region's road graph; "
-                                       "the only command that downloads map data")
+    db = dsub.add_parser("build", help="download (if needed) and build a region's road graph")
     db.add_argument("--region", default="atlanta")
     db.add_argument("--refresh", action="store_true", help="re-download the road data")
     db.add_argument("--addresses", action="store_true", help="also download address points for geocoding")
@@ -195,13 +194,19 @@ def main(argv: list[str] | None = None) -> int:
             from .data import overture
             from .data.regions import REGIONS, region_dir
             from .engine import ensure_region
-            d = region_dir(args.region)
             if args.refresh:
-                for f in ("segments.parquet", "graph.pkl"):
-                    (d / f).unlink(missing_ok=True)
+                from . import manage
+                try:
+                    change = manage.update if manage.inspect(args.region).installed else manage.download
+                    info = change(args.region, addresses=args.addresses)
+                except (manage.RegionDataError, OSError) as exc:
+                    print(f"error: {exc}", file=sys.stderr)
+                    return 2
+                print(f"graph ready: {info.path / 'graph.pkl'}")
+                return 0
             print(f"graph ready: {ensure_region(args.region, download=True)}")
             if args.addresses:
-                overture.fetch_addresses(REGIONS[args.region], d / "addresses.parquet")
+                overture.fetch_addresses(REGIONS[args.region], region_dir(args.region) / "addresses.parquet")
             return 0
 
         if args.cmd == "route":
