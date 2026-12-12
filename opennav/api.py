@@ -210,6 +210,15 @@ class Trip:
         from .render import to_text
         return to_text(self.result, show_steps=steps)
 
+    def map(self, *, height: int = 560, title: str | None = None, attribution: str | None = None):
+        """An offline, interactive map of every route (recommended + alternatives).
+
+        As the last expression in a notebook cell it renders inline; `.save(path)` writes a
+        standalone HTML page; `.html` is that page. Thin wrapper over `opennav.render.show_map`.
+        `attribution` overrides the road-data credit (for example, for your own data)."""
+        from .render import show_map
+        return show_map(self.result, height=height, title=title, attribution=attribution)
+
     def __str__(self) -> str:
         return self.text()
 

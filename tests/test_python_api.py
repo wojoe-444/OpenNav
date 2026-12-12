@@ -142,6 +142,25 @@ def test_geojson(region):
     json.dumps(trip.to_dict())
 
 
+def test_trip_map_wraps_show_map(region, tmp_path):
+    from opennav.render import RouteMap, to_html
+    trip = region.route(ORIGIN, DEST, depart=WHEN)
+    m = trip.map()
+    assert isinstance(m, RouteMap) and m.height == 560
+    assert m.html == to_html(trip.result)  # same page as render.show_map / to_html
+    assert m.html.count('"rank":') == len(trip.options)  # every route is drawn
+    assert "<iframe srcdoc=" in m._repr_html_() and "https://" not in m.html
+    custom = trip.map(height=300, title="Commute", attribution="My roads")
+    assert custom.height == 300 and "<title>Commute</title>" in custom.html and "My roads" in custom.html
+    assert custom.html == to_html(trip.result, title="Commute", attribution="My roads")
+    saved = custom.save(tmp_path / "trip.html")
+    assert saved.read_text(encoding="ascii") == custom.html
+    with pytest.raises(ValueError, match="height"):
+        trip.map(height=100)
+    with pytest.raises(TypeError):
+        trip.map(300)  # options are keyword-only
+
+
 def test_no_alternatives(region):
     trip = region.route(ORIGIN, DEST, depart=WHEN, alternatives=False)
     assert trip.alternatives == [] and len(trip.options) == 1
