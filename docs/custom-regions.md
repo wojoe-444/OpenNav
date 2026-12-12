@@ -226,9 +226,8 @@ Building uses the unchanged #57 builder, so routing accuracy on a custom region 
 - **No live Overture or http test:** the downloader and http mirrors are exercised only through stubs. The
   real extractor is the existing `opennav.data.overture`, unchanged. The Overture bucket URL is not
   configurable, so an Overture mirror would need a change there.
-- **No hosting:** nothing is published, and the library index is local. Two processes importing into one
-  library at the same moment can race on `index.json`; the last writer wins, and the pack files themselves
-  stay correct.
+- The library is local. Imports use an OS lock on `.import.lock` so concurrent writers preserve
+  each other's entries in `index.json`. Leave this file in place. On Windows a busy lock can time out.
 - **Not wired into the root CLI or `Engine`:** use `python -m opennav.tiles.region` and `open_region` with
   `TileRouter`. The `opennav` command, `opennav.data.regions` and packaging are unchanged.
 - **Car profile only and no sidecar served in place:** both as in #57 and #70. `--snap-order` packs the

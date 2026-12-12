@@ -253,12 +253,16 @@ def test_imported_region_routes_like_the_monolithic_oracle(built, tmp_path):
 
 
 def test_region_for_picks_the_smallest_cover(built, src, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
     lib = tmp_path / "lib"
-    R.import_pack(built["out"], lib, **QUIET)
     big = R.Bounds(LON0 - 0.001, LAT0 - 0.001, LON0 + (NX + 1) * STEP, LAT0 + (NY + 1) * STEP)
     bigger = R.build_region([src["whole"]], tmp_path / "wide.opennav", bounds=big, name="southsea-wide",
                             attribution=ATTR, tile_target_edges=200, **QUIET)
-    R.import_pack(bigger["path"], lib, **QUIET)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        imports = [pool.submit(R.import_pack, path, lib, **QUIET)
+                   for path in (built["out"], bigger["path"])]
+        for job in imports:
+            job.result(timeout=30)
     inside = (LAT0 + 5 * STEP, LON0 + 5 * STEP)
     edge = (LAT0 + 15 * STEP, LON0 + 20 * STEP)
     assert R.region_for(lib, [inside]) == "southsea"

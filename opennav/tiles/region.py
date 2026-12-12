@@ -47,6 +47,7 @@ import secrets
 import shutil
 import sys
 import tempfile
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -662,6 +663,22 @@ def _load_index(library: Path) -> dict:
     return idx
 
 
+@contextmanager
+def _library_writer(library: Path):
+    """Serialize pack publication and index updates. Closing releases the OS lock."""
+    library.mkdir(parents=True, exist_ok=True)
+    # Keep the lock file so waiting writers always lock the same inode.
+    with (library / ".import.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def import_pack(path: Path, library: Path, *, expected_sha256: str | None = None, log=print) -> dict:
     """Verify a region pack and add it to `library` (a directory), offline.
 
@@ -676,6 +693,13 @@ def import_pack(path: Path, library: Path, *, expected_sha256: str | None = None
         raise PackIntegrityError(f"{path}: SHA-256 {sha} is not the expected {expected_sha256}")
     validate(path, deep=True)
     region = read_region(path)
+    with _library_writer(library):
+        entry = _publish_pack(path, library, size, sha, region)
+    log(f"imported {entry['name']} ({entry['data_version']}) into {library}")
+    return entry
+
+
+def _publish_pack(path, library, size, sha, region):
     name, dv = region["name"], region["tiles"]["data_version"]
     fname = re.sub(r"[^A-Za-z0-9._-]", "_", dv) + ".opennav"
     target_dir = library / name
@@ -699,7 +723,6 @@ def import_pack(path: Path, library: Path, *, expected_sha256: str | None = None
     idx = _load_index(library)
     idx["regions"][name] = entry
     _write_json_atomic(library / INDEX_FILE, idx)
-    log(f"imported {name} ({dv}) into {library}")
     return entry
 
 
