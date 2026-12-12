@@ -60,6 +60,10 @@ jobs:
           OPENNAV_NATIVE: ${{ matrix.python-version == '3.12' && 'required' || 'off' }}
         run: python -m pip install -e ".[dev]"
 
+      - name: Enable the offline quickstart test in a real Jupyter kernel
+        if: matrix.python-version == '3.12'
+        run: python -m pip install nbclient nbformat ipykernel
+
       - name: Run tests (data dir under runner temp)
         env:
           OPENNAV_DATA_DIR: ${{ runner.temp }}/opennav-data

@@ -26,7 +26,7 @@ is published.
 | Linux ARM64 (glibc ≥ 2.28) | `ubuntu-24.04-arm` | `cp310-abi3-manylinux_*_aarch64` |
 | Windows x64 | `windows-latest` | `cp310-abi3-win_amd64` |
 | macOS Intel (≥ 11) | `macos-15-intel` | `cp310-abi3-macosx_11_0_x86_64` |
-| macOS Apple silicon (≥ 11) | `macos-14` | `cp310-abi3-macosx_11_0_arm64` |
+| macOS Apple silicon (≥ 11) | `macos-15` | `cp310-abi3-macosx_11_0_arm64` |
 
 Not built: musl Linux (Alpine), 32-bit Windows and Linux, Windows ARM64, PyPy, free-threaded
 CPython. On those platforms `pip install` falls back to the sdist (see below).
