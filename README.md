@@ -18,6 +18,21 @@ requesting street tiles or remote scripts. In a trusted notebook, display a
 `opennav.render`. If the frontend blocks scripted frames, save the map with
 `opennav.render.show_map(result).save("route.html")` and open it locally.
 
+## Try OpenNav in Jupyter
+
+From the repository root, install the package and launch the
+[quickstart notebook](examples/quickstart.ipynb).
+
+```bash
+python -m pip install -e . jupyterlab
+python -m jupyter lab examples/quickstart.ipynb
+```
+
+Run all cells to compare routes across a fictional town, display an interactive
+map with `trip.map()`, and see how departure time changes the estimated drive.
+After installation the example runs offline without a map download or API key.
+See the [Python guide](docs/python.md) for routing on real roads.
+
 ## OpenNav engine (our own router)
 
 OpenNav is our own routing engine (the default `--provider`), built to match Google's answers
@@ -55,10 +70,10 @@ opennav evaluate --split splits/atlanta-corridor-holdout.json   # does a fit gen
 ## Offline by default
 
 Routing, geocoding, sweeps, batch, isochrones, scoring and the viewer's model all run on local
-data only. Exactly one command downloads map data: `opennav data build --region NAME` (road
-segments, ~450 MB once for Atlanta), plus `--addresses` for the address points the geocoder
-uses. Everything else reads the local data dir and, when something is missing, stops with an
-error that names the command to run:
+data only. To fetch road data, use `opennav region download NAME` or
+`opennav data build --region NAME` (~450 MB for Atlanta). Add `--addresses` for
+local geocoding. Use `opennav region update NAME` to refresh an installation.
+Routing stops with setup instructions when data is missing.
 
 ```text
 $ opennav route 33.8976,-84.4945 33.6392,-84.4430 --depart "wed 08:00"
@@ -81,6 +96,11 @@ never goes online), or pass 'lat,lon' instead
   Fetching or refreshing requires an explicit provider, even with a configured key.
 - A graph older than `engine/graph.py` is still rebuilt automatically from the local segments
   file (no network). If the segments file is gone too, the same build error is raised.
+- **Managing installed data (#69):** `opennav region list | inspect | download | update | remove`
+  (and `nav.installed_regions()`, `nav.inspect()`, `nav.download()`, `nav.update()`,
+  `nav.remove()`) show each region's coverage, Overture release and size. They install the
+  optional address points and replace data atomically, keeping the old copy if anything
+  fails. Only `download` and `update` use the network. See [docs/regions.md](docs/regions.md).
 
 **Breaking changes (#61):**
 
