@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Union
@@ -395,7 +395,6 @@ def route_with_overlay(engine, request, overlay: TrafficOverlay, *, traffic: boo
     `request.origin`/`destination` must be "lat,lon" here (no geocoding, so no address is
     looked up anywhere). The departure (or `clock()`, default now) is read as local time.
     """
-    from .engine.overlay import overlay_engine
     from .providers.base import ProviderError
     from .providers.opennav_local import OpenNavProvider, parse_latlon
 
@@ -403,7 +402,17 @@ def route_with_overlay(engine, request, overlay: TrafficOverlay, *, traffic: boo
     if o is None or d is None:
         raise ProviderError("route_with_overlay needs 'lat,lon' origin and destination")
     prov = OpenNavProvider(alternatives=alternatives, traffic_model=traffic, clock=clock)
-    departure = request.departure or prov._clock()
+    if request.departure is None:
+        request = replace(request, departure=prov._clock())
+    return _route_points(engine, request, overlay, prov, o, d)
+
+
+def _route_points(engine, request, overlay, prov, o, d) -> OverlayResult:
+    """Apply the same resolved endpoints and departure to every part of the query."""
+    from .engine.overlay import overlay_engine
+
+    departure = request.departure
+    traffic = prov.traffic_model
     view = overlay_engine(engine, overlay, departure)
     result = prov.route_points(view, request, o, d)
 

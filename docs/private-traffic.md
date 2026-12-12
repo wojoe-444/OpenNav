@@ -43,6 +43,23 @@ mine.save("my-overlay.json")                       # the only way an overlay is 
 `trip.result` is an ordinary `RouteResult`; a route that used overlay entries gets a warning line
 naming the overlay, so a copied answer still says it is not the shared model's.
 
+## Use an overlay in a notebook
+
+Pass the overlay to one trip on a loaded region. The usual endpoint formats,
+region timezone, and alternative routes work as they do for ordinary trips.
+
+```python
+import opennav as nav
+
+atl = nav.open("atlanta")
+detour = atl.route((33.89, -84.49), (33.64, -84.44), depart="wed 08:00", overlay=mine)
+detour.overlay.routes[0].modeled_s, detour.overlay.routes[0].overlay_s
+detour.map()
+```
+
+Subsequent calls without `overlay=` use the original model. Matrices, isochrones,
+the CLI and native routing do not apply these overlays.
+
 ## Three estimates, side by side
 
 For every route, along the same path:
@@ -121,8 +138,8 @@ query. Overlays are opt-in, so the default routing path and its resource use (#5
 
 - **Python router only.** Overlays go through `opennav.engine.search.Router`. The native summary
   kernel (`opennav.engine.native`), batch routing and isochrones do not read overlays yet.
-- **Not on the public `opennav.Region`/CLI yet.** Use `opennav.overlay.route_with_overlay` or
-  `overlay_engine` directly; wiring into `api.py`, the CLI and region packs is a follow-up.
+- Region packs and CLI commands do not load private overlays. Supply one explicitly
+  to `Region.route` in Python.
 - **Closures are fixed at the departure.** A closure that starts or ends mid-trip is applied as it
   stands when you leave. Observations and costs are also evaluated at the departure time, as the
   shared traffic model is.

@@ -98,6 +98,30 @@ def plain(fb, eng, r):
 
 
 # ---- baseline: an empty overlay is exactly the shared model
+def test_overlay_reads_clock_once(town):
+    fb, eng = town
+    request = req(fb, when=None)
+    ticks = iter([PEAK])
+    out = ov.route_with_overlay(eng, request, ov.TrafficOverlay(), clock=lambda: next(ticks))
+    assert request.departure is None
+    assert out.result.request.departure == PEAK
+
+
+def test_region_overlay_returns_trip_and_keeps_plain_routing_unchanged(town):
+    from opennav import Region
+    fb, eng = town
+    region = Region(eng, timezone="UTC")
+    endpoints = fb.PLACES["Old Mill"], fb.PLACES["Lakeside Hospital"]
+    closure = ov.TrafficOverlay("bridge repair", [ov.Closure(expressway_bridge(fb), SRC)])
+    before = region.route(*endpoints, depart=PEAK)
+    detour = region.route(*endpoints, depart=PEAK, overlay=closure, alternatives=False)
+    assert len(detour.options) == len(detour.overlay.routes) == 1
+    assert detour.overlay.closures_active[0].provenance == SRC
+    assert detour.overlay.routes[0].overlay_s == detour.result.best.duration_s
+    assert detour.minutes > before.minutes
+    assert before.overlay is None and region.route(*endpoints, depart=PEAK).minutes == before.minutes
+
+
 def test_empty_overlay_matches_plain_routing(town):
     fb, eng = town
     r = req(fb)

@@ -19,11 +19,14 @@ import math
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, NamedTuple, Union
+from typing import TYPE_CHECKING, Any, NamedTuple, Union
 from zoneinfo import ZoneInfo
 
 from .models import METERS_PER_MILE, Route, RouteRequest, RouteResult, Step
 from .providers.base import ProviderError
+
+if TYPE_CHECKING:
+    from .overlay import OverlayResult, TrafficOverlay
 
 __all__ = ["LatLon", "Place", "Region", "RegionNotAvailable", "RouteOption", "Trip", "open", "regions"]
 
@@ -170,6 +173,7 @@ class Trip:
     origin: LatLon
     destination: LatLon
     departure: datetime  # the departure actually modeled (timezone-aware)
+    overlay: OverlayResult | None = None
 
     @property
     def best(self) -> RouteOption:
@@ -298,18 +302,24 @@ class Region:
 
     # ---- routing
     def route(self, origin: Place, destination: Place, depart: datetime | str | None = None, *,
-              alternatives: bool = True) -> Trip:
-        """Route between two places at `depart` (default: now, region-local time)."""
+              alternatives: bool = True, overlay: TrafficOverlay | None = None) -> Trip:
+        """Route at region-local time. A private overlay applies only to this query."""
         o, d = self.resolve(origin), self.resolve(destination)
         when = self.departure(depart)
         request = RouteRequest(origin=origin if isinstance(origin, str) else str(o),
                                destination=destination if isinstance(destination, str) else str(d),
                                departure=when, alternatives=alternatives)
+        details = None
         try:
-            result = self._provider.route_points(self.engine, request, o, d)
+            if overlay is None:
+                result = self._provider.route_points(self.engine, request, o, d)
+            else:
+                from .overlay import _route_points
+                details = _route_points(self.engine, request, overlay, self._provider, o, d)
+                result = details.result
         except ProviderError as e:
             raise ValueError(str(e)) from None
-        return Trip(result=result, origin=o, destination=d, departure=when)
+        return Trip(result=result, origin=o, destination=d, departure=when, overlay=details)
 
     # ---- many-to-many (see opennav/matrix.py and docs/matrix.md)
     def _matrix_inputs(self, origins, destinations, depart):
