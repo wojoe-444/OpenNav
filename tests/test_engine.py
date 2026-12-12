@@ -694,7 +694,7 @@ def _assert_steps_follow_route(router, route):
     assert steps[0].geometry[0] == pytest.approx(route.geometry[0], abs=1e-9)
     assert steps[-1].geometry[-1] == pytest.approx(route.geometry[-1], abs=1e-9)
     joined = join_parts([np.array(s.geometry) for s in steps])
-    assert joined == pytest.approx(route.geometry, abs=1e-9)
+    np.testing.assert_allclose(joined, route.geometry, atol=1e-9, rtol=0)
     for s in steps:
         assert _metres(router, s.geometry) == pytest.approx(s.distance_m, rel=0.02)
     assert sum(_metres(router, s.geometry) for s in steps) == pytest.approx(route.distance_m, rel=0.02)
