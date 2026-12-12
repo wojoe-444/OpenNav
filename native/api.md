@@ -136,8 +136,10 @@ Example output (Fernbrook, Wednesday 08:00, `grid:4x4`):
 * `examples/route.rs` is a minimal consumer, and the doc test in `src/api.rs` is compiled too.
 * The existing `tests/parity.rs` and `tests/handbuilt.rs` are unchanged.
 
-Package dry-run: `cargo package --offline --locked --manifest-path native/Cargo.toml`. It builds and
-tests the packaged crate in isolation. It warns that no license is set; the repository has no license
+Package dry-run: `cargo package --offline --locked --manifest-path native/Cargo.toml` packs the files
+in `include` and builds the packaged crate in isolation. Running `cargo test --offline --locked` inside
+`native/target/package/opennav-shortcuts-0.0.0/` passes, so the package carries everything its tests
+need. It warns that no license is set; the repository has no license
 file to point at. Nothing is published.
 
 ## Limits
