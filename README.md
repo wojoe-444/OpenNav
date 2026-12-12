@@ -18,6 +18,21 @@ requesting street tiles or remote scripts. In a trusted notebook, display a
 `opennav.render`. If the frontend blocks scripted frames, save the map with
 `opennav.render.show_map(result).save("route.html")` and open it locally.
 
+## Try OpenNav in Jupyter
+
+From the repository root, install the package and launch the
+[quickstart notebook](examples/quickstart.ipynb).
+
+```bash
+python -m pip install -e . jupyterlab
+python -m jupyter lab examples/quickstart.ipynb
+```
+
+Run all cells to compare routes across a fictional town, display an interactive
+map with `trip.map()`, and see how departure time changes the estimated drive.
+After installation the example runs offline without a map download or API key.
+See the [Python guide](docs/python.md) for routing on real roads.
+
 ## OpenNav engine (our own router)
 
 OpenNav is our own routing engine (the default `--provider`), built to match Google's answers
@@ -130,7 +145,12 @@ engine or params change. The URL keeps the page state
 (`#/compare?case=smyrna-to-atl&tab=steps&map=split`).
 
 It binds to 127.0.0.1 only and reads ground truth from the local data dir, so
-nothing leaves the machine. Only Python is needed to run it: the built web app
+nothing leaves the machine. The maps are offline by default too: both the
+comparison and isochrone views draw on a locally rendered latitude/longitude
+grid with a scale bar, and the bundled fonts are local files, so the browser
+makes no requests beyond 127.0.0.1. Street basemaps (OpenFreeMap vector styles
+or OpenStreetMap tiles) are opt-in under **Layers** / **Map** and are marked
+"online", since they send the map view to those servers. Reloading the viewer always resets both maps to offline mode. Only Python is needed to run it: the built web app
 ships in `opennav/viewer/static/`. The source is the React app in `web/`
 (see [web/README.md](web/README.md)); it is structured like
 [MonoRail](https://github.com/wojoe-444/MonoRail) and adding a view is a new
