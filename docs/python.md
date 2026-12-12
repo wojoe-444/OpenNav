@@ -106,6 +106,14 @@ trips with the same origin and is faster than a Python loop.
 already have, for example one built from your own Overture extract or one with calibrated
 parameters (`Engine.load("atlanta").with_params(params)`).
 
+## Native line-graph search
+
+`opennav.accel` exposes the Rust search that ships in the `opennav` wheel (#64, #73): `Graph`,
+`Router`, `route` and `route_many` over a line graph that you supply. It is a separate,
+lower-level API: `nav.open`, `Region.route` and the CLI do not use it. Check
+`accel.available()` first. See `bindings/README.md` for the API and `docs/packaging.md` for
+platforms.
+
 ## Limitations
 
 - Regions: only those in `opennav/data/regions.py` (Atlanta today). `nav.open` does not

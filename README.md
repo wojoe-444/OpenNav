@@ -225,8 +225,14 @@ private repo).
 
 ## Usage
 
+Install a prebuilt wheel (`opennav-*.whl` from the `opennav-dist` artifact of the Wheels workflow;
+no Rust needed, works air-gapped). It contains the package, its data, the CLI and the Rust
+extension `opennav.accel`. See [docs/packaging.md](docs/packaging.md) for platforms, offline
+installation, source builds and limitations. For development, from a checkout:
+
 ```bash
-pip install -e '.[dev]'
+pip install -e '.[dev]'                 # compiles the Rust extension if Rust is installed
+                                        # (OPENNAV_NATIVE=off for pure Python)
 export GOOGLE_MAPS_API_KEY=...        # key with the Routes API enabled
 
 # Pilot test case (calls Google once, then reuses the stored response)

@@ -1,0 +1,10 @@
+# The sdist carries the Rust sources the extension is compiled from (bindings/ and its path
+# dependency native/). Build outputs, fixtures and tooling stay out.
+include setup.py
+include bindings/Cargo.toml bindings/Cargo.lock
+recursive-include bindings/src *.rs
+include native/Cargo.toml native/Cargo.lock
+recursive-include native/src *.rs
+prune bindings/target
+prune native/target
+global-exclude *.pyd *.so *.dll *.dylib *.pyc
