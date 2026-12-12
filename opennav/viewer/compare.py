@@ -9,6 +9,7 @@ nothing here writes into the repo.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import threading
 import time
@@ -20,7 +21,9 @@ from typing import Any, Callable
 import numpy as np
 from scipy.spatial import cKDTree
 
+from .. import cases as cases_mod
 from ..cases import Case, UnusableTruthError, latest_truth, list_cases, stored_payloads
+from ..engine.profile import Params
 from ..models import METERS_PER_MILE, Route, RouteRequest, RouteResult
 from ..providers import GoogleRoutesProvider
 
@@ -117,12 +120,22 @@ def _ll(text: str | None):
     return lat, lon
 
 
+def current_params() -> Params:
+    """The parameters on disk right now (defaults if the file is absent)."""
+    return Params.load(PARAMS_PATH)
+
+
 def run_opennav(case: Case, truth: RouteResult | None) -> RouteResult:
     """Our engine. With ground truth: on Google's resolved endpoints and departure,
     as `opennav score` does. Without: on the case's own points (origin_point /
-    destination_point, else our geocoder) at the case's departure."""
+    destination_point, else our geocoder) at the case's departure.
+
+    The parameters are re-read from disk on every run and handed to the provider, which gets
+    the engine for those values from the cached road graph (`Engine.with_params`). So an edited
+    params.json reaches the result without rebuilding the graph, and a long-running viewer never
+    keeps the parameters the shared default engine was first loaded with."""
     from ..providers import OpenNavProvider
-    prov = OpenNavProvider()
+    prov = OpenNavProvider(params=current_params())
     if truth is not None:
         o, d = _ll(truth.origin_resolved), _ll(truth.destination_resolved)
         departure = truth.request.departure
@@ -143,24 +156,50 @@ MODELS: dict[str, Callable[[Case, RouteResult | None], RouteResult]] = {
 
 # ---------------------------------------------------------------- comparison
 
+def _digest(path: Path) -> str | None:
+    """Content hash of a file, or None if it does not exist (or vanished mid-read).
+
+    Content, not mtime: replacing a response or editing a case in place can keep both the
+    file name and (on coarse-timestamp filesystems) the modification time."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def revision(case_id: str) -> tuple:
+    """Everything a modeled run depends on that can change while the viewer is running:
+    the case JSON, every stored ground-truth file (selection included: the newest usable one
+    wins, and an unusable newest file falls back to an older one) and the parameters file.
+    A missing truth is the empty tuple; a missing params file is None."""
+    truth = tuple((p.name, _digest(p)) for p in stored_payloads(case_id, GoogleRoutesProvider.name))
+    return _digest(cases_mod.CASES_DIR / f"{case_id}.json"), truth, _digest(PARAMS_PATH)
+
+
 class Comparer:
-    """Caches modeled runs per (case, model, ground-truth file, params version)."""
+    """Caches modeled runs, one entry per (case, model), tagged with the revision it was run at.
+
+    An entry is only served while its revision still matches the files on disk; a changed case,
+    truth or params file makes the next request rerun the model and replace the entry, so
+    obsolete versions never accumulate. One run happens at a time, because the road graph is
+    shared."""
 
     def __init__(self):
-        self._cache: dict[tuple, dict[str, Any]] = {}
+        self._cache: dict[tuple[str, str], tuple[tuple, dict[str, Any]]] = {}
         self._lock = threading.Lock()
 
-    def _key(self, case_id: str, model: str) -> tuple:
-        files = stored_payloads(case_id, GoogleRoutesProvider.name)
-        params_v = PARAMS_PATH.stat().st_mtime if PARAMS_PATH.exists() else 0
-        return case_id, model, str(files[-1]) if files else None, params_v
+    def _cached(self, case_id: str, model: str, rev: tuple | None = None) -> dict[str, Any] | None:
+        entry = self._cache.get((case_id, model))
+        if entry is None:
+            return None
+        return entry[1] if entry[0] == (revision(case_id) if rev is None else rev) else None
 
     def cases(self) -> list[dict[str, Any]]:
         out = []
         for cid in list_cases():
             case = Case.load(cid)
             files = stored_payloads(cid, GoogleRoutesProvider.name)
-            cached = {m: self._cache.get(self._key(cid, m)) for m in MODELS}
+            cached = {m: self._cached(cid, m) for m in MODELS}
             out.append({
                 "id": cid, "origin": case.origin, "destination": case.destination,
                 "departure": case.departure, "has_truth": bool(files),
@@ -174,12 +213,16 @@ class Comparer:
             raise KeyError(case_id)
         if model not in MODELS:
             raise KeyError(model)
-        key = self._key(case_id, model)
         with self._lock:  # one engine run at a time; the graph is shared
-            if not rerun and key in self._cache:
-                return self._cache[key]
+            # Taken before the run: a file changed while it runs makes the stored entry
+            # look stale next time (one extra run), never the other way round.
+            rev = revision(case_id)
+            if not rerun:
+                hit = self._cached(case_id, model, rev)
+                if hit is not None:
+                    return hit
             payload = self._build(case_id, model)
-            self._cache[key] = payload
+            self._cache[(case_id, model)] = (rev, payload)  # replaces any obsolete version
             return payload
 
     def _build(self, case_id: str, model: str) -> dict[str, Any]:
