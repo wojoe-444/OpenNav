@@ -10,6 +10,8 @@ OpenNav routes on data stored on your machine. A region (a bbox in
 | `segments.parquet` | Overture road segments for the bbox (~450 MB download for Atlanta) | downloaded |
 | `graph.pkl` | the road graph, built locally from the segments | built locally |
 | `addresses.parquet` | optional Overture address points for local geocoding | downloaded |
+| `places.parquet` | optional named places | downloaded separately |
+| `place_index.parquet` | [place and address index](place-search.md) | built locally |
 | `region.json` | manifest: bbox, source, Overture release, time and size of each part | written locally |
 
 `nav.open` never downloads. Installing and updating are separate, explicit steps.
@@ -46,6 +48,9 @@ atlanta: ready
 `opennav data build --region NAME` still works as before (download if missing, then build).
 With `--refresh`, it stages and verifies the replacement before swapping it in.
 Without `--addresses`, a refresh keeps existing address data.
+Road-only updates preserve place data and the search index. Replacing or removing
+addresses discards the derived index. Rebuild it from the remaining sources with
+`python -m opennav.places build --region NAME` and reopen it in any active notebooks.
 `opennav region` is the managed path, with staged updates, a manifest and removal.
 
 ## Python
