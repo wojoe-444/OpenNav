@@ -199,3 +199,18 @@ def test_region_wraps_existing_engine(built):
     custom = nav.Region(eng, "mine", bbox=None, alternatives=0)
     trip = custom.route(ORIGIN, DEST, depart=WHEN)
     assert len(trip.options) == 1 and trip.minutes > 0
+
+
+def test_stale_graph_without_segments_never_fetches(built):
+    import os
+    os.utime(built / "graph.pkl", (1, 1))
+    assert not nav.regions()["testville"]
+    with pytest.raises(nav.RegionNotAvailable):
+        nav.open("testville")
+
+
+def test_traffic_uses_region_wall_time(region):
+    utc = "2026-11-18T13:00:00+00:00"
+    for value in (utc, datetime.fromisoformat(utc)):
+        assert region.departure(value).hour == 8
+        assert region.departure(value) == WHEN

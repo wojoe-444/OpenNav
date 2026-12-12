@@ -10,7 +10,7 @@
 
 `open()` loads a region's road graph once; the returned `Region` is reused for any number of
 routes. Nothing in this module touches the network: a region whose data has not been built
-raises `RegionNotAvailable` with the build command, unless the caller passes `download=True`.
+raises `RegionNotAvailable` with the build command.
 Address inputs are resolved only against the region's local Overture address points.
 """
 from __future__ import annotations
@@ -33,7 +33,7 @@ REGION_TIMEZONES: dict[str, str] = {"atlanta": "America/New_York"}
 
 
 class RegionNotAvailable(RuntimeError):
-    """The region's road data is not on this machine (and downloading was not requested)."""
+    """The region's road data is not on this machine."""
 
 
 class LatLon(NamedTuple):
@@ -282,9 +282,9 @@ class Region:
             return datetime.now(zone)
         if isinstance(depart, str):
             from .timeparse import parse_departure
-            return parse_departure(depart, tz=self.timezone)
+            return parse_departure(depart, tz=self.timezone).astimezone(zone)
         if isinstance(depart, datetime):
-            return depart if depart.tzinfo else depart.replace(tzinfo=zone)
+            return depart.astimezone(zone) if depart.tzinfo else depart.replace(tzinfo=zone)
         raise TypeError(f"depart must be a datetime, a string or None, not {type(depart).__name__}")
 
     # ---- routing
@@ -310,31 +310,31 @@ def regions() -> dict[str, bool]:
 
 
 def _status(name: str) -> tuple[bool, Path]:
-    """(usable offline, region dir). Usable = a graph exists, or the downloaded road segments
+    """(usable offline, region dir). Usable = a current graph exists, or the downloaded road segments
     exist so a stale or missing graph can be rebuilt locally without the network."""
     from .data.regions import region_dir
     d = region_dir(name)
-    return (d / "graph.pkl").exists() or (d / "segments.parquet").exists(), d
+    from .engine import graph
+    cached = d / "graph.pkl"
+    current = cached.is_file() and cached.stat().st_mtime >= Path(graph.__file__).stat().st_mtime
+    return current or (d / "segments.parquet").is_file(), d
 
 
-def open(name: str = "atlanta", *, download: bool = False, alternatives: int = 2,
+def open(name: str = "atlanta", *, alternatives: int = 2,
          traffic: bool = True, log=None) -> Region:  # noqa: A001 - `nav.open` is the public name
     """Load a configured region for routing.
 
-    Uses only data already on this machine (see `opennav data build --region NAME`). With
-    `download=True` a missing region is fetched from Overture Maps (~450 MB for Atlanta) and
-    built; that is the only way this API reaches the network. The loaded engine is shared per
-    process, so opening the same region again is cheap.
+    Only local data is used. Run `opennav data build --region NAME` to prepare it.
+    The loaded engine is shared per process.
     """
     from .data.regions import REGIONS
     if name not in REGIONS:
         raise KeyError(f"unknown region {name!r}; configured regions: {sorted(REGIONS)}")
     ok, d = _status(name)
-    if not ok and not download:
+    if not ok:
         raise RegionNotAvailable(
-            f"region {name!r} has no local road data in {d}. Build it once with "
-            f"`opennav data build --region {name}` (downloads ~450 MB from Overture Maps), "
-            f"or call opennav.open({name!r}, download=True).")
+            f"region {name!r} has no usable local road data in {d}. Build it with "
+            f"`opennav data build --region {name}` (downloads road data from Overture Maps).")
     from .engine import Engine
     engine = Engine.load(name, log=log or (lambda *_: None))
     return Region(engine, name, timezone=REGION_TIMEZONES.get(name, DEFAULT_TIMEZONE), bbox=REGIONS[name],

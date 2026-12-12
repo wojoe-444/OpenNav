@@ -34,8 +34,7 @@ opennav data build --region atlanta    # ~450 MB download from Overture Maps, th
 ```
 
 If the data is not there, `nav.open` raises `nav.RegionNotAvailable` with that command
-instead of downloading. Downloading from a notebook takes an explicit opt-in:
-`nav.open("atlanta", download=True)`. `nav.regions()` lists configured regions and whether each
+instead of downloading. `nav.regions()` lists configured regions and whether each
 is available locally. If the graph is older than the graph builder but the downloaded road
 segments are present, it is rebuilt locally (no network).
 
@@ -62,7 +61,7 @@ matches several points raises `LookupError` - pass coordinates instead.
 `depart` accepts:
 
 - `None` or `"now"`: the current time in the region's timezone (America/New_York for Atlanta);
-- a `datetime`: timezone-aware as given, naive is taken as region-local time;
+- a `datetime`: timezone-aware converted to region-local time, naive is taken as region-local time;
 - a string understood by the CLI: `"wed 08:00"`, `"fri 5:30pm"`, `"5pm"`, `"2026-11-18T08:00"`.
 
 `trip.departure` is the exact, timezone-aware departure that was modeled.
