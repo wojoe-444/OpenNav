@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from pathlib import Path
+import weakref
 
 import numpy as np
 
@@ -59,11 +60,26 @@ class SnapPages:
         self.budget = budget
         self.cache = OrderedDict()
         self.resident = self.hits = self.evictions = self.reads = self.bytes_read = 0
+        self._stream = None
+        self._finalizer = None
         try:
             if len(entries) != count or self.path.stat().st_size != sum(entries[-1][:2]):
                 raise TileIntegrityError('incorrect snap page count or size')
         except (OSError, IndexError, TypeError) as error:
             raise TileIntegrityError('cannot open snap pages') from error
+
+    def _get_stream(self):
+        if self._stream is None or self._stream.closed:
+            stream = self.path.open('rb', buffering=0)
+            self._stream = stream
+            self._finalizer = weakref.finalize(self, stream.close)
+        return self._stream
+
+    def close(self):
+        if self._finalizer is not None:
+            self._finalizer()
+            self._finalizer = None
+        self._stream = None
 
     def _load(self, stream, owner, entry):
         offset, size, digest = entry
@@ -93,23 +109,23 @@ class SnapPages:
         """Visit whole blocks nearest first, retaining all vertices at the global cutoff."""
         from .snap import box_distances
 
-        with self.path.open('rb') as stream:
-            for owner in order:
-                if tile_distances[owner] > cutoff():
+        stream = self._get_stream()
+        for owner in order:
+            if tile_distances[owner] > cutoff():
+                break
+            directory = self._load(stream, owner, self.entries[owner])
+            distances = box_distances(directory['bounds'], query, scale)
+            for block in np.argsort(distances, kind='stable'):
+                if distances[block] > min(radius, cutoff()):
                     break
-                directory = self._load(stream, owner, self.entries[owner])
-                distances = box_distances(directory['bounds'], query, scale)
-                for block in np.argsort(distances, kind='stable'):
-                    if distances[block] > min(radius, cutoff()):
-                        break
-                    offset, size = map(int, directory['locations'][block])
-                    digest = directory['hashes'][block].tobytes().hex()
-                    columns = self._load(stream, owner, (offset, size, digest))
-                    vertices = columns['vertices']
-                    rows = columns['rows']
-                    eligible = box_distances(columns['boxes'], query, scale) <= radius
-                    delta = vertices * scale - query
-                    values = np.sqrt(delta[:, 0] ** 2 + delta[:, 1] ** 2)
-                    keep = eligible[rows] & (values <= cutoff())
-                    if keep.any():
-                        yield owner, values[keep], rows[keep], columns
+                offset, size = map(int, directory['locations'][block])
+                digest = directory['hashes'][block].tobytes().hex()
+                columns = self._load(stream, owner, (offset, size, digest))
+                vertices = columns['vertices']
+                rows = columns['rows']
+                eligible = box_distances(columns['boxes'], query, scale) <= radius
+                delta = vertices * scale - query
+                values = np.sqrt(delta[:, 0] ** 2 + delta[:, 1] ** 2)
+                keep = eligible[rows] & (values <= cutoff())
+                if keep.any():
+                    yield owner, values[keep], rows[keep], columns
