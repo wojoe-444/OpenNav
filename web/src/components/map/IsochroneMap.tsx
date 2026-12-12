@@ -6,6 +6,8 @@ import type { IsoFeature, LatLon } from '@/lib/api'
 import { bandColor, OUTLINE_DASHES } from '@/lib/isochrones'
 import { useTheme } from '@/lib/theme'
 
+import { cssColor, cssVar, drawGrid } from './grid'
+
 export interface IsoMapRun {
   id: string
   color: string
@@ -45,57 +47,9 @@ interface IsochroneMapProps {
 
 const OSM_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
 const DARK_FILTER = 'invert(1) hue-rotate(180deg) brightness(0.9) contrast(0.9) saturate(0.4)'
-const GRID_STEPS = [0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30]
-
-function cssVar(name: string, fallback: string): string {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback
-}
-
-function cssColor(c: string): string {
-  const m = /^var\((--[\w-]+)\)$/.exec(c)
-  return m ? cssVar(m[1], '#888') : c
-}
 
 function refit(m: L.Map, b: L.LatLngBounds) {
   if (m.getSize().x > 0 && m.getSize().y > 0) m.fitBounds(b, { padding: [48, 48], maxZoom: 15, animate: false })
-}
-
-function drawGrid(m: L.Map, g: L.LayerGroup) {
-  g.clearLayers()
-  const size = m.getSize()
-  if (size.x === 0 || size.y === 0) return
-  const b = m.getBounds()
-  const degPerPx = (b.getEast() - b.getWest()) / size.x
-  const wanted = degPerPx * 110
-  const step = GRID_STEPS.find((s) => s >= wanted) ?? 30
-  const line = cssVar('--border', '#cbd5e1')
-  const text = cssVar('--muted-foreground', '#64748b')
-  const decimals = step >= 1 ? 0 : Math.min(4, Math.ceil(-Math.log10(step)))
-  const style = { color: line, weight: 1, opacity: 0.9, interactive: false } as const
-  const south = Math.max(-85, b.getSouth())
-  const north = Math.min(85, b.getNorth())
-  for (let lat = Math.ceil(south / step) * step; lat <= north; lat += step) {
-    L.polyline([[lat, b.getWest()], [lat, b.getEast()]], style).addTo(g)
-    L.marker([lat, b.getWest()], {
-      interactive: false,
-      icon: L.divIcon({
-        className: '',
-        iconSize: [0, 0],
-        html: `<span style="position:absolute;left:6px;top:-14px;font:500 10px/1 var(--font-mono, monospace);color:${text};white-space:nowrap">${lat.toFixed(decimals)}°</span>`,
-      }),
-    }).addTo(g)
-  }
-  for (let lon = Math.ceil(b.getWest() / step) * step; lon <= b.getEast(); lon += step) {
-    L.polyline([[south, lon], [north, lon]], style).addTo(g)
-    L.marker([b.getNorth(), lon], {
-      interactive: false,
-      icon: L.divIcon({
-        className: '',
-        iconSize: [0, 0],
-        html: `<span style="position:absolute;left:4px;top:4px;font:500 10px/1 var(--font-mono, monospace);color:${text};white-space:nowrap">${lon.toFixed(decimals)}°</span>`,
-      }),
-    }).addTo(g)
-  }
 }
 
 function pinIcon(label: string, color: string): L.DivIcon {
@@ -175,6 +129,8 @@ export function IsochroneMap({ runs, origins, points, addMode, online, fit, fitK
     attribution.current?.remove()
     attribution.current = null
     const pane = m.getPane('tilePane')
+    // Offline, the container is the map: use the theme's muted surface, as the compare map does.
+    m.getContainer().style.background = online ? '' : 'var(--muted)'
     if (online) {
       tiles.current = L.tileLayer(OSM_URL, {
         attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',

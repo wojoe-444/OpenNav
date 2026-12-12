@@ -83,7 +83,12 @@ engine or params change. The URL keeps the page state
 (`#/compare?case=smyrna-to-atl&tab=steps&map=split`).
 
 It binds to 127.0.0.1 only and reads ground truth from the local data dir, so
-nothing leaves the machine. Only Python is needed to run it: the built web app
+nothing leaves the machine. The maps are offline by default too: both the
+comparison and isochrone views draw on a locally rendered latitude/longitude
+grid with a scale bar, and the bundled fonts are local files, so the browser
+makes no requests beyond 127.0.0.1. Street basemaps (OpenFreeMap vector styles
+or OpenStreetMap tiles) are opt-in under **Layers** / **Map** and are marked
+"online", since they send the map view to those servers. Only Python is needed to run it: the built web app
 ships in `opennav/viewer/static/`. The source is the React app in `web/`
 (see [web/README.md](web/README.md)); it is structured like
 [MonoRail](https://github.com/wojoe-444/MonoRail) and adding a view is a new

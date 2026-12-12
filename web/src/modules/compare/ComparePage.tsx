@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from 'react'
 import { Layers, Loader2, RefreshCw } from 'lucide-react'
 
-import { BASEMAPS, RouteMap, type BasemapId, type MapLine, type MapPin, type MapSync } from '@/components/map/RouteMap'
+import { BASEMAPS, DEFAULT_BASEMAP, isRemoteBasemap, RouteMap, type BasemapId, type MapLine, type MapPin, type MapSync } from '@/components/map/RouteMap'
 import { Button } from '@/components/ui/button'
 import { NativeSelect } from '@/components/ui/native-select'
 import { Segmented } from '@/components/ui/segmented'
@@ -25,6 +25,10 @@ const LAYER_LABEL: Record<LayerKey, string> = {
   divergence: 'Where they split',
 }
 type MapMode = 'overlay' | 'split'
+
+// v2: the default became the offline grid (#68). Choices saved under the old key
+// were mostly the old remote default, so they are not carried over.
+const BASEMAP_KEY = 'opennav.basemap.v2'
 
 /**
  * Official vs modeled for one case: the map (both answers overlaid, or two
@@ -63,11 +67,11 @@ export default function ComparePage() {
     divergence: true,
   })
   const [basemap, setBasemapState] = useState<BasemapId>(() => {
-    const v = localStorage.getItem('opennav.basemap')
-    return v && v in BASEMAPS ? (v as BasemapId) : 'muted'
+    const v = localStorage.getItem(BASEMAP_KEY)
+    return v && v in BASEMAPS ? (v as BasemapId) : DEFAULT_BASEMAP
   })
   const setBasemap = (b: BasemapId) => {
-    localStorage.setItem('opennav.basemap', b)
+    localStorage.setItem(BASEMAP_KEY, b)
     setBasemapState(b)
   }
   const [focus, setFocus] = useState<Focus | null>(null)
@@ -254,6 +258,11 @@ function LayerCard({
                 </option>
               ))}
             </NativeSelect>
+          </li>
+          <li className="text-xs text-muted-foreground">
+            {isRemoteBasemap(basemap)
+              ? 'Online: background tiles load from OpenStreetMap servers, so your map view is sent to them.'
+              : 'Offline: grid lines are latitude and longitude; the map makes no external requests.'}
           </li>
         </ul>
       )}
