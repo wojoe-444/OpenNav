@@ -8,6 +8,7 @@ structure (magic, bounds, dtypes) so a corrupt file fails with `TileIntegrityErr
 from __future__ import annotations
 
 import json
+import math
 import struct
 
 import numpy as np
@@ -84,7 +85,7 @@ def decode_tile(buf: bytes) -> tuple[dict, dict[str, np.ndarray]]:
         dt = np.dtype(m["dtype"])
         if dt.byteorder == ">":
             raise TileIntegrityError(f"column {name} is big-endian")
-        count = int(np.prod(m["shape"], dtype=np.int64)) if m["shape"] else 1
+        count = math.prod(m["shape"]) if m["shape"] else 1
         if m["offset"] < 0 or m["offset"] + count * dt.itemsize > len(buf) or count * dt.itemsize != m["nbytes"]:
             raise TileIntegrityError(f"column {name} lies outside the file")
         cols[name] = np.frombuffer(buf, dtype=dt, count=count, offset=m["offset"]).reshape(m["shape"])

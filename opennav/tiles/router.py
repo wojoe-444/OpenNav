@@ -261,16 +261,37 @@ def _project(geo: np.ndarray, q: np.ndarray, k, at: np.ndarray | None = None):
     """Distance (m), fraction along the edge and projected point of q (or of `at`) on a (lat, lon) polyline.
 
     Identical arithmetic to `Router.snap`. With `at`, projects that point and returns its fraction."""
-    xy = np.c_[geo[:, 0] * k[0], geo[:, 1] * k[1]]
+    if len(geo) == 2:
+        k0, k1 = float(k[0]), float(k[1])
+        ax, ay = float(geo[0, 0]) * k0, float(geo[0, 1]) * k1
+        bx, by = float(geo[1, 0]) * k0, float(geo[1, 1]) * k1
+        abx, aby = bx - ax, by - ay
+        l2_raw = abx * abx + aby * aby
+        l2 = l2_raw if l2_raw >= 1e-9 else 1e-9
+        pt = q if at is None else at
+        px, py = float(pt[0]), float(pt[1])
+        t = ((px - ax) * abx + (py - ay) * aby) / l2
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        prx, pry = ax + abx * t, ay + aby * t
+        dx, dy = prx - px, pry - py
+        d = math.sqrt(dx * dx + dy * dy)
+        seglen = math.sqrt(l2) if at is None else math.sqrt(l2_raw)
+        frac = (t * seglen) / (seglen if seglen >= 1e-9 else 1e-9)
+        return d, frac, np.array((prx, pry), dtype=np.float64)
+    xy = geo * np.array(k, dtype=np.float64)
     a, b = xy[:-1], xy[1:]
     ab = b - a
-    L2 = np.maximum((ab ** 2).sum(1), 1e-9)
+    L2 = np.maximum((ab * ab).sum(1), 1e-9)
     pt = q if at is None else at
-    t = np.clip(((pt - a) * ab).sum(1) / L2, 0, 1)
+    t = np.clip(((pt - a) * ab).sum(1) / L2, 0.0, 1.0)
     proj = a + ab * t[:, None]
-    d = np.sqrt(((proj - pt) ** 2).sum(1))
+    diff = proj - pt
+    d = np.sqrt((diff * diff).sum(1))
     i = int(np.argmin(d))
-    seglens = np.sqrt(L2) if at is None else np.sqrt((ab ** 2).sum(1))
+    seglens = np.sqrt(L2) if at is None else np.sqrt((ab * ab).sum(1))
     along = seglens[:i].sum() + t[i] * seglens[i]
     frac = float(along / max(seglens.sum(), 1e-9))
     return float(d[i]), frac, proj[i]
