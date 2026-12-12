@@ -5,5 +5,9 @@
 //! network, writes files or changes `native/`.
 
 pub mod core;
+/// Opt-in passenger routing on real `RoadGraph` data (#81): snapping, alternatives, path times.
+pub mod passenger;
+#[cfg(feature = "python")]
+mod passenger_py;
 #[cfg(feature = "python")]
 mod python;

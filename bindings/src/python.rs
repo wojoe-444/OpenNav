@@ -18,7 +18,7 @@ pyo3::create_exception!(
     "The destination cannot be reached from the origin under these weights."
 );
 
-fn to_py(e: Error) -> PyErr {
+pub(crate) fn to_py(e: Error) -> PyErr {
     match e {
         Error::Input(s) => PyValueError::new_err(s),
         Error::NoRoute => NoRouteError::new_err(Error::NoRoute.to_string()),
@@ -37,7 +37,7 @@ fn snap(edges: Vec<(u32, f64)>) -> Snap {
 /// `.tolist()` for large graphs). The data is copied into Rust once.
 #[pyclass(frozen, module = "opennav_native")]
 pub struct Graph {
-    topo: Arc<Topology>,
+    pub(crate) topo: Arc<Topology>,
 }
 
 #[pymethods]
@@ -237,6 +237,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Graph>()?;
     m.add_class::<Router>()?;
     m.add_class::<Route>()?;
+    crate::passenger_py::register(m)?;
     m.add("NoRouteError", m.py().get_type::<NoRouteError>())?;
     m.add("FRACTION_SLACK", core::FRACTION_SLACK)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
