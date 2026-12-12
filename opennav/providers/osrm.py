@@ -57,6 +57,9 @@ class OSRMProvider(RoutingProvider):
         self.profile = profile
         self.session = session or requests.Session()
 
+    def network_target(self) -> str:
+        return f"the OSRM server at {self.base_url}"
+
     def fetch_raw(self, request: RouteRequest) -> dict[str, Any]:
         (alat, alon), (blat, blon) = _latlon(request.origin), _latlon(request.destination)
         url = f"{self.base_url}/route/v1/{self.profile}/{alon},{alat};{blon},{blat}"

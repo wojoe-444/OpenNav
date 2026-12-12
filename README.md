@@ -14,7 +14,7 @@ returns what a maps app shows for that trip:
 
 ## OpenNav engine (our own router)
 
-`--provider opennav` is our own routing engine, built to match Google's answers
+OpenNav is our own routing engine (the default `--provider`), built to match Google's answers
 as closely as possible using only open data:
 
 - **Road data:** OpenStreetMap, via the Overture Maps transportation layer
@@ -40,11 +40,53 @@ as closely as possible using only open data:
 
 ```bash
 opennav data build --region atlanta     # one time, data goes to the local data dir
-opennav route "33.8976,-84.4945" "33.6392,-84.4430" --provider opennav --depart "wed 08:00"
+opennav route "33.8976,-84.4945" "33.6392,-84.4430" --depart "wed 08:00"   # local, offline
 opennav score -v                        # compare with every stored Google response
 opennav calibrate                       # refit engine/params.json to all stored cases
 opennav evaluate --split splits/atlanta-corridor-holdout.json   # does a fit generalize? (never saves)
 ```
+
+## Offline by default
+
+Routing, geocoding, sweeps, batch, isochrones, scoring and the viewer's model all run on local
+data only. Exactly one command downloads map data: `opennav data build --region NAME` (road
+segments, ~450 MB once for Atlanta), plus `--addresses` for the address points the geocoder
+uses. Everything else reads the local data dir and, when something is missing, stops with an
+error that names the command to run:
+
+```text
+$ opennav route 33.8976,-84.4945 33.6392,-84.4430 --depart "wed 08:00"
+error: the road graph for region 'atlanta' has not been built and its road data is not in
+<data dir>/regions/atlanta; run `opennav data build --region atlanta` once (a one-time ~450 MB
+download from Overture Maps). Routing never downloads data on its own.
+
+$ opennav route "100 Example St, Atlanta, GA 30303" 33.6392,-84.4430
+error: cannot geocode '100 Example St, Atlanta, GA 30303': no local address data (run
+`opennav data build --region atlanta --addresses` once to download address points; geocoding
+never goes online), or pass 'lat,lon' instead
+```
+
+- **Geocoding is private.** `opennav.geocode` looks addresses up in the local Overture address
+  file only; the text you route never leaves the machine with the default provider.
+- **Online providers are developer tools.** `--provider google` (the paid Routes API, used to
+  capture ground truth) and `--provider osrm` (an OSRM HTTP server) send the origin and
+  destination out, so they are used only when named, and `opennav route` prints where the
+  request goes before making it. `opennav case run` keeps `google` as its default because its
+  job is to capture or replay stored Google ground truth; it reuses a stored response unless
+  `--refresh` is given.
+- A graph older than `engine/graph.py` is still rebuilt automatically from the local segments
+  file (no network). If the segments file is gone too, the same build error is raised.
+
+**Breaking changes (#61):**
+
+- `opennav route` defaults to `--provider opennav` (was `google`). Pass `--provider google`
+  for the previous behaviour.
+- `Engine.load(region)` (and so `OpenNavProvider`, `opennav sweep`, `opennav score`,
+  `opennav calibrate`, `opennav evaluate` and the viewer's model) no longer downloads a missing
+  region; it raises `opennav.engine.RegionNotBuiltError` (a `FileNotFoundError`).
+  `ensure_region(name)` downloads only with `download=True`.
+- A failed address lookup with no local address data now says so and names the
+  `--addresses` build command, instead of the generic "could not geocode".
 
 ## Corridor holdout: `opennav evaluate`
 
@@ -187,8 +229,8 @@ opennav case run smyrna-to-atl --map out/route.html --geojson out/route.geojson
 opennav case run smyrna-to-atl --refresh     # force a new API call
 opennav case run smyrna-to-atl --format json
 
-# Ad-hoc lookup (always calls the provider)
-opennav route "46 Rumson Ct, Smyrna, GA 30080" "6000 S Terminal Pkwy, Atlanta, GA 30337" --depart "wed 08:00"
+# Ad-hoc lookup with Google (developer tool: one billed API call, sends both addresses to Google)
+opennav route "46 Rumson Ct, Smyrna, GA 30080" "6000 S Terminal Pkwy, Atlanta, GA 30337" --depart "wed 08:00" --provider google
 
 # Open source backend (needs coordinates until a geocoder is plugged in)
 opennav route "33.8790,-84.5000" "33.6407,-84.4277" --provider osrm --osrm-url http://localhost:5000

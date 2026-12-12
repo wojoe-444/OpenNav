@@ -55,11 +55,16 @@ def _waypoint(text: str) -> dict[str, Any]:
 
 
 class GoogleRoutesProvider(RoutingProvider):
+    """Developer tool: a paid, online API used to capture ground truth. Never a default."""
+
     name = "google"
 
     def __init__(self, api_key: str | None = None, session: requests.Session | None = None):
         self.api_key = api_key or os.environ.get("GOOGLE_MAPS_API_KEY")
         self.session = session or requests.Session()
+
+    def network_target(self) -> str:
+        return "routes.googleapis.com (Google Maps Platform Routes API, billed per request)"
 
     def build_body(self, request: RouteRequest) -> dict[str, Any]:
         body: dict[str, Any] = {

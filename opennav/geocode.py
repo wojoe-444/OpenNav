@@ -2,6 +2,11 @@
 
 Coverage is uneven: e.g. the City of Atlanta has address points, most of Cobb
 County does not yet. When an address is not found, pass "lat,lon" instead.
+
+Private by construction: lookups read only `<data dir>/regions/<name>/addresses.parquet`
+and never contact a service, so the text you look up never leaves the machine. The file is
+downloaded only by the explicit `opennav data build --region NAME --addresses` command; a
+missing file means no matches (see `missing_address_data`), never a fetch.
 """
 from __future__ import annotations
 
@@ -38,6 +43,10 @@ class OvertureGeocoder:
             if num and st:
                 index.setdefault((num.strip(), _norm(st)), []).append((bb["ymin"], bb["xmin"], pc))
         return index
+
+    def missing_address_data(self) -> list[str]:
+        """Regions searched by this geocoder that have no local address file."""
+        return [r for r in self.regions if self._table(r) is None]
 
     def geocode(self, text: str) -> tuple[float, float] | None:
         m = re.match(r"\s*(\d+[A-Za-z]?)\s+([^,]+)(?:,(.*))?", text)
