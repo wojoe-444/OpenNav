@@ -84,6 +84,13 @@ def slice_polyline(geo: np.ndarray, f0: float, f1: float, k: tuple[float, float]
     return np.vstack([at(d0), inner, at(d1)])
 
 
+def join_parts(parts: list[np.ndarray]) -> list[tuple[float, float]]:
+    """Concatenate per-traversal polylines, dropping the repeated point at each join."""
+    pts = np.vstack(parts)
+    keep = np.r_[True, np.any(np.abs(np.diff(pts, axis=0)) > 1e-9, axis=1)]
+    return [(float(a), float(b)) for a, b in pts[keep]]
+
+
 class Router:
     def __init__(self, g: RoadGraph, model: CostModel | None = None):
         self.g = g
@@ -199,12 +206,14 @@ class Router:
             out.append((e, frac))
         return Snap(lat=float(p[0] / self._k[0]), lon=float(p[1] / self._k[1]), dist_m=dist, edges=out)
 
-    def path_geometry(self, p: Path, src: Snap, dst: Snap) -> list[tuple[float, float]]:
-        """(lat, lon) polyline of the driven part of a path.
+    def path_parts(self, p: Path, src: Snap, dst: Snap) -> list[np.ndarray]:
+        """(lat, lon) polyline of every traversal of a path, by position.
 
-        The first and last edges are clipped where the trip actually joins and leaves
-        them, so the line runs from the exact snapped start to the exact snapped end
-        without detours to intersections outside the trip. Interior edges are whole.
+        Position i is the i-th edge the trip drives (an edge driven twice has two
+        positions). The first traversal starts where the trip joins its edge and the
+        last ends where it leaves its edge (the exact snapped points), so a path that
+        re-enters its starting edge clips each end separately. Interior traversals are
+        whole. Route geometry and step geometry are both built from these parts.
         """
         g, edges = self.g, p.edges
         n = len(edges)
@@ -218,9 +227,16 @@ class Router:
             if i == n - 1:
                 part[-1] = (dst.lat, dst.lon)
             parts.append(part)
-        pts = np.vstack(parts)
-        keep = np.r_[True, np.any(np.abs(np.diff(pts, axis=0)) > 1e-9, axis=1)]  # drop repeated joins
-        return [(float(a), float(b)) for a, b in pts[keep]]
+        return parts
+
+    def path_geometry(self, p: Path, src: Snap, dst: Snap) -> list[tuple[float, float]]:
+        """(lat, lon) polyline of the driven part of a path.
+
+        The first and last edges are clipped where the trip actually joins and leaves
+        them, so the line runs from the exact snapped start to the exact snapped end
+        without detours to intersections outside the trip. Interior edges are whole.
+        """
+        return join_parts(self.path_parts(p, src, dst))
 
     # ---- per-query weights
     def _weights(self, when: datetime | None, traffic: bool) -> np.ndarray:

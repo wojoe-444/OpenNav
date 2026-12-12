@@ -1,0 +1,20 @@
+[package]
+name = "opennav-shortcuts"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Prototype for #58: turn-aware hierarchical shortcuts with exact fallback. Isolated from the production engine; std only."
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "opennav-shortcuts"
+path = "src/main.rs"
+
+# Deliberately no dependencies: nothing to download, nothing to vet.
+[dependencies]
+
+[profile.dev]
+opt-level = 1

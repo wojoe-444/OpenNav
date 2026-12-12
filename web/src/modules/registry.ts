@@ -1,11 +1,12 @@
 import { casesModule } from './cases'
 import { compareModule } from './compare'
+import { isochronesModule } from './isochrones'
 import { settingsModule } from './settings'
 
 import type { ModuleDefinition } from './types'
 
 /** Every module in the app, in nav order. Add new modules here. */
-export const modules: ModuleDefinition[] = [casesModule, compareModule, settingsModule]
+export const modules: ModuleDefinition[] = [casesModule, compareModule, isochronesModule, settingsModule]
 
 const ids = new Set<string>()
 const paths = new Set<string>()

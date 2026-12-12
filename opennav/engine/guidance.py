@@ -13,6 +13,7 @@ import numpy as np
 
 from ..models import Step
 from .graph import (F_LINK, F_RESTRICTED, F_TIMED, MOTORWAY, SECONDARY, TRUNK, RoadGraph, bearing, haversine)
+from .search import join_parts
 
 _SUFFIX = {
     "street": "St", "avenue": "Ave", "road": "Rd", "drive": "Dr", "parkway": "Pkwy", "court": "Ct",
@@ -81,6 +82,7 @@ class Run:
     sign: str | None = None
     notes: list[str] = field(default_factory=list)
     entry: int = 0      # edges before this index are a slip lane leading onto the road
+    positions: list[int] = field(default_factory=list)  # traversal index of each edge on the path
 
 
 def _cardinal(brg: float) -> str:
@@ -125,6 +127,7 @@ class Guidance:
                 r = Run(edges=[], key=key, label="", refs=[], name=name, is_link=link, cls=int(g.cls[e]))
                 runs.append(r)
             r.edges.append(e)
+            r.positions.append(i)
             r.length += float(lengths[i])
             r.time += float(times[i])
         return runs
@@ -218,13 +221,22 @@ class Guidance:
 
     # ---- steps
     def steps(self, edges: list[int], times: np.ndarray, static_times: np.ndarray, lengths: np.ndarray,
-              dest_side: str | None = None) -> list[Step]:
+              dest_side: str | None = None, parts: list[np.ndarray] | None = None) -> list[Step]:
+        """Guidance steps for a path.
+
+        `times`, `static_times`, `lengths` and `parts` are indexed by traversal position
+        (the i-th edge driven), not by edge id. `parts[i]` is the driven (clipped) polyline of
+        traversal i, as from `Router.path_parts`; a step's geometry is the concatenation of
+        its traversals' parts, so it ends where the trip does. Without `parts` a step uses
+        whole edge geometries.
+        """
         g = self.g
+        if parts is not None and len(parts) != len(edges):
+            raise ValueError("parts must have one polyline per traversed edge")
         runs = self._merge_runs(self.runs(edges, times, lengths))
         self.label_runs(runs)
         self.last_runs = runs  # needed by _filter_sign
         steps: list[Step] = []
-        st_by_edge = dict(zip(edges, static_times))
         for i, r in enumerate(runs):
             if i == 0:
                 brg = self._stretch_bearing(r.edges, 200)
@@ -235,12 +247,14 @@ class Guidance:
             notes = list(r.notes)
             if i == len(runs) - 1 and dest_side:
                 notes.append(f"Destination will be on the {dest_side}")
-            geo = np.concatenate([g.edge_geom(e) for e in r.edges])
+            if parts is None:
+                geometry = join_parts([g.edge_geom(e) for e in r.edges])
+            else:
+                geometry = join_parts([parts[k] for k in r.positions])
             steps.append(Step(
                 instruction=instr, distance_m=r.length, duration_s=r.time,
-                static_duration_s=float(sum(st_by_edge[e] for e in r.edges)),
-                maneuver=man, road=r.label or None, notes=notes,
-                geometry=[(float(a), float(b)) for a, b in geo],
+                static_duration_s=float(sum(static_times[k] for k in r.positions)),
+                maneuver=man, road=r.label or None, notes=notes, geometry=geometry,
             ))
         return steps
 
@@ -251,6 +265,7 @@ class Guidance:
 
         def absorb(dst: Run, src: Run, front: bool = False) -> None:
             dst.edges = src.edges + dst.edges if front else dst.edges + src.edges
+            dst.positions = src.positions + dst.positions if front else dst.positions + src.positions
             dst.length += src.length
             dst.time += src.time
 

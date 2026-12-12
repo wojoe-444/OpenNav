@@ -85,7 +85,7 @@ class OpenNavProvider(RoutingProvider):
 
     def route_points(self, eng, request: RouteRequest, o, d) -> RouteResult:
         from ..engine.guidance import Guidance, destination_side, warnings_for
-        from ..engine.search import traversed_fractions
+        from ..engine.search import join_parts, traversed_fractions
         g, router = eng.graph, eng.router
         try:
             s = router.snap(*o)
@@ -109,11 +109,12 @@ class OpenNavProvider(RoutingProvider):
             edge_t = times + turns
             edge_static = free + turns
             side = destination_side(g, p.edges[-1], d[0], d[1], t.lat, t.lon)
-            steps = guide.steps(p.edges, edge_t, edge_static, lengths, dest_side=side)
+            parts = router.path_parts(p, s, t)
+            steps = guide.steps(p.edges, edge_t, edge_static, lengths, dest_side=side, parts=parts)
             runs = guide.last_runs
             total = float(lengths.sum())
             summary, shares = guide.summary(runs, total)
-            geom = router.path_geometry(p, s, t)
+            geom = join_parts(parts)
             r = Route(
                 duration_s=float(edge_t.sum()), static_duration_s=float(edge_static.sum()),
                 distance_m=total, summary=summary, warnings=warnings_for(g, p.edges),

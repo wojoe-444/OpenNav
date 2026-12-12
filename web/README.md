@@ -31,6 +31,9 @@ commit it with every UI change. `npm run lint` runs oxlint.
 | `src/modules/compare/panels/` | Tabs of the Official vs modeled page |
 | `src/modules/client.ts` | `useQuery`: loads API data, keeps old data while refetching |
 | `src/lib/api.ts` | Typed calls to the Python API; shapes mirror `opennav/viewer/compare.py` |
+| `src/modules/isochrones/` | The `#/isochrones` page: origins, bands, departure with UTC offset, pinned runs, point upload. Calls `POST /api/isochrones` (see `docs/isochrones.md`) |
+| `src/lib/isochrones.ts` | Request building and validation (limits mirror the API), area, band colors, GeoJSON upload parsing and download |
+| `src/components/map/IsochroneMap.tsx` | Leaflet map for isochrones: offline lat/lon grid by default, optional OSM tiles (off until switched on), draggable origin pins |
 | `src/components/map/RouteMap.tsx` | Leaflet map of polylines and pins (OpenFreeMap vector basemaps via MapLibre, or OSM raster tiles; see `BASEMAPS`) |
 | `src/components/ui/`, `layout/`, `theme/`, `src/lib/` | Taken from MonoRail |
 

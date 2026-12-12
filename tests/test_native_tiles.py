@@ -1,0 +1,284 @@
+"""Offline exactness, paging and errors for the optional tiled cdylib."""
+import ctypes as ct
+from datetime import timedelta
+import os
+import random
+
+import numpy as np
+import pytest
+
+from opennav.engine.graph import build_graph
+from opennav.engine.profile import CostModel, Params
+from opennav.engine.search import Router
+from opennav.tiles import (SearchLimitError, SnapError, TileIntegrityError, TileMismatchError, TileRouter, TileStore,
+                           build_tiles)
+from opennav.tiles.native import NativeTileRouter, tile_library_path
+from opennav.tiles.native_pages import prepare_pages
+from opennav.tiles.snap import write_snap_order
+from test_engine import ONE_WAY, S, _graph, seg
+from test_tile_snap import package, points, same_snap, twin_rows
+from test_tiles import ROUTES, WHEN, assert_same, fx, grid_rows, near, oracle_route, write_parquet
+
+
+@pytest.fixture(scope='module', autouse=True)
+def native_library():
+    path = tile_library_path()
+    if not os.environ.get('OPENNAV_TILE_LIBRARY') and (
+            not path.is_file() or not hasattr(ct.PyDLL(str(path)), 'opennav_tiles_begin_v1')):
+        pytest.skip('build native tiled release library first (native/tiles.md)')
+
+
+@pytest.mark.parametrize('budget', [0, 100_000])
+@pytest.mark.parametrize('prepared', [False, True])
+def test_directed_boundary_turns_and_traffic(fx, budget, prepared, tmp_path):
+    pages = tmp_path / 'pages' if prepared else None
+    if prepared:
+        prepare_pages(fx['store'], pages, fx['params'])
+    router = NativeTileRouter(fx['store'], fx['params'], cache_bytes=budget, pages=pages)
+    for when in (None, WHEN, WHEN + timedelta(days=4, hours=9)):
+        for origin, destination in ROUTES:
+            assert_same(fx, router, near(origin), near(destination), when, when is not None)
+        assert_same(fx, router, (33.005, -0.007), near('D'), when, when is not None)
+    bounds = router.prepared.bound_bytes if prepared else 0
+    assert router.cache.bytes + router.peak_page_bytes + bounds <= budget
+    if prepared:
+        assert bool(bounds) == bool(budget)
+    if not budget:
+        assert router.cache.stats['misses'] == router.cache.stats['evictions']
+
+
+@pytest.mark.parametrize('budget', [0, 40_000])
+def test_one_way_partial_trip_and_return_to_start(tmp_path, budget):
+    graph = _graph(tmp_path, [
+        seg('PQ', [(0, 0), (S, 0)], [('P', 0), ('Q', 1)], cls='primary', access=ONE_WAY),
+        seg('QR', [(S, 0), (S / 2, S)], [('Q', 0), ('R', 1)], access=ONE_WAY),
+        seg('RP', [(S / 2, S), (0, 0)], [('R', 0), ('P', 1)], access=ONE_WAY),
+    ])
+    root = tmp_path / 'pkg'
+    build_tiles(graph, root, tile_target_edges=1, params=Params())
+    pages = tmp_path / 'pages'
+    prepare_pages(TileStore(root), pages, Params())
+    router = NativeTileRouter(TileStore(root), Params(), cache_bytes=budget, pages=pages)
+    fixture = dict(g=graph, oracle=Router(graph, CostModel(graph, Params())))
+    origin, destination = (0, 0.8 * S), (0, 0.3 * S)
+    route = assert_same(fixture, router, origin, destination)
+    assert len(route.edges) == 4 and route.edges[0] == route.edges[-1]
+    assert route.tiles_touched >= 2
+    assert len(assert_same(fixture, router, destination, origin).edges) == 1
+    assert_same(fixture, router, origin, origin)
+
+
+def test_unreachable_and_sink_edge(tmp_path):
+    graph = _graph(tmp_path, [seg('PQ', [(0, 0), (S, 0)], [('P', 0), ('Q', 1)], cls='primary', access=ONE_WAY)])
+    root = tmp_path / 'pkg'
+    build_tiles(graph, root, tile_target_edges=1, params=Params())
+    router = NativeTileRouter(TileStore(root), Params())
+    origin, destination = (0, 0.8 * S), (0, 0.3 * S)
+    with pytest.raises(SnapError, match='no route'):
+        router.route(origin, destination, WHEN)
+    route = router.route(destination, origin, WHEN)
+    assert route.distance_m == pytest.approx(graph.length_m[0] * 0.5)
+    assert not router.last_sweeps
+
+
+def test_state_limit_and_integrity_fail_closed(fx, monkeypatch):
+    store = fx['store']
+    router = NativeTileRouter(store, fx['params'], max_states=2, cache_bytes=0)
+    source, target = router.snap(*near('A')), router.snap(*near('H'))
+    with pytest.raises(SearchLimitError):
+        router.search(source, target, WHEN)
+    router = NativeTileRouter(store, fx['params'], cache_bytes=0)
+    original = store.load
+
+    def malformed(owner):
+        tile = original(owner)
+        tile.c['dst_slot'] = tile.c['dst_slot'].astype(np.int64)
+        return tile
+
+    with monkeypatch.context() as context:
+        context.setattr(store, 'load', malformed)
+        with pytest.raises(TileIntegrityError, match='invalid tile column'):
+            router.search(source, target, WHEN)
+    assert router.search(source, target, WHEN).tiles_touched == 2
+
+
+@pytest.mark.parametrize('evict', [False, True])
+def test_prepared_reuse_across_minutes_and_eviction(fx, tmp_path, evict):
+    pages = tmp_path / 'pages'
+    store, params = fx['store'], fx['params']
+    prepare_pages(store, pages, params, fine_bounds=True)
+    router = NativeTileRouter(store, params, pages=pages, cache_bytes=100_000)
+    if evict:
+        largest = max(size for _, size, _ in router.prepared.pages)
+        budget = (largest + router.prepared.bound_bytes) * 4 // 3 + 1
+        router = NativeTileRouter(store, params, pages=pages, cache_bytes=budget)
+    prepared = router.prepared
+    assert prepared.bound_bytes
+    costs = []
+    for when in (WHEN, WHEN + timedelta(minutes=1), WHEN + timedelta(hours=9), None, WHEN):
+        route = assert_same(fx, router, near('A'), near('H'), when, when is not None)
+        costs.append(route.cost)
+        assert prepared.resident == sum(prepared.pages[owner][1] for owner in prepared.decoded)
+        assert router.peak_page_bytes <= router.page_budget
+    assert costs[0] == costs[-1] and costs[0] != costs[1]
+    if evict:
+        assert prepared.evictions and prepared.reads > store.n_tiles
+    else:
+        assert prepared.reads == store.n_tiles and prepared.hits >= 4 * store.n_tiles
+        assert all(not array.flags.writeable for page in prepared.decoded.values() for array in page.values())
+
+
+def test_native_pages_fail_closed(fx, tmp_path):
+    store, params = fx['store'], fx['params']
+    pages = tmp_path / 'pages'
+    prepare_pages(store, pages, params)
+    with pytest.raises(TileMismatchError):
+        NativeTileRouter(store, Params(uturn_s=88), pages=pages)
+    router = NativeTileRouter(store, params, pages=pages)
+    source, target = router.snap(*near('A')), router.snap(*near('H'))
+    with (pages / 'pages.bin').open('r+b') as stream:
+        stream.seek(router.prepared.pages[source.edges[0][0].tile][0])
+        stream.write(b'!')
+    with pytest.raises(TileIntegrityError, match='SHA-256'):
+        router.search(source, target, WHEN)
+    with (pages / 'bounds.bin').open('r+b') as stream:
+        stream.write(b'!')
+    with pytest.raises(TileIntegrityError, match='bounds'):
+        NativeTileRouter(store, params, pages=pages)
+
+
+def test_spatial_blocks_eviction_and_order(tmp_path):
+    graph, root = package(tmp_path, grid_rows(random.Random(11), nx=13, ny=10)[0], target=300)
+    store = TileStore(root)
+    pages = tmp_path / 'pages'
+    prepare_pages(store, pages, Params(), snap_index=True)
+    write_snap_order(graph, root)
+    oracle = Router(graph, CostModel(graph, Params()))
+    raw = TileRouter(store, Params(), snap_order=True)
+    routers = [NativeTileRouter(store, Params(), pages=pages, cache_bytes=budget, snap_order=True)
+               for budget in (0, 360_000, 4_000_000)]
+    for point in points(random.Random(1), graph, 60):
+        expected = raw.snap(*point)
+        if not expected.tie:
+            same_snap(graph, oracle.snap(*point), expected)
+        for router in routers:
+            assert router.snap(*point) == expected
+            blocks = router.snap_pages
+            assert blocks.resident == sum(size for size, _ in blocks.cache.values()) <= blocks.budget
+            assert not router.cache.stats['misses']
+    assert not routers[0].snap_pages.cache
+    assert routers[1].snap_pages.evictions
+    assert routers[2].snap_pages.hits and routers[2].snap_pages.reads < routers[1].snap_pages.reads
+
+
+def test_spatial_blocks_keep_highways_in_nearest_64(tmp_path):
+    rows = [seg('MW', [(0.0, 33.0), (0.09, 33.0)], [('m0', 0), ('m1', 1)], cls='motorway'),
+            seg('RES', [(0.0, 33.012), (0.09, 33.012)], [('r0', 0), ('r1', 1)])]
+    graph, root = package(tmp_path, rows, target=1)
+    write_snap_order(graph, root)
+    store, pages = TileStore(root), tmp_path / 'pages'
+    prepare_pages(store, pages, Params(), snap_index=True)
+    router = NativeTileRouter(store, Params(), pages=pages, cache_bytes=0)
+    point = 33.0003, 0.045
+    with pytest.raises(SnapError):
+        router.snap(*point)
+    same_snap(graph, Router(graph, CostModel(graph, Params())).snap(*point, allow_highway=True),
+              router.snap(*point, allow_highway=True))
+
+
+def test_spatial_blocks_do_not_drop_equal_cutoff_owners(tmp_path):
+    rows = [seg(f'road{number}', [(0., 33.), (0.004, 33.)], [(f'a{number}', 0), (f'b{number}', 1)],
+                cls='primary') for number in range(90)]
+    graph, root = package(tmp_path, rows, target=1000)
+    store, pages = TileStore(root), tmp_path / 'pages'
+    write_snap_order(graph, root)
+    prepare_pages(store, pages, Params(), snap_index=True)
+    point = 33., 0.
+    raw = TileRouter(store, Params()).snap(*point)
+    indexed = NativeTileRouter(store, Params(), pages=pages, cache_bytes=0)
+    assert graph.n_edges > 128
+    assert indexed.snap(*point) == raw
+    assert indexed.snap_pages.reads >= 3
+
+
+def test_spatial_blocks_check_integrity_and_order(tmp_path):
+    graph, root = package(tmp_path, twin_rows('TB', 'TA'), target=1000)
+    store, pages = TileStore(root), tmp_path / 'pages'
+    prepare_pages(store, pages, Params(), snap_index=True)
+    point = 33.0002, 0.002
+    assert NativeTileRouter(store, Params(), pages=pages).snap(*point).tie
+    write_snap_order(graph, root)
+    router = NativeTileRouter(store, Params(), pages=pages, cache_bytes=0)
+    same_snap(graph, Router(graph, CostModel(graph, Params())).snap(*point), router.snap(*point))
+    path = pages / 'snap.bin'
+    original = path.read_bytes()
+    for offset in (0, router.snap_pages.entries[0][0]):
+        with path.open('r+b') as stream:
+            stream.seek(offset)
+            stream.write(b'!')
+        with pytest.raises(TileIntegrityError, match='SHA-256'):
+            router.snap(*point)
+        path.write_bytes(original)
+    path.write_bytes(original[:-1])
+    with pytest.raises(TileIntegrityError, match='size'):
+        NativeTileRouter(store, Params(), pages=pages)
+
+
+@pytest.mark.parametrize('direction', [0.6, 4.0])
+def test_small_cache_reopens_cheaper_arrivals_and_reduces_reads(tmp_path, direction):
+    rng = random.Random(11)
+    rows, _ = grid_rows(rng)
+    graph = build_graph(write_parquet(rows, tmp_path / 'grid.parquet'))
+    params = Params(dir_weight=direction)
+    fixture = dict(g=graph, oracle=Router(graph, CostModel(graph, params)))
+    root = tmp_path / 'pkg'
+    build_tiles(graph, root, params=params, tile_target_edges=25)
+    store = TileStore(root)
+    router = NativeTileRouter(store, params, cache_bytes=0)
+    cached = NativeTileRouter(store, params, cache_bytes=40_000)
+    pages = tmp_path / 'pages'
+    prepare_pages(store, pages, params)
+    accelerated = NativeTileRouter(store, params, pages=pages, cache_bytes=40_000)
+    assert accelerated.prepared.bound_bytes > 0
+    reopened = compared = 0
+
+    def point():
+        return 33 + rng.uniform(0, 0.024), -0.018 + rng.uniform(0, 0.032)
+
+    for index in range(32):
+        origin, destination = point(), point()
+        when = WHEN + timedelta(hours=index * 3)
+        source, target = cached.snap(*origin), cached.snap(*destination)
+        if source.tie or target.tie:
+            continue
+        try:
+            want = oracle_route(fixture, origin, destination, when)
+        except ValueError:
+            with pytest.raises(SnapError):
+                router.search(source, target, when)
+            with pytest.raises(SnapError):
+                accelerated.search(source, target, when)
+            continue
+        baseline = router.cache.stats['bytes_read']
+        actual = router.search(source, target, when)
+        assert actual == cached.search(source, target, when)
+        fast = accelerated.search(source, target, when)
+        assert fast.edges == actual.edges
+        assert fast.cost == pytest.approx(actual.cost, rel=1e-12)
+        assert fast.duration_s == pytest.approx(actual.duration_s, rel=1e-12)
+        assert fast.distance_m == actual.distance_m
+        assert actual.cost == pytest.approx(want['cost'], rel=1e-9, abs=1e-6)
+        assert actual.distance_m == pytest.approx(want['dist'], rel=1e-9)
+        assert actual.duration_s == pytest.approx(want['dur'], rel=1e-9)
+        assert [ref.key for ref in actual.edges] == want['keys']
+        compared += 1
+        reopened += router.last_expansions > actual.states
+        if compared == 1:
+            reference = TileRouter(store, params, cache_bytes=0)
+            reference.search(source, target, when)
+            assert router.cache.stats['bytes_read'] - baseline < reference.cache.stats['bytes_read']
+    assert compared >= 15 and reopened
+    assert cached.cache.bytes + cached.peak_page_bytes <= 40_000
+    assert cached.page_misses < router.page_misses
+    assert not accelerated.cache.stats['misses']
+    assert accelerated.peak_page_bytes + accelerated.prepared.bound_bytes + accelerated.cache.max_bytes <= 40_000

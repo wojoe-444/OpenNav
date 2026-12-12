@@ -674,3 +674,95 @@ def test_short_trip_on_a_long_slow_edge_raises_no_alert(engine, monkeypatch):
     assert longer.congestion[0].distance_m == pytest.approx(longer.distance_m, rel=1e-6)
     cf = [e for e in range(g.n_edges) if g.seg_ids[g.seg_idx[e]] == "CF"][0]
     assert longer.congestion[0].distance_m < 0.6 * float(g.length_m[cf])  # not the whole edge
+
+
+# ---- step geometry is clipped like route geometry (issue #25)
+
+def _provider_route(g, router, o, d):
+    class Eng:
+        pass
+
+    eng = Eng()
+    eng.graph, eng.model, eng.router = g, router.model, router
+    return OpenNavProvider(traffic_model=False, alternatives=0).route_points(eng, RouteRequest("x", "y"), o, d).best
+
+
+def _assert_steps_follow_route(router, route):
+    """Steps tile the driven line exactly: same ends, no overshoot, lengths match their distance."""
+    from opennav.engine.search import join_parts
+    steps = route.steps
+    assert steps[0].geometry[0] == pytest.approx(route.geometry[0], abs=1e-9)
+    assert steps[-1].geometry[-1] == pytest.approx(route.geometry[-1], abs=1e-9)
+    joined = join_parts([np.array(s.geometry) for s in steps])
+    assert joined == pytest.approx(route.geometry, abs=1e-9)
+    for s in steps:
+        assert _metres(router, s.geometry) == pytest.approx(s.distance_m, rel=0.02)
+    assert sum(_metres(router, s.geometry) for s in steps) == pytest.approx(route.distance_m, rel=0.02)
+
+
+def test_multi_step_trip_clips_first_and_last_step(tmp_path):
+    one = _zigzag(0.0, 0.0, 5, 0.002, 0.001)
+    three = [(0.01, 0.006)] + [(0.01 + 0.003 * (k + 1), 0.006 + (0.002 if k % 2 == 0 else 0.0)) for k in range(4)]
+    g, router, best, _ = _trip(tmp_path, _lerp(one, 0.25), _lerp(three, 0.6))
+    assert len(best.steps) == 3
+    first, last = best.steps[0], best.steps[-1]
+    for k in (0, 1):
+        assert not _has(first.geometry, one[k]), k
+    assert _has(first.geometry, one[2])
+    for k in (3, 4):
+        assert not _has(last.geometry, three[k]), k
+    assert _has(last.geometry, three[2])
+    assert first.distance_m == pytest.approx(0.75 * float(g.length_m[_edge(g, "ONE")]), rel=1e-6)
+    _assert_steps_follow_route(router, best)
+
+
+def test_merged_run_clips_only_its_outer_edges(tmp_path):
+    one = _zigzag(0.0, 0.0, 5, 0.002, 0.001)
+    two = [one[-1], (0.016, 0.001)]
+    three = [two[-1]] + [(0.016 + 0.002 * (k + 1), 0.001 + (0.0005 if k % 2 == 0 else 0.0)) for k in range(3)]
+    g = _graph(tmp_path, [
+        seg("ONE", one, [("A", 0), ("B", 1)], name="Long Road"),
+        seg("TWO", two, [("B", 0), ("C", 1)], name="Long Road"),
+        seg("THREE", three, [("C", 0), ("D", 1)], name="Long Road"),
+    ])
+    router = Router(g, CostModel(g, Params()))
+    route = _provider_route(g, router, _lerp(one, 0.25), _lerp(three, 0.6))
+    assert len(route.steps) == 1  # three edges folded into one run
+    geo = route.steps[0].geometry
+    for k in (0, 1):
+        assert not _has(geo, one[k]), k
+    assert _has(geo, one[2]) and _has(geo, two[0]) and _has(geo, two[1])
+    assert _has(geo, three[1]) and not _has(geo, three[2]) and not _has(geo, three[3])
+    assert geo == route.geometry
+    _assert_steps_follow_route(router, route)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_single_edge_step_matches_clipped_route(tmp_path, reverse):
+    g, model, router, one, _, _ = _chain(tmp_path)
+    a, b = _lerp(one, 0.25), _lerp(one, 0.75)
+    route = _provider_route(g, router, *((b, a) if reverse else (a, b)))
+    assert len(route.steps) == 1
+    assert route.steps[0].geometry == route.geometry
+    assert len(route.geometry) == 4  # both ends clipped, only the two inner bends kept
+    assert route.steps[0].distance_m == pytest.approx(0.5 * float(g.length_m[_edge(g, "ONE", not reverse)]), rel=0.01)
+    _assert_steps_follow_route(router, route)
+
+
+def test_repeated_edge_trip_clips_each_traversal_by_position(loop):
+    g, router = loop
+    pq_ = _edge(g, "PQ")
+    route = _provider_route(g, router, (0.0, 0.8 * S), (0.0, 0.3 * S))
+    assert len(route.steps) == 1  # PQ, QR, RP, PQ again, all one unnamed run
+    (step,) = route.steps
+    snap_s = router.snap(0.0, 0.8 * S)
+    snap_t = router.snap(0.0, 0.3 * S)
+    assert step.geometry == route.geometry
+    assert step.geometry[0] == pytest.approx((snap_s.lat, snap_s.lon), abs=1e-9)
+    assert step.geometry[-1] == pytest.approx((snap_t.lat, snap_t.lon), abs=1e-9)
+    others = float(g.length_m[_edge(g, "QR")] + g.length_m[_edge(g, "RP")])
+    assert _metres(router, step.geometry) == pytest.approx(others + 0.5 * float(g.length_m[pq_]), rel=0.01)
+    assert step.distance_m == pytest.approx(route.distance_m, rel=1e-9)
+    # per-traversal static time: PQ's clipped first and last passes differ from a whole edge
+    assert step.static_duration_s == pytest.approx(route.static_duration_s, rel=1e-9)
+    _assert_steps_follow_route(router, route)

@@ -112,8 +112,70 @@ export interface Health {
   models: string[]
 }
 
-async function request<T>(method: 'GET' | 'POST', path: string): Promise<T> {
-  const res = await fetch(`./api${path}`, { method })
+export type IsoDirection = 'outbound' | 'inbound'
+export type IsoMode = 'individual' | 'union' | 'intersection'
+
+export interface PointFeature {
+  type: 'Feature'
+  geometry: { type: 'Point'; coordinates: [number, number] }
+  properties: Record<string, unknown> | null
+}
+
+export interface PointCollection {
+  type: 'FeatureCollection'
+  features: PointFeature[]
+}
+
+export interface IsoRequest {
+  origins: LatLon[]
+  thresholds: number[]
+  departure: string
+  direction: IsoDirection
+  traffic: boolean
+  mode: IsoMode
+  profile: 'car'
+  points?: PointCollection
+}
+
+export interface IsoFeature {
+  type: 'Feature'
+  geometry: { type: 'Polygon' | 'MultiPolygon'; coordinates: number[][][] | number[][][][] }
+  properties: {
+    minutes: number
+    origin_index: number | null
+    mode?: string
+    direction?: string
+    departure?: string
+    traffic?: boolean
+    [key: string]: unknown
+  }
+}
+
+export interface PointBand {
+  point_index: number
+  origin_index: number | null
+  minutes: number | null
+}
+
+export interface IsoResponse {
+  type: 'FeatureCollection'
+  features: IsoFeature[]
+  warnings: string[]
+  point_bands: PointBand[] | null
+}
+
+async function request<T>(
+  method: 'GET' | 'POST',
+  path: string,
+  opts: { body?: unknown; signal?: AbortSignal } = {},
+): Promise<T> {
+  const res = await fetch(`./api${path}`, {
+    method,
+    signal: opts.signal,
+    ...(opts.body === undefined
+      ? {}
+      : { body: JSON.stringify(opts.body), headers: { 'Content-Type': 'application/json' } }),
+  })
   const text = await res.text()
   let body: unknown
   try {
@@ -132,4 +194,17 @@ export const api = {
     request<Comparison>('GET', `/cases/${encodeURIComponent(id)}?model=${encodeURIComponent(model)}`),
   rerun: (id: string, model = 'opennav') =>
     request<Comparison>('POST', `/cases/${encodeURIComponent(id)}/rerun?model=${encodeURIComponent(model)}`),
+  isochrones: async (body: IsoRequest, signal?: AbortSignal): Promise<IsoResponse> => {
+    const raw = await request<Partial<IsoResponse>>('POST', '/isochrones', { body, signal })
+    if (raw.type !== 'FeatureCollection' || !Array.isArray(raw.features)) {
+      throw new Error('The isochrone API returned something that is not a GeoJSON FeatureCollection.')
+    }
+    return {
+      ...raw,
+      type: 'FeatureCollection',
+      features: raw.features,
+      warnings: Array.isArray(raw.warnings) ? raw.warnings.map(String) : [],
+      point_bands: Array.isArray(raw.point_bands) ? raw.point_bands : null,
+    }
+  },
 }

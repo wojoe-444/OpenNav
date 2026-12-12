@@ -215,6 +215,53 @@ ties are all flagged) and notes where the preferred road changes. Add
 `--format json` for machine-readable output. These are **modeled predictions**
 from OpenNav's time-of-day traffic model, not observed traffic.
 
+### Batch routing (offline, streaming)
+
+Route many coordinate pairs from a CSV, using only prebuilt regions (part of #52):
+
+```bash
+opennav batch trips.csv results.csv        # "-" means stdin / stdout
+```
+
+Input columns (exact names, any order, extra columns ignored):
+`id,origin_lat,origin_lon,destination_lat,destination_lon,departure`.
+`departure` is ISO 8601 **with a UTC offset** (`2026-11-18T08:00:00-05:00` or `...Z`); the
+traffic model reads that offset's own wall clock. Output is `id,distance_m,duration_s,error`:
+exactly one row per input row, in input order, `id` echoed verbatim (duplicates allowed).
+Blank lines are not records.
+
+- A row that cannot be routed (non-numeric, non-finite or out-of-range coordinate, missing or
+  offset-less departure, wrong field count, point outside every region, snap or no-route failure)
+  gets an empty distance/duration and a message in `error`. It is never counted as a route.
+  Failed rows do not change the exit code; the run ends with a `rows / routed / failed` summary on stderr.
+- A bad header, unreadable input or unusable path stops the run (exit 2) before any output is
+  created. Invalid UTF-8 found later keeps the rows already written and stops there.
+- Rows are read, routed and written one at a time (flushed per row), so memory does not grow with the file.
+- Strictly offline: nothing is downloaded or built. A region without a current prebuilt graph
+  (`opennav data build --region NAME`) turns its rows into `not prebuilt` errors.
+- OUTPUT is created exclusively and never overwritten (an existing file, including INPUT, is refused).
+- Routes use the single best path with no alternatives, through `route_summary` when available
+  and otherwise `route_points`; results match the interactive router to 0.1 m / 0.1 s.
+
+**Optional grouping (`--group-window N`, #59).** Off by default; the default stays row-at-a-time
+streaming with a flush per row. With `--group-window 5000`, up to 5000 rows (at most 100000) are read
+into a buffer; rows in it that share an origin, an engine and a departure *minute* (weekday and
+clock minute in the row's own offset, which is all the traffic model reads) share one forward search
+instead of one each, and the buffer is written, in input order, before the next is read. Memory is
+bounded by N rows, not by the file, and output is flushed per buffer rather than per row.
+
+- Output is byte-identical to the default mode. A shared result is used only when it is provably the
+  one `route_summary` would give; otherwise that row is routed on its own, with the same result or error
+  text. Declines: destination on an edge the origin also snaps to, destination edges or any
+  node on the chosen path within 1e-6 s of a different route (a tie), snap failures, unreachable
+  destinations, anything unexpected.
+- It only helps when many rows share an origin *and* sit in the same buffer, e.g. a depot fanned out to
+  customers; sort or group such input by origin first. Rows with unique origins gain nothing and cost
+  a few buffered rows' worth of memory. It applies only to the built-in `route_summary` router.
+- The closing summary adds how many rows came from shared searches.
+- On the local Atlanta graph, 320 rows from 8 origins took 30 s grouped versus 127 s default
+  (identical output); your speedup depends on how many rows share each origin.
+
 ## Notes and limits
 
 - Google's Routes API gives traffic-aware time for the whole route but only

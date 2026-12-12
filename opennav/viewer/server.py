@@ -7,6 +7,7 @@ serves that bundle plus a small JSON API on 127.0.0.1 only:
   GET  /api/cases                        every case, whether it has ground truth, cached scores
   GET  /api/cases/<id>?model=opennav     official + modeled + score + divergence for one case
   POST /api/cases/<id>/rerun?model=...   recompute the modeled side (after changing the engine)
+  POST /api/isochrones                   JSON body -> GeoJSON drive-time bands (see docs/isochrones.md)
 
 Add an endpoint by adding a method to `Api` and a line in `ROUTES`; the web app
 calls it through `web/src/lib/api.ts`.
@@ -26,7 +27,12 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from ..cases import data_dir
+from ..isochrone_cli import IsochroneRequestError, POST_LIMITS, compute as compute_isochrones, parse_request
+from ..providers.base import ProviderError
 from .compare import MODELS, Comparer
+
+MAX_BODY_BYTES = 1024 * 1024
+ISOCHRONE_WAIT_S = 120.0
 
 STATIC = Path(__file__).resolve().parent / "static"
 
@@ -61,6 +67,26 @@ class Api:
     def rerun(self, q: dict[str, str], case_id: str) -> Any:
         return self._compare(case_id, q.get("model", "opennav"), rerun=True)
 
+    def isochrones(self, q: dict[str, str], raw: bytes) -> Any:
+        try:
+            req = parse_request(json.loads(raw.decode("utf-8")), POST_LIMITS)
+        except (UnicodeDecodeError, ValueError, RecursionError) as e:
+            if isinstance(e, IsochroneRequestError):
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(e)) from None
+            raise ApiError(HTTPStatus.BAD_REQUEST, "request body is not valid UTF-8 JSON") from None
+        lock = self.comparer._lock
+        if not lock.acquire(timeout=ISOCHRONE_WAIT_S):
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the engine is busy; retry shortly")
+        try:
+            return compute_isochrones(req)
+        except (IsochroneRequestError, ProviderError, ValueError) as e:
+            raise ApiError(HTTPStatus.UNPROCESSABLE_ENTITY, str(e)[:500]) from None
+        except Exception as e:
+            print(f"isochrone request failed: {type(e).__name__}: {e}", file=sys.stderr)
+            raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "isochrone computation failed; see the server log") from None
+        finally:
+            lock.release()
+
     def _compare(self, case_id: str, model: str, rerun: bool) -> Any:
         try:
             return self.comparer.compare(case_id, model, rerun=rerun)
@@ -74,7 +100,10 @@ ROUTES: list[tuple[str, re.Pattern[str], str]] = [
     ("GET", re.compile(r"^/api/cases$"), "cases"),
     ("GET", re.compile(r"^/api/cases/([\w\-]+)$"), "case"),
     ("POST", re.compile(r"^/api/cases/([\w\-]+)/rerun$"), "rerun"),
+    ("POST", re.compile(r"^/api/isochrones$"), "isochrones"),
 ]
+
+BODY_ROUTES = {"isochrones"}
 
 
 def make_handler(api: Api, static_dir: Path = STATIC) -> type[BaseHTTPRequestHandler]:
@@ -105,12 +134,23 @@ def make_handler(api: Api, static_dir: Path = STATIC) -> type[BaseHTTPRequestHan
                 if hit and m == method:
                     fn: Callable[..., Any] = getattr(api, name)
                     try:
-                        return self._send_json(fn(q, *hit.groups()))
+                        args = (self._read_body(),) if name in BODY_ROUTES else ()
+                        return self._send_json(fn(q, *hit.groups(), *args))
                     except ApiError as e:
                         return self._send_json({"error": str(e)}, e.status)
                     except Exception as e:  # keep the server up; show the error in the UI
                         return self._send_json({"error": f"{type(e).__name__}: {e}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
             self._send_json({"error": f"no route for {method} {path}"}, HTTPStatus.NOT_FOUND)
+
+        def _read_body(self) -> bytes:
+            length = self.headers.get("Content-Length")
+            if length is None or not length.isdigit():
+                self.close_connection = True
+                raise ApiError(HTTPStatus.LENGTH_REQUIRED, "Content-Length is required")
+            if int(length) > MAX_BODY_BYTES:
+                self.close_connection = True
+                raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"request body is larger than {MAX_BODY_BYTES} bytes")
+            return self.rfile.read(int(length))
 
         def _static(self, path: str) -> None:
             rel = path.lstrip("/") or "index.html"

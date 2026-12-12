@@ -2,6 +2,8 @@
 
   opennav route "ORIGIN" "DESTINATION" --depart "wed 08:00" [--provider google|osrm]
   opennav sweep "ORIGIN" "DESTINATION" --start "wed 07:00" --count 5 --interval-min 15 [--tz ZONE]
+  opennav batch INPUT OUTPUT [--group-window N]   stream a coordinate CSV to distance/ETA rows (offline, prebuilt regions)
+  opennav isochrone --origin LAT,LON --minutes 15 30 --departure ISO [--output PATH]   drive-time bands (offline)
   opennav case run smyrna-to-atl [--refresh] [--json out.json] [--geojson out.geojson] [--map out.html]
   opennav case list
   opennav score [CASE ...] [-v]          compare our engine with stored Google responses
@@ -73,6 +75,17 @@ def main(argv: list[str] | None = None) -> int:
     sw.add_argument("--tz", default="America/New_York")
     sw.add_argument("--format", choices=["text", "json"], default="text")
 
+    bt = sub.add_parser("batch", help="route a CSV of coordinate pairs offline (modeled, no API calls)")
+    bt.add_argument("input", metavar="INPUT", help="CSV: id,origin_lat,origin_lon,destination_lat,destination_lon,departure ('-' = stdin)")
+    bt.add_argument("output", metavar="OUTPUT", help="new CSV: id,distance_m,duration_s,error ('-' = stdout); never overwritten")
+    bt.add_argument("--group-window", type=int, default=0, metavar="ROWS",
+                    help="opt in: buffer up to ROWS rows (max 100000) and share one search among rows with the same "
+                         "origin and departure minute when that gives the identical result; output order is unchanged. "
+                         "Default 0: route and write one row at a time")
+
+    from .isochrone_cli import add_arguments as add_isochrone_arguments
+    add_isochrone_arguments(sub)
+
     c = sub.add_parser("case", help="named test cases with stored ground truth")
     csub = c.add_subparsers(dest="case_cmd", required=True)
     csub.add_parser("list")
@@ -128,6 +141,17 @@ def main(argv: list[str] | None = None) -> int:
                            args.count, args.interval_min, args.tz)
             print(json.dumps(sw.to_dict(), indent=2) if args.format == "json" else to_text(sw))
             return 0
+
+        if args.cmd == "batch":
+            from .batch import run_batch_files
+            st = run_batch_files(args.input, args.output, window=args.group_window)
+            extra = f" ({st.shared} from shared-origin searches)" if args.group_window else ""
+            print(f"batch: {st.rows} rows, {st.routed} routed, {st.failed} failed{extra}", file=sys.stderr)
+            return 0
+
+        if args.cmd == "isochrone":
+            from .isochrone_cli import run as run_isochrone
+            return run_isochrone(args)
 
         if args.cmd == "score":
             from .bench import run_all
