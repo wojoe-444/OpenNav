@@ -75,7 +75,10 @@ Routing, geocoding, sweeps, batch, isochrones, scoring and the viewer's model al
 data only. To fetch road data, use `opennav region download NAME` or
 `opennav data build --region NAME` (~450 MB for Atlanta). Add `--addresses` for
 local geocoding. Use `opennav region update NAME` to refresh an installation.
-Routing stops with setup instructions when data is missing.
+Routing stops with setup instructions when data is missing. CI checks this on every change: it
+runs the installed wheel's workflows with egress blocked and fails on any outbound connection
+or DNS lookup. See [docs/offline-verification.md](docs/offline-verification.md) for what is
+covered and for the explicit network exceptions.
 
 ```text
 $ opennav route 33.8976,-84.4945 33.6392,-84.4430 --depart "wed 08:00"
