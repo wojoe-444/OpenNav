@@ -62,3 +62,58 @@ class Router:
     def has_overlay(self) -> bool: ...
     @property
     def n_shortcuts(self) -> int: ...
+
+# ---- #81: passenger routing on a real RoadGraph (see opennav_native.passenger)
+
+class PassengerGraph:
+    def __init__(
+        self,
+        graph: Graph,
+        geom_off: Sequence[int],
+        geom_lat: Sequence[float],
+        geom_lon: Sequence[float],
+        highway: Sequence[bool],
+        seg: Sequence[int],
+        piece: Sequence[int],
+        k_lat: float,
+        k_lon: float,
+    ) -> None: ...
+    def snap(
+        self, lat: float, lon: float, allow_highway: bool = False, k: int = 64
+    ) -> tuple[float, float, float, list[tuple[int, float]]] | None: ...
+
+class PassengerPath:
+    edges: list[int]
+    cost: float
+    start_frac: float
+    end_frac: float
+    times: list[float]
+    turns: list[float]
+    distance_m: float
+    duration_s: float
+    method: str
+
+class PassengerRouter:
+    def __init__(
+        self,
+        graph: PassengerGraph,
+        edge_time: Sequence[float],
+        arc_cost: Sequence[float],
+        arc_real: Sequence[float],
+        *,
+        tiles: Sequence[int] | None = None,
+        profile: str = "",
+        profile_hash: str = "",
+        time_key: str = "",
+        params_key: str = "",
+    ) -> None: ...
+    def search(
+        self,
+        src: Snap,
+        dst: Snap,
+        alternatives: int = 2,
+        max_stretch: float = 0.3,
+        max_share: float = 0.7,
+    ) -> list[PassengerPath]: ...
+    @property
+    def has_overlay(self) -> bool: ...
