@@ -10,6 +10,7 @@
   opennav score-diff BEFORE AFTER        compare two score reports, worst regressions first
   opennav evaluate --split PATH          fit on the split's train ids, score its held-out ids (nothing saved)
   opennav data build [--region atlanta]  download OSM road data (Overture) and build the graph
+  opennav region list|inspect NAME|download NAME|update NAME|remove NAME --yes   manage local region data
   opennav serve [--port 8765]            local web app: official vs modeled routes, for visual review
 """
 
@@ -124,6 +125,9 @@ def main(argv: list[str] | None = None) -> int:
     db.add_argument("--refresh", action="store_true", help="re-download the road data")
     db.add_argument("--addresses", action="store_true", help="also download address points for geocoding")
 
+    from .manage import add_arguments as add_region_arguments
+    add_region_arguments(sub)
+
     sv = sub.add_parser("serve", help="local web viewer: official vs modeled routes")
     sv.add_argument("--port", type=int, default=8765)
     sv.add_argument("--host", default="127.0.0.1", help="interface to bind (default: this machine only)")
@@ -151,6 +155,10 @@ def main(argv: list[str] | None = None) -> int:
             extra = f" ({st.shared} from shared-origin searches)" if args.group_window else ""
             print(f"batch: {st.rows} rows, {st.routed} routed, {st.failed} failed{extra}", file=sys.stderr)
             return 0
+
+        if args.cmd == "region":
+            from .manage import run as run_region
+            return run_region(args)
 
         if args.cmd == "isochrone":
             from .isochrone_cli import run as run_isochrone

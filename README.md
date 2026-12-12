@@ -81,6 +81,11 @@ never goes online), or pass 'lat,lon' instead
   Fetching or refreshing requires an explicit provider, even with a configured key.
 - A graph older than `engine/graph.py` is still rebuilt automatically from the local segments
   file (no network). If the segments file is gone too, the same build error is raised.
+- **Managing installed data (#69):** `opennav region list | inspect | download | update | remove`
+  (and `nav.installed_regions()`, `nav.inspect()`, `nav.download()`, `nav.update()`,
+  `nav.remove()`) show each region's coverage, Overture release and size. They install the
+  optional address points and replace data atomically, keeping the old copy if anything
+  fails. Only `download` and `update` use the network. See [docs/regions.md](docs/regions.md).
 
 **Breaking changes (#61):**
 
