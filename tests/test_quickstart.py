@@ -230,5 +230,5 @@ def test_notebook_runs_in_a_kernel(tmp_path, monkeypatch):
     assert not [o for o in outputs if o.output_type == "error"]
     assert any("NO-NETWORK-OK" in o.get("text", "") for o in outputs)
     html = [o["data"]["text/html"] for o in outputs if "text/html" in o.get("data", {})]
-    assert any("<iframe srcdoc=" in h for h in html)  # the map rendered
+    assert any('<iframe ' in h and 'sandbox="allow-scripts"' in h and 'srcdoc=' in h for h in html)
     assert any("<table>" in h for h in html)  # the sweep rendered

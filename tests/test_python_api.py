@@ -149,7 +149,9 @@ def test_trip_map_wraps_show_map(region, tmp_path):
     assert isinstance(m, RouteMap) and m.height == 560
     assert m.html == to_html(trip.result)  # same page as render.show_map / to_html
     assert m.html.count('"rank":') == len(trip.options)  # every route is drawn
-    assert "<iframe srcdoc=" in m._repr_html_() and "https://" not in m.html
+    frame = m._repr_html_()
+    assert '<iframe ' in frame and 'sandbox="allow-scripts"' in frame and 'srcdoc=' in frame
+    assert "https://" not in m.html
     custom = trip.map(height=300, title="Commute", attribution="My roads")
     assert custom.height == 300 and "<title>Commute</title>" in custom.html and "My roads" in custom.html
     assert custom.html == to_html(trip.result, title="Commute", attribution="My roads")

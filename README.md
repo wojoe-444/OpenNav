@@ -18,6 +18,21 @@ requesting street tiles or remote scripts. In a trusted notebook, display a
 `opennav.render`. If the frontend blocks scripted frames, save the map with
 `opennav.render.show_map(result).save("route.html")` and open it locally.
 
+## Try OpenNav in Jupyter
+
+From the repository root, install the package and launch the
+[quickstart notebook](examples/quickstart.ipynb).
+
+```bash
+python -m pip install -e . jupyterlab
+python -m jupyter lab examples/quickstart.ipynb
+```
+
+Run all cells to compare routes across a fictional town, display an interactive
+map with `trip.map()`, and see how departure time changes the estimated drive.
+After installation the example runs offline without a map download or API key.
+See the [Python guide](docs/python.md) for routing on real roads.
+
 ## OpenNav engine (our own router)
 
 OpenNav is our own routing engine (the default `--provider`), built to match Google's answers
