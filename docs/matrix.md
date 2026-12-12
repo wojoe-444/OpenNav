@@ -25,7 +25,7 @@ atl.matrix(stores)      # destinations=None: the square stores x stores matrix
 
 ## What each cell means
 
-Cell `(i, j)` is exactly what
+By default, cell `(i, j)` is exactly what
 `Region.route(origins[i], destinations[j], depart, alternatives=False)` reports for its route:
 `result.best.distance_m` and `result.best.duration_s`. It uses the same snapping, traffic model,
 turn costs and partially driven first and last edges. The tests check this cell by cell to a relative
@@ -35,6 +35,10 @@ With alternatives on (the default for `Region.route`), the provider re-sorts its
 reported ETA. The recommended route can then be one of its alternates that is slightly faster by that
 measure than the search optimum. The matrix cell is still one of that trip's `options`, and never faster
 than its recommended route.
+
+Set `alternatives=True` on `matrix` or `iter_matrix` to match the recommended
+route from a default `Region.route` call. This slower mode searches alternatives
+for each distinct pair within a chunk and returns the winning distance and ETA.
 
 ## Inputs, order and departure
 

@@ -112,10 +112,16 @@ def test_every_cell_equals_region_route(region):
 
 def test_cell_is_always_one_of_the_default_trips_options(region):
     m = region.matrix(POINTS, depart=PEAK)
+    recommended = region.matrix(POINTS, depart=PEAK, alternatives=True)
+    chunks = list(region.iter_matrix(POINTS, depart=PEAK, chunk_rows=3, alternatives=True))
+    np.testing.assert_array_equal(np.vstack([c.duration_s for c in chunks]), recommended.duration_s)
+    np.testing.assert_array_equal(np.vstack([c.distance_m for c in chunks]), recommended.distance_m)
     reranked = 0
     for i, o in enumerate(POINTS):
         for j, d in enumerate(POINTS):
             trip = region.route(o, d, depart=PEAK)  # alternatives on, as by default
+            assert recommended.duration_s[i, j] == trip.result.best.duration_s
+            assert recommended.distance_m[i, j] == trip.distance_m
             options = [(r.distance_m, r.duration_s) for r in trip.result.routes]
             cell = (m.distance_m[i, j], m.duration_s[i, j])
             assert any(cell == pytest.approx(opt, rel=1e-12, abs=0) for opt in options), (i, j)
