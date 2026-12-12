@@ -90,7 +90,7 @@ jobs:
             "$GITHUB_WORKSPACE/scripts/egress/run-isolated.sh" "$OUT/browser" -- \
             node "$GITHUB_WORKSPACE/web/scripts/check-offline.mjs"
           python -I "$GITHUB_WORKSPACE/scripts/egress/check_egress.py" "$OUT/browser/trace" \
-            --require-loopback --report "$OUT/browser-report.json"
+            --browser --require-loopback --report "$OUT/browser-report.json"
 
       - name: Summary
         if: always()

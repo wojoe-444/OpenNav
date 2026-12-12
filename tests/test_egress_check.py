@@ -39,6 +39,28 @@ def kinds(*lines):
     return sorted(v["kind"] for v in rep.violations), rep
 
 
+def test_browser_probe_classification_is_narrow_and_opt_in():
+    probe = ('connect(18<UDPv6:[18423]>, {sa_family=AF_INET6, sin6_port=htons(443), '
+             'sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:4860:4860::8888", &sin6_addr), '
+             'sin6_scope_id=0}, 28) = -1 ENETUNREACH (Network is unreachable)')
+    route = "socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) = 36<NETLINK:[19115]>"
+    device = "socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC|SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT) = 45"
+    assert kinds(probe, route, device)[0] == ["inet", "raw", "raw"]
+    rep = ce.Report()
+    for line in (probe, route, device):
+        ce.check_trace_line(line, "chrome", rep, browser=True)
+    assert not rep.violations
+    assert rep.observed["browser_blocked_ipv6_probe"] == 1
+    assert rep.observed["browser_kernel_socket"] == 2
+    for line in (probe.split(" = ")[0] + " = 0", probe.replace("ENETUNREACH", "EPERM"),
+                 probe.replace("UDPv6", "TCPv6"), probe.replace("8888", "8889"),
+                 probe.replace("443", "53"), probe.replace("connect(", "sendto("),
+                 RAW, route.replace("NETLINK_ROUTE", "NETLINK_GENERIC")):
+        rep = ce.Report()
+        ce.check_trace_line(line, "chrome", rep, browser=True)
+        assert rep.violations, line
+
+
 def test_loopback_traffic_is_allowed_and_counted():
     found, rep = kinds(LOOP_CONNECT, LOOP_BIND6, MAPPED_LOOP, NSCD_MISSING, NETLINK)
     assert found == []

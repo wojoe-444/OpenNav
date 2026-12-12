@@ -100,7 +100,7 @@ class Report:
 
 # ------------------------------------------------------------------ strace
 
-def check_trace_line(line: str, where: str, rep: Report) -> None:
+def check_trace_line(line: str, where: str, rep: Report, *, browser=False) -> None:
     m = _CALL.match(line)
     if not m:
         return
@@ -109,7 +109,9 @@ def check_trace_line(line: str, where: str, rep: Report) -> None:
     ok = bool(res and res.group("ret") not in ("?",) and not res.group("ret").startswith("-"))
     if name == "socket":
         rep.observed["socket"] += 1
-        if "SOCK_RAW" in rest or "AF_PACKET" in rest:
+        if browser and re.match(r"AF_NETLINK, SOCK_RAW(?:\|SOCK_\w+)*, NETLINK_(?:ROUTE|KOBJECT_UEVENT)\)", rest):
+            rep.observed["browser_kernel_socket"] += 1
+        elif "SOCK_RAW" in rest or "AF_PACKET" in rest:
             rep.bad("raw", where, line)
         return
     if name not in _ADDRESSED:
@@ -128,6 +130,12 @@ def check_trace_line(line: str, where: str, rep: Report) -> None:
                     rep.bad("listen", where, line)
             elif loop:
                 rep.observed[f"{call}_loopback"] += 1
+            elif (browser and name == "connect" and re.match(r"\d+<UDPv6:", rest)
+                  and (addr, port) == ("2001:4860:4860::8888", 443)
+                  and res and res["ret"] == "-1" and res["err"] == "ENETUNREACH"):
+                # Chrome checks IPv6 reachability with a UDP connect (no datagram).
+                # Count only the failed route check. Any send or successful connect fails.
+                rep.observed["browser_blocked_ipv6_probe"] += 1
             elif addr in ("0.0.0.0", "::") and call == "connect":
                 rep.observed[f"{call}_unspecified"] += 1  # the local host; never leaves the machine
             else:
@@ -146,7 +154,7 @@ def check_trace_line(line: str, where: str, rep: Report) -> None:
             rep.observed[f"{call}_{f.group('fam')}"] += 1
 
 
-def read_traces(trace_dir: Path, rep: Report) -> None:
+def read_traces(trace_dir: Path, rep: Report, *, browser=False) -> None:
     for p in sorted(trace_dir.glob("trace*")):
         rep.trace_files += 1
         pid = p.suffix.lstrip(".") or p.name
@@ -159,7 +167,7 @@ def read_traces(trace_dir: Path, rep: Report) -> None:
                 rep.processes[pid] = label
                 rep.observed["execve"] += 1
                 continue
-            check_trace_line(line, label, rep)
+            check_trace_line(line, label, rep, browser=browser)
 
 
 # ------------------------------------------------------------------ Python audit events
@@ -225,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("trace_dir", type=Path)
     ap.add_argument("--audit-dir", type=Path)
+    ap.add_argument("--browser", action="store_true", help="count Chrome kernel sockets and blocked IPv6 probes separately")
     ap.add_argument("--report", type=Path, help="write the full report as JSON")
     ap.add_argument("--expect", default="", help="control run: comma-separated kinds that must be detected")
     ap.add_argument("--require-loopback", action="store_true",
@@ -233,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
 
     rep = Report()
-    read_traces(a.trace_dir, rep)
+    read_traces(a.trace_dir, rep, browser=a.browser)
     if a.audit_dir:
         read_audit(a.audit_dir, rep)
     if a.report:
@@ -270,6 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: {p}", file=sys.stderr)
     if not problems:
         print("PASS: " + ("every expected attempt was detected" if expected
+                          else "no browser violations beyond separately counted local probes" if a.browser
                           else "no outbound connection or DNS attempt"))
     return 1 if problems else 0
 

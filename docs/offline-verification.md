@@ -70,6 +70,13 @@ The script uses two detectors:
 - a bind beyond loopback;
 - a raw or packet socket.
 
+Only the browser trace uses `--browser`. It counts two local Chrome operations separately
+in the report. Linux route and device notifications use raw AF_NETLINK sockets. Chrome
+also checks IPv6 reachability with a UDP connect to `[2001:4860:4860::8888]:443`.
+Only an ENETUNREACH result qualifies. That route check sends no datagram. Any send,
+successful connection, DNS attempt or remote page request still fails the offline check.
+The installed-wheel and control traces use the strict rules above without exceptions.
+
 The checker also fails if the trace is empty or the audit hook did not load. For the workflows
 run, it also fails if no loopback traffic was seen, which proves the viewer requests were traced.
 `tests/test_egress_check.py` pins these rules on recorded strace lines and runs in the normal

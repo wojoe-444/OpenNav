@@ -33,8 +33,11 @@ def main(argv: list[str]) -> int:
         kinds = rep["violation_kinds"] or "none"
         obs = rep["observed"]
         out += [f"**{title} trace:** {obs.get('execve', 0)} processes, {rep['trace_files']} trace files; "
-                f"outbound/DNS attempts: **{kinds}**; loopback connects {obs.get('connect_loopback', 0)}, "
+                f"violations: **{kinds}**; loopback connects {obs.get('connect_loopback', 0)}, "
                 f"loopback binds {obs.get('bind_loopback', 0)}.", ""]
+        if rep is browser:
+            out += [f"Chrome recorded {obs.get('browser_blocked_ipv6_probe', 0)} blocked IPv6 route probes "
+                    f"and {obs.get('browser_kernel_socket', 0)} local kernel sockets.", ""]
     if control:
         out += [f"**Negative control:** detected {control['violation_kinds']} "
                 "(deliberate DNS, IPv4, IPv6 and HTTP attempts plus `opennav region download`).", ""]
