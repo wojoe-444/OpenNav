@@ -19,6 +19,7 @@
 # (GitHub's Ubuntu runners), plus strace, util-linux (unshare, setpriv) and iproute2.
 # OPENNAV_EGRESS_NS=userns|sudo forces one; the default tries userns, then sudo.
 set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 if [ "${1:-}" = "--inner" ]; then
   # Running as (namespace) root inside the new network + mount namespaces.
@@ -37,7 +38,9 @@ if [ "${1:-}" = "--inner" ]; then
     exit 97
   fi
   printf 'namespace: interfaces=[%s] route-to-internet=none resolver=127.0.0.1 (pinned)\n' "${links% }" >&2
-  trace=(strace -f -ff -qq -s 256 -yy -e trace=%network,execve -o "$out/trace/trace" --)
+  # sudo may strip PYTHONPATH. Set the hook on the traced command after dropping privileges.
+  trace=(strace -f -ff -qq -s 256 -yy -e trace=%network,execve -o "$out/trace/trace"
+         -E "PYTHONPATH=$here/hook" -E "OPENNAV_EGRESS_AUDIT_DIR=$out/audit" --)
   if [ "$run_uid" != 0 ] && [ "$(id -u)" = 0 ] && [ "$run_uid" != "$(id -u)" ]; then
     # sudo mode: drop back to the invoking user before running anything under test
     exec setpriv --reuid="$run_uid" --regid="$run_gid" --init-groups -- "${trace[@]}" "$@"
@@ -50,7 +53,6 @@ if [ $# -lt 3 ] || [ "$2" != "--" ]; then
   exit 64
 fi
 out=$(realpath -m "$1"); shift 2
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 self="$here/$(basename "${BASH_SOURCE[0]}")"
 for tool in strace unshare setpriv ip; do
   command -v "$tool" >/dev/null || { echo "run-isolated: $tool is required" >&2; exit 69; }
@@ -70,9 +72,6 @@ ethers:    files
 rpc:       files
 netgroup:  files
 EOF
-
-export OPENNAV_EGRESS_AUDIT_DIR="$out/audit"
-export PYTHONPATH="$here/hook${PYTHONPATH:+:$PYTHONPATH}"
 
 mode=${OPENNAV_EGRESS_NS:-auto}
 if [ "$mode" = auto ]; then
