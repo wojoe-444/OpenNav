@@ -32,6 +32,8 @@ Run all cells to compare routes across a fictional town, display an interactive
 map with `trip.map()`, and see how departure time changes the estimated drive.
 After installation the example runs offline without a map download or API key.
 See the [Python guide](docs/python.md) for routing on real roads.
+To route with your own traffic observations, time costs or road closures without changing the
+shared model, see [private traffic overlays](docs/private-traffic.md).
 
 ## OpenNav engine (our own router)
 
