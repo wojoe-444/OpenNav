@@ -302,6 +302,51 @@ class Region:
             raise ValueError(str(e)) from None
         return Trip(result=result, origin=o, destination=d, departure=when)
 
+    # ---- many-to-many (see opennav/matrix.py and docs/matrix.md)
+    def _matrix_inputs(self, origins, destinations, depart):
+        def points(name, places):
+            if isinstance(places, (str, bytes)) or not hasattr(places, "__iter__"):
+                raise TypeError(f"{name} must be a list of places, not {type(places).__name__}")
+            out = []
+            for k, p in enumerate(places):
+                try:
+                    out.append(self.resolve(p))
+                except (ValueError, LookupError) as e:
+                    raise type(e)(f"{name}[{k}]: {e}") from None
+            return out
+        o = points("origins", origins)
+        d = o if destinations is None else points("destinations", destinations)
+        return o, d, self.departure(depart)
+
+    def iter_matrix(self, origins, destinations=None, depart: datetime | str | None = None, *,
+                    chunk_rows: int = 64):
+        """Stream the origin x destination matrix as `MatrixChunk`s of whole origin rows, in order.
+
+        Every input is resolved (and validated) before any routing; `destinations=None` means
+        `origins`. One departure (default: now, region-local) applies to every cell."""
+        from .matrix import check_chunk_rows, iter_matrix_chunks
+        check_chunk_rows(chunk_rows)
+        o, d, when = self._matrix_inputs(origins, destinations, depart)
+        return iter_matrix_chunks(self.engine, o, d, when, chunk_rows=chunk_rows,
+                                  traffic=self._provider.traffic_model)
+
+    def matrix(self, origins, destinations=None, depart: datetime | str | None = None, *,
+               chunk_rows: int = 64):
+        """Travel time and distance for every origin x destination pair, as one dense `Matrix`.
+
+        Cell (i, j) is the route `route(origins[i], destinations[j], depart, alternatives=False)` gives,
+        in meters and seconds; cells with no route are NaN with a `status`. Refuses more than
+        `opennav.matrix.MAX_MATRIX_CELLS` cells: use `iter_matrix` for those."""
+        from .matrix import MAX_MATRIX_CELLS, Matrix, check_chunk_rows, iter_matrix_chunks
+        check_chunk_rows(chunk_rows)
+        o, d, when = self._matrix_inputs(origins, destinations, depart)
+        if len(o) * len(d) > MAX_MATRIX_CELLS:
+            raise ValueError(f"{len(o)} x {len(d)} = {len(o) * len(d):,} cells is more than "
+                             f"{MAX_MATRIX_CELLS:,}; stream it with Region.iter_matrix instead")
+        chunks = iter_matrix_chunks(self.engine, o, d, when, chunk_rows=chunk_rows,
+                                    traffic=self._provider.traffic_model)
+        return Matrix.from_chunks(o, d, when, chunks)
+
 
 def regions() -> dict[str, bool]:
     """Configured regions and whether each one's prebuilt road data is on this machine."""
