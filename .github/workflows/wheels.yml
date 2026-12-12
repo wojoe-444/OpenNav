@@ -112,11 +112,24 @@ jobs:
           python -m pip download --only-binary=:all: -d "$RUNNER_TEMP/wheelhouse" dist/*.whl
       - name: Install from the wheelhouse alone, with no Rust toolchain on PATH
         run: |
-          export PATH="$(echo "$PATH" | tr ':' '\n' | grep -viE 'cargo|rustup' | paste -sd: -)"
           unset CARGO_HOME RUSTUP_HOME
           cd "$RUNNER_TEMP"
           python -m venv smoke
-          if [ "$RUNNER_OS" = Windows ]; then bin=smoke/Scripts; else bin=smoke/bin; fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            bin=smoke/Scripts
+            export PATH="$(echo "$PATH" | tr ':' '\n' | grep -viE 'cargo|rustup' | paste -sd: -)"
+          else
+            bin=smoke/bin
+            # Intel Mac runners also expose Rust through shared tool directories.
+            # Use the venv explicitly and keep only system utilities on PATH.
+            export PATH="$PWD/$bin:/usr/bin:/bin"
+          fi
+          "$bin/python" -I - <<'PY'
+          import shutil
+          visible = [path for cmd in ("cargo", "rustc", "rustup") if (path := shutil.which(cmd))]
+          if visible:
+              raise SystemExit(f"Rust tools on PATH before install: {visible}")
+          PY
           "$bin/python" -m pip install --no-index --find-links wheelhouse opennav
           "$bin/python" -m pip check
           "$bin/opennav" --help > /dev/null
