@@ -15,6 +15,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  native:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --manifest-path native/Cargo.toml --locked --offline
+
+  wheel:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Build and install the wheel outside the source tree
+        run: |
+          python -m pip wheel --no-deps -w "$RUNNER_TEMP/dist" .
+          cd "$RUNNER_TEMP"
+          python -m venv smoke
+          smoke/bin/python -m pip install dist/*.whl
+          smoke/bin/python -m pip check
+          smoke/bin/opennav --help
+          smoke/bin/python -I "$GITHUB_WORKSPACE/.github/check_wheel.py"
+
   pytest:
     name: pytest (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
