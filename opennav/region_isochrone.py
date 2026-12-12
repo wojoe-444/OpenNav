@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .isochrones import DIRECTIONS, IsochroneError, _thresholds, isochrones
@@ -178,7 +178,9 @@ def isochrone(region, place, minutes, *, depart=None, arrive=None, direction: st
         runs = [(when, thresholds)]
     else:
         # band m: latest departure that can still arrive by `when` within m minutes
-        runs = [((when - timedelta(minutes=m)), [m]) for m in thresholds]
+        # Travel minutes are elapsed time, including across daylight-saving changes.
+        arrival_utc = when.astimezone(timezone.utc)
+        runs = [((arrival_utc - timedelta(minutes=m)).astimezone(when.tzinfo), [m]) for m in thresholds]
 
     import shapely
     from shapely.geometry import shape

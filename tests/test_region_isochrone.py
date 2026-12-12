@@ -141,6 +141,15 @@ def test_arrive_bands_stay_cumulative(region, monkeypatch):
     assert iso.polygon(0.5).equals(shape(raw05["features"][0]["geometry"]))
 
 
+@pytest.mark.parametrize("arrival,expected", [
+    ("2026-03-08T03:01:00-04:00", "2026-03-08T01:59:00-05:00"),
+    ("2026-11-01T01:01:00-05:00", "2026-11-01T01:59:00-04:00"),
+])
+def test_arrival_uses_elapsed_minutes_across_clock_changes(region, arrival, expected):
+    iso = region.isochrone(MID_CF, 2, arrive=arrival)
+    assert iso.traffic_times[2].isoformat() == expected
+
+
 def test_times_parse_like_route(region):
     iso = region.isochrone(MID_CF, 1, depart="wed 08:00")
     assert iso.time.tzinfo is not None and iso.time.strftime("%a %H:%M") == "Wed 08:00"
