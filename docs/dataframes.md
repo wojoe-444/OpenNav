@@ -5,12 +5,13 @@ Optional adapters that read coordinate tables and write `Region.matrix`, `Region
 `Region.matrix` and `Region.route` (see [matrix.md](matrix.md) and [python.md](python.md)), unchanged.
 Everything runs offline.
 
-None of pandas, Polars or GeoPandas is installed with OpenNav. Install the ones you use:
+Choose the optional libraries you need. From the repository root, run one of these commands.
 
 ```sh
-pip install pandas            # backend="pandas"
-pip install polars            # backend="polars"
-pip install geopandas         # backend="geopandas" and GeoDataFrame inputs (brings pandas, shapely, pyproj)
+python -m pip install ".[pandas]"
+python -m pip install ".[polars]"
+python -m pip install ".[geopandas]"  # also installs pandas and pyproj
+python -m pip install ".[pandas,polars,geopandas]"  # all three
 ```
 
 `import opennav` and `import opennav.frames` load none of them. A function that needs a missing one
@@ -141,5 +142,6 @@ the input IDs and points.
   geometry is available per trip (`trips_frame(..., backend="geopandas")`).
 * `route_frame` routes pairs one at a time. It is a convenience, not a batch engine; for large
   pair lists use `opennav batch` or `matrix_frame`.
-* The packaging extras (`pip install opennav[pandas]` etc.) are not defined yet. Install the
-  libraries yourself.
+* OpenNav requires offline PROJ settings for reprojection. If your notebook enables
+  PROJ networking, supply EPSG:4326 points or call `pyproj.network.set_network_enabled(False)`
+  before conversion. OpenNav leaves the session setting unchanged.

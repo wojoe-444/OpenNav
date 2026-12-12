@@ -233,6 +233,17 @@ def test_geopandas_input_is_reprojected_to_wgs84(region):
                                region.matrix(got, depart=PEAK).duration_s.reshape(-1), rtol=0, atol=0)
 
 
+def test_reprojection_refuses_network_enabled_proj(region, monkeypatch):
+    _gpd()
+    from pyproj import network
+    projected = _gdf(POINTS[:2], crs="EPSG:3857")
+    local = _gdf(POINTS[:2], crs="EPSG:4326")
+    monkeypatch.setattr(network, "is_network_enabled", lambda: True)
+    with pytest.raises(ValueError, match="disable PROJ networking"):
+        frames.points_from_frame(projected)
+    assert frames.points_from_frame(local)[1] == list(POINTS[:2])
+
+
 def test_geopandas_input_needs_crs_and_points(region):
     gpd = _gpd()
     from shapely.geometry import LineString, Point
