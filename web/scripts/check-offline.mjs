@@ -228,7 +228,7 @@ const scenarios = [
     // Both routes drawn as SVG paths, and the offline grid's degree labels present.
     ready: `document.querySelectorAll('.leaflet-overlay-pane path').length >= 4 && [...document.querySelectorAll('.leaflet-marker-pane span')].some(e => e.textContent.endsWith('°'))`,
   },
-  { name: 'compare-dark', hash: '#/compare?case=fixture', setup: theme('dark'), ready: `document.querySelectorAll('.leaflet-overlay-pane path').length >= 4` },
+  { name: 'compare-dark', hash: '#/compare?case=fixture', setup: `${theme('dark')} localStorage.setItem('opennav.basemap.v2', 'osm');`, ready: `document.querySelectorAll('.leaflet-overlay-pane path').length >= 4` },
   {
     name: 'compare-split',
     hash: '#/compare?case=fixture&map=split',
@@ -238,7 +238,7 @@ const scenarios = [
   {
     name: 'isochrones',
     hash: '#/isochrones',
-    setup: theme('light'),
+    setup: `${theme('light')} localStorage.setItem('opennav.isochrones.online', '1');`,
     ready: `document.querySelector('.leaflet-container') && [...document.querySelectorAll('.leaflet-marker-pane span')].some(e => e.textContent.endsWith('°'))`,
     // Drop an origin with a map click, then run.
     act: `(() => { const c = document.querySelector('.leaflet-container'); const r = c.getBoundingClientRect();
@@ -248,8 +248,15 @@ const scenarios = [
     after: `document.querySelectorAll('.leaflet-pane canvas').length > 0 && performance.getEntriesByType('resource').some(e => e.name.includes('/api/isochrones'))`,
   },
   // Control: a remote basemap must be caught, or the check proves nothing.
-  { name: 'control-vector-basemap', hash: '#/compare?case=fixture', setup: `${theme('light')} localStorage.setItem('opennav.basemap.v2', 'muted');`, ready: `document.querySelectorAll('.leaflet-overlay-pane path').length >= 4 && performance.getEntriesByType('resource').some(e => e.name.includes('vectorBasemap'))`, expectRemote: true },
-  { name: 'control-remote-basemap', hash: '#/compare?case=fixture', setup: `${theme('light')} localStorage.setItem('opennav.basemap.v2', 'osm');`, ready: `document.querySelectorAll('.leaflet-overlay-pane path').length >= 4`, expectRemote: true },
+  ...['muted', 'osm'].map(style => ({
+    name: style === 'osm' ? 'control-remote-basemap' : 'control-vector-basemap',
+    hash: '#/compare?case=fixture',
+    setup: `${theme('light')} localStorage.setItem('opennav.layersOpen', '1');`,
+    ready: `document.querySelector('#basemap')?.value === 'offline' && document.querySelectorAll('.leaflet-overlay-pane path').length >= 4`,
+    act: `(() => { const el = document.querySelector('#basemap'); el.value = '${style}'; el.dispatchEvent(new Event('change', { bubbles: true })); })()`,
+    after: `document.querySelector('#basemap')?.value === '${style}'`,
+    expectRemote: true,
+  })),
 ]
 
 async function main() {

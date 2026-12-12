@@ -26,10 +26,6 @@ const LAYER_LABEL: Record<LayerKey, string> = {
 }
 type MapMode = 'overlay' | 'split'
 
-// v2: the default became the offline grid (#68). Choices saved under the old key
-// were mostly the old remote default, so they are not carried over.
-const BASEMAP_KEY = 'opennav.basemap.v2'
-
 /**
  * Official vs modeled for one case: the map (both answers overlaid, or two
  * synced maps side by side) and a side panel whose tabs come from ./panels.
@@ -66,14 +62,7 @@ export default function ComparePage() {
     modeledAlts: true,
     divergence: true,
   })
-  const [basemap, setBasemapState] = useState<BasemapId>(() => {
-    const v = localStorage.getItem(BASEMAP_KEY)
-    return v && v in BASEMAPS ? (v as BasemapId) : DEFAULT_BASEMAP
-  })
-  const setBasemap = (b: BasemapId) => {
-    localStorage.setItem(BASEMAP_KEY, b)
-    setBasemapState(b)
-  }
+  const [basemap, setBasemap] = useState<BasemapId>(DEFAULT_BASEMAP)
   const [focus, setFocus] = useState<Focus | null>(null)
   const [zoom, setZoom] = useState<{ points: LatLon[]; key: string } | null>(null)
   const zoomTo = useCallback((points: LatLon[]) => setZoom({ points, key: `${Date.now()}` }), [])
