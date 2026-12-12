@@ -1,0 +1,157 @@
+name: Wheels
+
+# Builds one opennav wheel per platform: the Python package, its data (engine params, viewer
+# assets), the CLI and the Rust extension (opennav._native, abi3 for CPython >= 3.10). Then it
+# installs each wheel air-gapped (pip --no-index) on a runner with Rust hidden, and stages
+# everything as a workflow artifact. Nothing is published: no registry, no release, no secrets.
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wheels-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sdist:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the sdist and check it builds a native wheel on its own
+        run: |
+          python -m pip install build
+          python -m build --sdist -o dist .
+          OPENNAV_NATIVE=required python -m pip wheel --no-deps -w "$RUNNER_TEMP/from-sdist" dist/*.tar.gz
+          ls "$RUNNER_TEMP/from-sdist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  wheels:
+    name: wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm }
+          - { name: windows-amd64, os: windows-latest }
+          - { name: macos-x86_64, os: macos-15-intel }
+          - { name: macos-arm64, os: macos-15 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Linux builds run in manylinux containers, which install Rust in before-all (pyproject.toml).
+      - name: Rust toolchain (host builds)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+      - uses: pypa/cibuildwheel@v4.3.5
+        with:
+          output-dir: wheelhouse
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.name }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  install:
+    name: air-gapped install (${{ matrix.name }}, Python ${{ matrix.python }})
+    needs: wheels
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+        name: [linux-x86_64, linux-aarch64, windows-amd64, macos-x86_64, macos-arm64]
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm }
+          - { name: windows-amd64, os: windows-latest }
+          - { name: macos-x86_64, os: macos-15-intel }
+          - { name: macos-arm64, os: macos-15 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist
+      - name: Stage a wheelhouse (the only step with network access to an index)
+        run: |
+          python -m pip download --only-binary=:all: -d "$RUNNER_TEMP/wheelhouse" dist/*.whl
+      - name: Install from the wheelhouse alone, with no Rust toolchain on PATH
+        run: |
+          unset CARGO_HOME RUSTUP_HOME
+          cd "$RUNNER_TEMP"
+          python -m venv smoke
+          if [ "$RUNNER_OS" = Windows ]; then
+            bin=smoke/Scripts
+            export PATH="$(echo "$PATH" | tr ':' '\n' | grep -viE 'cargo|rustup' | paste -sd: -)"
+          else
+            bin=smoke/bin
+            # Intel Mac runners also expose Rust through shared tool directories.
+            # Use the venv explicitly and keep only system utilities on PATH.
+            export PATH="$PWD/$bin:/usr/bin:/bin"
+          fi
+          "$bin/python" -I - <<'PY'
+          import shutil
+          visible = [path for cmd in ("cargo", "rustc", "rustup") if (path := shutil.which(cmd))]
+          if visible:
+              raise SystemExit(f"Rust tools on PATH before install: {visible}")
+          PY
+          "$bin/python" -m pip install --no-index --find-links wheelhouse opennav
+          "$bin/python" -m pip check
+          "$bin/opennav" --help > /dev/null
+          "$bin/python" -I "$GITHUB_WORKSPACE/.github/check_wheel.py" --native --no-rust
+
+  stage:
+    name: stage release artifacts
+    needs: [sdist, install]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: opennav-dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: opennav-dist
+        run: |
+          sha256sum * | tee SHA256SUMS
+          test "$(ls *.whl | wc -l)" -eq 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opennav-dist
+          path: opennav-dist
+          if-no-files-found: error

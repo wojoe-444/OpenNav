@@ -7,11 +7,20 @@ Python in the same process. No subprocess, no ctypes, no files and no network.
 * **Separate crate.** `bindings/` depends on `../native` by path. Nothing in `native/` changes:
   it stays std-only and network-free, and its CLI, ctypes kernels, tests and fixtures are
   untouched.
-* **Opt-in.** The root `opennav` package does not import or depend on it. The default engine, CLI,
-  batch path and viewer behave exactly as before.
+* **Shipped in the `opennav` wheel (#73).** The root package compiles this crate as
+  `opennav._native` and exposes it as `opennav.accel`, which has the same API. Users need nothing
+  from this directory: `pip install opennav-*.whl` already includes the extension. See
+  [docs/packaging.md](../docs/packaging.md) for platforms, air-gapped installs and limitations.
+* **Opt-in at runtime.** The default engine, CLI, batch path and viewer never import it, and they
+  behave exactly as before.
 * **Never published.** Both manifests set `publish = false` / `Private :: Do Not Upload`.
 
-## Build (offline once the crates and maturin are cached)
+## Standalone build (bindings work only, offline once the crates and maturin are cached)
+
+This builds a separate `opennav_native` distribution. `opennav.accel` uses it only when the
+`opennav` install has no bundled extension (for example `OPENNAV_NATIVE=off pip install -e .`).
+Never install both into one environment: `.github/check_wheel.py` and `tests/test_accel.py`
+reject that.
 
 Needs Rust ≥ 1.85 and CPython ≥ 3.10. The wheel uses the stable ABI (`abi3-py310`), so one build
 serves every CPython from 3.10 up on that platform.
@@ -34,7 +43,7 @@ With uv and a warm cache, the same thing runs fully offline:
 Then, from the repository root:
 
 ```powershell
-python -m pytest -q bindings/tests            # skips cleanly if opennav_native is not installed
+python -m pytest -q bindings/tests            # via opennav.accel; skips if no extension is installed
 python bindings/bench.py --nx 100 --ny 100 --pairs 500
 ```
 
@@ -44,7 +53,7 @@ the feature on (see `pyproject.toml`).
 ## Use
 
 ```python
-from opennav_native import Graph, Router, NoRouteError
+from opennav.accel import Graph, Router, NoRouteError     # or: from opennav_native import ... (standalone)
 
 g = Graph(node_lat, node_lon, tail, head, length_m, arc_in, arc_out, data_version="atl-2026-11")
 r = Router(g, edge_time, arc_cost, arc_real)                # exact search
@@ -136,6 +145,6 @@ so changing the Python lists afterwards has no effect.
   relative 1e-9 in f64.
 * **Input conversion.** Columns are converted element by element. Pass `.tolist()` for very large
   NumPy arrays; there is no zero-copy buffer path yet. Edge and node ids are u32.
-* **Platforms.** Built and tested only on Windows x86-64 (Rust `stable-x86_64-pc-windows-gnu`,
-  CPython 3.12, and the same wheel on 3.10 without SciPy: 26 passed, 3 live tests skipped). Linux and macOS builds use the same maturin commands but have not been run. No CI
-  builds the wheel.
+* **Platforms.** The standalone `maturin` build was tested only on Windows x86-64 (#64). The
+  bundled build in the `opennav` wheel is built and tested in CI for Linux x86-64/ARM64,
+  Windows x64 and macOS Intel/ARM (`.github/workflows/wheels.yml`, docs/packaging.md).
