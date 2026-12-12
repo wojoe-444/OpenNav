@@ -176,11 +176,15 @@ def test_sweep_cli_is_offline(offline, capsys):
     assert code == 2 and "opennav data build --region atlanta" in capsys.readouterr().err
 
 
-def test_case_run_keeps_google_as_its_explicit_default():
-    import argparse
-    p = argparse.ArgumentParser()
-    cli._add_output_args(p, "google")
-    assert p.parse_args([]).provider == "google"
+@pytest.mark.parametrize("extra", [[], ["--refresh"]])
+def test_case_run_needs_explicit_provider_to_fetch(offline, capsys, extra):
+    assert cli.main(["case", "run", "smyrna-to-atl", *extra]) == 2
+    assert "--provider google" in capsys.readouterr().err
+
+
+def test_osrm_notice_redacts_credentials():
+    target = OSRMProvider("https://user:password@router.example/path?key=private").network_target()
+    assert "router.example" in target and "password" not in target and "private" not in target
 
 
 def test_provider_online_flags():

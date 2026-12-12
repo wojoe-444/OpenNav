@@ -58,7 +58,9 @@ class OSRMProvider(RoutingProvider):
         self.session = session or requests.Session()
 
     def network_target(self) -> str:
-        return f"the OSRM server at {self.base_url}"
+        from urllib.parse import urlsplit
+        host = urlsplit(self.base_url).hostname
+        return f"the OSRM server at {host}"
 
     def fetch_raw(self, request: RouteRequest) -> dict[str, Any]:
         (alat, alon), (blat, blon) = _latlon(request.origin), _latlon(request.destination)

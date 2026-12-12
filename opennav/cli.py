@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 from . import render
-from .cases import Case, compare_to_observed, list_cases, run_case
+from .cases import Case, compare_to_observed, latest_truth, list_cases, run_case
 from .models import RouteRequest, RouteResult
 from .providers import PROVIDERS, ProviderError, get_provider
 from .timeparse import parse_departure
@@ -44,9 +44,9 @@ def _emit(result: RouteResult, args) -> None:
         Path(args.map).write_text(render.to_html(result))
 
 
-def _add_output_args(p: argparse.ArgumentParser, default_provider: str) -> None:
+def _add_output_args(p: argparse.ArgumentParser, default_provider: str | None) -> None:
     p.add_argument("--provider", default=default_provider, choices=sorted(PROVIDERS),
-                   help=f"default {default_provider}. opennav is local and offline; google (paid API) and "
+                   help=f"default {default_provider or 'stored Google response only'}. opennav is local and offline; google (paid API) and "
                         "osrm (HTTP server) are developer tools that send the origin and destination out")
     p.add_argument("--osrm-url", help="OSRM server base URL (default $OSRM_URL or http://localhost:5000)")
     p.add_argument("--format", choices=["text", "json"], default="text")
@@ -94,8 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     cr = csub.add_parser("run")
     cr.add_argument("case_id")
     cr.add_argument("--refresh", action="store_true", help="call the provider even if a stored response exists")
-    # Developer tooling: captures (or replays) Google ground truth, so its default stays google.
-    _add_output_args(cr, "google")
+    _add_output_args(cr, None)
 
     sc = sub.add_parser("score", help="score our engine against stored ground truth")
     sc.add_argument("cases", nargs="*", help="case ids (default: all)")
@@ -216,7 +215,21 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         case = Case.load(args.case_id)
-        result, path, fetched = run_case(case, get_provider(args.provider, **_provider_kwargs(args)), refresh=args.refresh)
+        if args.provider is None:
+            if args.refresh:
+                raise ValueError("choose a provider explicitly to refresh, e.g. --provider google (paid)")
+            stored = latest_truth(case, get_provider("google"))
+            if stored is None:
+                raise ValueError("no stored response. Use --provider google for a paid request "
+                                 "or --provider opennav for local routing")
+            result, _, path = stored
+            fetched = False
+        else:
+            provider = get_provider(args.provider, **_provider_kwargs(args))
+            if provider.online:
+                print(f"[{provider.name}: new requests send endpoints to {provider.network_target()}]",
+                      file=sys.stderr)
+            result, path, fetched = run_case(case, provider, refresh=args.refresh)
         if path is not None:
             print(f"[{'fetched and stored' if fetched else 'using stored'} response: {path}]", file=sys.stderr)
         _emit(result, args)

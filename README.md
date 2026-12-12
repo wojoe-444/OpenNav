@@ -71,9 +71,8 @@ never goes online), or pass 'lat,lon' instead
 - **Online providers are developer tools.** `--provider google` (the paid Routes API, used to
   capture ground truth) and `--provider osrm` (an OSRM HTTP server) send the origin and
   destination out, so they are used only when named, and `opennav route` prints where the
-  request goes before making it. `opennav case run` keeps `google` as its default because its
-  job is to capture or replay stored Google ground truth; it reuses a stored response unless
-  `--refresh` is given.
+  request goes before making it. `opennav case run` replays stored Google responses by default.
+  Fetching or refreshing requires an explicit provider, even with a configured key.
 - A graph older than `engine/graph.py` is still rebuilt automatically from the local segments
   file (no network). If the segments file is gone too, the same build error is raised.
 
@@ -138,7 +137,7 @@ module or panel.
 Google's route, duration with traffic, free-flow duration, distance, road
 summary, steps (roads named, maneuvers, count), warnings, alternates found, and
 route ranking. Reports go to `<data dir>/reports/`. To add a test case, add
-`cases/<id>.json` and run `opennav case run <id>` once to store Google's answer
+`cases/<id>.json` and run `opennav case run <id> --provider google` once to store Google's answer
 locally.
 
 To compare two saved reports (for example before and after an engine change),
@@ -225,8 +224,8 @@ pip install -e '.[dev]'
 export GOOGLE_MAPS_API_KEY=...        # key with the Routes API enabled
 
 # Pilot test case (calls Google once, then reuses the stored response)
-opennav case run smyrna-to-atl --map out/route.html --geojson out/route.geojson
-opennav case run smyrna-to-atl --refresh     # force a new API call
+opennav case run smyrna-to-atl --provider google --map out/route.html --geojson out/route.geojson
+opennav case run smyrna-to-atl --provider google --refresh     # force a new API call
 opennav case run smyrna-to-atl --format json
 
 # Ad-hoc lookup with Google (developer tool: one billed API call, sends both addresses to Google)
