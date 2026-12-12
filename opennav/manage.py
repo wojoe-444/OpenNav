@@ -47,6 +47,8 @@ COMPONENTS: dict[str, tuple[str, str]] = {
     "segments": ("segments.parquet", "road segments (Overture transportation/segment)"),
     "graph": ("graph.pkl", "road graph, built locally from the segments"),
     "addresses": ("addresses.parquet", "address points (Overture addresses/address)"),
+    "places": ("places.parquet", "named places (Overture places/place)"),
+    "place_index": ("place_index.parquet", "local place and address search index"),
 }
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _RELEASE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$")
@@ -121,6 +123,8 @@ class RegionInfo:
             return "ready"
         if self.components["segments"].present:
             return "graph rebuilds locally on first open"
+        if not self.components["graph"].present:
+            return "no road data"
         return "graph outdated; run update"
 
     def to_dict(self) -> dict[str, Any]:
@@ -401,6 +405,9 @@ def _transaction(name: str, decide: Callable[[RegionInfo], set[str]], *, release
         _check_managed_files(d)
         build = "segments" in fetch
         replaced = {"graph"} | fetch if build else set(fetch)
+        if "addresses" in fetch:
+            # Never carry old searchable addresses into a replacement installation.
+            replaced.add("place_index")
         _check_space(root, sum(c.bytes for k, c in before.components.items() if k in replaced and c.present))
         stage = root / f"{_STAGING}{name}-{secrets.token_hex(4)}"
         stage.mkdir()
@@ -524,10 +531,12 @@ def remove(name: str, *, addresses_only: bool = False, log: Callable[..., Any] =
         if addresses_only:
             if not before.has_addresses:
                 raise RegionDataError(f"region {name!r} has no address data installed")
+            (d / COMPONENTS["place_index"][0]).unlink(missing_ok=True)
             (d / COMPONENTS["addresses"][0]).unlink()
             m = _read_manifest(d)
             if m and isinstance(m.get("components"), dict):
                 m["components"].pop("addresses", None)
+                m["components"].pop("place_index", None)
                 tmp = d / f"{MANIFEST}.tmp"
                 tmp.write_text(json.dumps(m, indent=2), encoding="utf-8")
                 os.replace(tmp, d / MANIFEST)
@@ -568,7 +577,7 @@ def add_arguments(sub) -> None:
     up.add_argument("--release", help="Overture release to use (default: latest)")
     rm = rs.add_parser("remove", help="delete a region's local data (offline)")
     rm.add_argument("name")
-    rm.add_argument("--addresses-only", action="store_true", help="delete only the address points")
+    rm.add_argument("--addresses-only", action="store_true", help="delete address points and the derived search index")
     rm.add_argument("--yes", action="store_true", help="required: confirm the deletion")
     for p in (ls, ins, dl, up, rm):
         p.add_argument("--format", choices=["text", "json"], default="text")
@@ -603,10 +612,12 @@ def run(args) -> int:
             show([fn(args.name, addresses=args.addresses, release=args.release, log=err)])
         elif cmd == "remove":
             info = inspect(args.name)
-            what = "address points" if args.addresses_only else "all local data"
+            what = "address points and derived search index" if args.addresses_only else "all local data"
             if not args.yes:
+                size = (info.components["addresses"].bytes + info.components["place_index"].bytes
+                        if args.addresses_only else info.size_bytes)
                 err(f"would delete {what} for region {args.name!r} in {info.path} "
-                    f"({human_bytes(info.components['addresses'].bytes if args.addresses_only else info.size_bytes)}); "
+                    f"({human_bytes(size)}); "
                     "rerun with --yes to confirm")
                 return 1
             show([remove(args.name, addresses_only=args.addresses_only, log=err)])
