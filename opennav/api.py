@@ -19,11 +19,14 @@ import math
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, NamedTuple, Union
+from typing import TYPE_CHECKING, Any, NamedTuple, Union
 from zoneinfo import ZoneInfo
 
 from .models import METERS_PER_MILE, Route, RouteRequest, RouteResult, Step
 from .providers.base import ProviderError
+
+if TYPE_CHECKING:
+    from .overlay import OverlayResult, TrafficOverlay
 
 __all__ = ["LatLon", "Place", "Region", "RegionNotAvailable", "RouteOption", "Trip", "open", "regions"]
 
@@ -170,6 +173,7 @@ class Trip:
     origin: LatLon
     destination: LatLon
     departure: datetime  # the departure actually modeled (timezone-aware)
+    overlay: OverlayResult | None = None
 
     @property
     def best(self) -> RouteOption:
@@ -298,18 +302,93 @@ class Region:
 
     # ---- routing
     def route(self, origin: Place, destination: Place, depart: datetime | str | None = None, *,
-              alternatives: bool = True) -> Trip:
-        """Route between two places at `depart` (default: now, region-local time)."""
+              alternatives: bool = True, overlay: TrafficOverlay | None = None) -> Trip:
+        """Route at region-local time. A private overlay applies only to this query."""
         o, d = self.resolve(origin), self.resolve(destination)
         when = self.departure(depart)
         request = RouteRequest(origin=origin if isinstance(origin, str) else str(o),
                                destination=destination if isinstance(destination, str) else str(d),
                                departure=when, alternatives=alternatives)
+        details = None
         try:
-            result = self._provider.route_points(self.engine, request, o, d)
+            if overlay is None:
+                result = self._provider.route_points(self.engine, request, o, d)
+            else:
+                from .overlay import _route_points
+                details = _route_points(self.engine, request, overlay, self._provider, o, d)
+                result = details.result
         except ProviderError as e:
             raise ValueError(str(e)) from None
-        return Trip(result=result, origin=o, destination=d, departure=when)
+        return Trip(result=result, origin=o, destination=d, departure=when, overlay=details)
+
+    # ---- reachability
+    def isochrone(self, place: Place, minutes, *, depart: datetime | str | None = None,
+                  arrive: datetime | str | None = None, direction: str | None = None,
+                  traffic: bool | None = None):
+        """Drive-time bands around `place`: an `opennav.region_isochrone.Isochrone`.
+
+        `minutes` is one number or a list. Give `depart` (default: now) or `arrive`, parsed like
+        `route`'s `depart`. `direction` defaults to "outbound" (drive away from `place`) with `depart`
+        and "inbound" (drive to `place`) with `arrive`. With `arrive`, band m uses the traffic
+        snapshot at arrive - m. See docs/isochrone-api.md.
+        """
+        from .region_isochrone import isochrone
+        return isochrone(self, place, minutes, depart=depart, arrive=arrive, direction=direction, traffic=traffic)
+
+    # ---- many-to-many (see opennav/matrix.py and docs/matrix.md)
+    def _matrix_inputs(self, origins, destinations, depart):
+        def points(name, places):
+            if isinstance(places, (str, bytes)) or not hasattr(places, "__iter__"):
+                raise TypeError(f"{name} must be a list of places, not {type(places).__name__}")
+            out = []
+            for k, p in enumerate(places):
+                try:
+                    out.append(self.resolve(p))
+                except (ValueError, LookupError) as e:
+                    raise type(e)(f"{name}[{k}]: {e}") from None
+            return out
+        o = points("origins", origins)
+        d = o if destinations is None else points("destinations", destinations)
+        return o, d, self.departure(depart)
+
+    def _matrix_chunks(self, o, d, when, chunk_rows, alternatives):
+        from .matrix import iter_matrix_chunks
+
+        def recommended(origin, destination):
+            best = self.route(origin, destination, depart=when, alternatives=True).result.best
+            return best.distance_m, best.duration_s
+
+        return iter_matrix_chunks(self.engine, o, d, when, chunk_rows=chunk_rows,
+                                  traffic=self._provider.traffic_model,
+                                  route_one=recommended if alternatives else None)
+
+    def iter_matrix(self, origins, destinations=None, depart: datetime | str | None = None, *,
+                    chunk_rows: int = 64, alternatives: bool = False):
+        """Stream the origin x destination matrix as `MatrixChunk`s of whole origin rows, in order.
+
+        Every input is resolved (and validated) before any routing; `destinations=None` means
+        `origins`. One departure (default: now, region-local) applies to every cell.
+        Set alternatives=True to match the recommended route, at higher cost."""
+        from .matrix import check_chunk_rows
+        check_chunk_rows(chunk_rows)
+        o, d, when = self._matrix_inputs(origins, destinations, depart)
+        return self._matrix_chunks(o, d, when, chunk_rows, alternatives)
+
+    def matrix(self, origins, destinations=None, depart: datetime | str | None = None, *,
+               chunk_rows: int = 64, alternatives: bool = False):
+        """Travel time and distance for every origin x destination pair, as one dense `Matrix`.
+
+        Cell (i, j) matches `route(origins[i], destinations[j], depart, alternatives=alternatives)`,
+        in meters and seconds; cells with no route are NaN with a `status`. Refuses more than
+        `opennav.matrix.MAX_MATRIX_CELLS` cells: use `iter_matrix` for those."""
+        from .matrix import MAX_MATRIX_CELLS, Matrix, check_chunk_rows
+        check_chunk_rows(chunk_rows)
+        o, d, when = self._matrix_inputs(origins, destinations, depart)
+        if len(o) * len(d) > MAX_MATRIX_CELLS:
+            raise ValueError(f"{len(o)} x {len(d)} = {len(o) * len(d):,} cells is more than "
+                             f"{MAX_MATRIX_CELLS:,}; stream it with Region.iter_matrix instead")
+        chunks = self._matrix_chunks(o, d, when, chunk_rows, alternatives)
+        return Matrix.from_chunks(o, d, when, chunks)
 
 
 def regions() -> dict[str, bool]:

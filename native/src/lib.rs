@@ -10,9 +10,13 @@
 //! into real edges, from which distance and ETA are computed exactly like the Python oracle
 //! (`opennav.engine.summary.route_summary`, #55).
 //!
+//! **External consumers: use [`api`]** (stable, versioned by `api::API_VERSION`; see
+//! `native/api.md`). The other modules are prototype internals.
+//!
 //! Nothing here is wired into the production engine; see `native/README.md` for gates and status.
 //! The separate opt-in `bounded` kernel accepts the live engine's line graph and reuses scratch.
 
+pub mod api;
 mod bounded;
 pub mod fixture;
 pub mod graph;
@@ -24,6 +28,7 @@ pub mod partition;
 pub mod router;
 pub mod search;
 mod tiled;
+mod transit;
 
 pub use graph::{Mismatch, Topology, Weights, WeightsKey};
 pub use overlay::Overlay;

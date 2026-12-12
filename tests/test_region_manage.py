@@ -271,6 +271,28 @@ def test_concurrent_change_is_refused(fake):
 
 # ---------------------------------------------------------------- remove
 
+def test_place_index_lifetime_across_region_changes(fake):
+    from opennav.places import PlaceIndex, build_place_index
+    d = nav.download(NAME, addresses=True, log=quiet).path
+    places = d / "places.parquet"
+    pq.write_table(pa.Table.from_pylist([{"names": {"primary": "Station"},
+                                         "bbox": {"xmin": 0.01, "ymin": 0.0, "xmax": 0.01, "ymax": 0.0}}]), places)
+    original = places.read_bytes()
+    index, _ = build_place_index(NAME)
+    assert PlaceIndex.for_region(NAME).search("10 Main Street").status == "found"
+    nav.update(NAME, addresses=False, log=quiet)
+    assert PlaceIndex.for_region(NAME).search("Station").status == "found"
+    nav.update(NAME, addresses=True, log=quiet)
+    assert not index.exists() and places.read_bytes() == original
+    build_place_index(NAME)
+    nav.remove(NAME, addresses_only=True, log=quiet)
+    assert not index.exists() and places.read_bytes() == original
+    build_place_index(NAME)
+    assert PlaceIndex.for_region(NAME).search("10 Main Street", kind="address").status == "missing_data"
+    nav.remove(NAME, log=quiet)
+    assert not d.exists()
+
+
 def test_remove_addresses_only_then_everything(fake):
     nav.download(NAME, addresses=True, log=quiet)
     nav.open(NAME)

@@ -1,5 +1,7 @@
 [build-system]
-requires = ["setuptools>=68"]
+# setuptools-rust compiles bindings/ into opennav._native (see setup.py). Without a Rust
+# toolchain the default OPENNAV_NATIVE=auto still builds the pure-Python package.
+requires = ["setuptools>=68", "setuptools-rust>=1.9"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,6 +10,8 @@ version = "0.1.0"
 description = "Open source routing and traffic analysis"
 requires-python = ">=3.10"
 dependencies = ["requests>=2.28", "numpy>=1.24", "scipy>=1.10", "pyarrow>=14", "shapely>=2.0", "tzdata"]
+classifiers = ["Programming Language :: Python :: 3", "Programming Language :: Rust",
+               "Programming Language :: Python :: Implementation :: CPython", "Private :: Do Not Upload"]
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]
@@ -20,3 +24,19 @@ include = ["opennav*"]
 
 [tool.setuptools.package-data]
 opennav = ["engine/params.json", "viewer/static/**/*"]
+
+# Release wheels: one abi3 wheel per platform (cp310-abi3 serves CPython 3.10+). Used by
+# .github/workflows/wheels.yml; run locally with `pipx run cibuildwheel` if Docker is available.
+[tool.cibuildwheel]
+build = "cp310-*"
+skip = "*-musllinux_* *_i686 *-win32"
+build-frontend = "build"
+environment = { OPENNAV_NATIVE = "required" }
+test-command = "opennav --help && python -I {project}/.github/check_wheel.py --native"
+
+[tool.cibuildwheel.linux]
+before-all = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable"
+environment = { OPENNAV_NATIVE = "required", PATH = "$HOME/.cargo/bin:$PATH" }
+
+[tool.cibuildwheel.macos]
+environment = { OPENNAV_NATIVE = "required", MACOSX_DEPLOYMENT_TARGET = "11.0" }

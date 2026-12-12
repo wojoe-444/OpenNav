@@ -282,3 +282,108 @@ def test_small_cache_reopens_cheaper_arrivals_and_reduces_reads(tmp_path, direct
     assert cached.page_misses < router.page_misses
     assert not accelerated.cache.stats['misses']
     assert accelerated.peak_page_bytes + accelerated.prepared.bound_bytes + accelerated.cache.max_bytes <= 40_000
+
+
+@pytest.mark.parametrize('direction', [0.6, 4.0])
+def test_transit_core_exact_mixed_minutes_eviction_and_zero_cache(tmp_path, direction):
+    rng = random.Random(17)
+    rows, _ = grid_rows(rng, nx=10, ny=8)
+    graph = build_graph(write_parquet(rows, tmp_path / 'grid.parquet'))
+    params = Params(dir_weight=direction)
+    fixture = dict(g=graph, oracle=Router(graph, CostModel(graph, params)))
+    root = tmp_path / 'pkg'
+    build_tiles(graph, root, params=params, tile_target_edges=25)
+    store = TileStore(root)
+    write_snap_order(graph, root)
+    pages = tmp_path / 'pages-transit'
+    stats = prepare_pages(store, pages, params, fine_bounds=True, snap_index=True, transit_core=True)
+    if direction == 0.6:
+        assert stats['transit_tiles'] == store.n_tiles
+    plain_pages = tmp_path / 'pages-plain'
+    prepare_pages(store, plain_pages, params, fine_bounds=True, snap_index=True, transit_core=False)
+
+    zero = NativeTileRouter(store, params, pages=pages, cache_bytes=0)
+    tight_budget = 64_000
+    tight = NativeTileRouter(store, params, pages=pages, cache_bytes=tight_budget)
+    warm = NativeTileRouter(store, params, pages=pages, cache_bytes=4_000_000)
+    plain = NativeTileRouter(store, params, pages=plain_pages, cache_bytes=4_000_000)
+
+    def point():
+        return 33 + rng.uniform(0, 0.036), -0.018 + rng.uniform(0, 0.044)
+
+    compared = 0
+    for index in range(36):
+        origin, destination = point(), point()
+        traffic = index % 5 != 0
+        when = None if not traffic else WHEN + timedelta(minutes=index * 37)
+        source, target = warm.snap(*origin), warm.snap(*destination)
+        if source.tie or target.tie:
+            continue
+        try:
+            want = oracle_route(fixture, origin, destination, when, traffic)
+        except ValueError:
+            for r in (zero, tight, warm):
+                with pytest.raises(SnapError):
+                    r.search(source, target, when, traffic=traffic)
+            continue
+        expected = plain.search(source, target, when, traffic=traffic)
+        for r in (zero, tight, warm):
+            actual = r.search(source, target, when, traffic=traffic)
+            assert actual.edges == expected.edges
+            assert [ref.key for ref in actual.edges] == want['keys']
+            assert actual.cost == pytest.approx(want['cost'], rel=1e-9, abs=1e-6)
+            assert actual.distance_m == pytest.approx(want['dist'], rel=1e-9, abs=1e-6)
+            assert actual.duration_s == pytest.approx(want['dur'], rel=1e-9, abs=1e-6)
+        compared += 1
+
+    assert compared >= 15
+    assert zero.peak_page_bytes == 0
+    assert zero.prepared.total_resident == 0
+    assert tight.peak_page_bytes <= tight.page_budget
+    assert tight.prepared.evictions + tight.prepared.transit_evictions > 0
+    if direction == 0.6:
+        assert warm.prepared.transit_reads > 0
+        assert warm.prepared.transit_hits > 0
+        assert warm.page_misses < plain.page_misses
+
+
+def test_transit_core_one_way_return_loop_and_integrity_fail_closed(tmp_path):
+    graph = _graph(tmp_path, [
+        seg('PQ', [(0, 0), (S, 0)], [('P', 0), ('Q', 1)], cls='primary', access=ONE_WAY),
+        seg('QR', [(S, 0), (S / 2, S)], [('Q', 0), ('R', 1)], access=ONE_WAY),
+        seg('RP', [(S / 2, S), (0, 0)], [('R', 0), ('P', 1)], access=ONE_WAY),
+    ])
+    root = tmp_path / 'pkg'
+    build_tiles(graph, root, tile_target_edges=1, params=Params())
+    store = TileStore(root)
+    pages = tmp_path / 'pages'
+    prepare_pages(store, pages, Params(), transit_core=True)
+    fixture = dict(g=graph, oracle=Router(graph, CostModel(graph, Params())))
+    origin, destination = (0, 0.8 * S), (0, 0.3 * S)
+    for budget in (0, 40_000):
+        router = NativeTileRouter(store, Params(), cache_bytes=budget, pages=pages)
+        route = assert_same(fixture, router, origin, destination)
+        assert len(route.edges) == 4 and route.edges[0] == route.edges[-1]
+        assert len(assert_same(fixture, router, destination, origin).edges) == 1
+        assert assert_same(fixture, router, origin, origin).distance_m == pytest.approx(0.0)
+
+    # Tamper tests on transit.bin (core chunk, unpack chunk, and file truncation)
+    router = NativeTileRouter(store, Params(), cache_bytes=0, pages=pages)
+    src, dst = router.snap(*origin), router.snap(*destination)
+    path = pages / 'transit.bin'
+    original = path.read_bytes()
+    # Find the intermediate tile used by the loop (not the start/target tile)
+    start_tile = src.edges[0][0].tile
+    mid_tile = next(t for t, entry in enumerate(router.prepared.transit_entries)
+                    if t != start_tile and entry is not None)
+    for chunk_idx in (0, 1):
+        offset = router.prepared.transit_entries[mid_tile][chunk_idx][0]
+        with path.open('r+b') as stream:
+            stream.seek(offset)
+            stream.write(b'!')
+        with pytest.raises(TileIntegrityError, match='SHA-256'):
+            router.search(src, dst, WHEN)
+        path.write_bytes(original)
+    path.write_bytes(original[:-1])
+    with pytest.raises(TileIntegrityError, match='size'):
+        NativeTileRouter(store, Params(), pages=pages)

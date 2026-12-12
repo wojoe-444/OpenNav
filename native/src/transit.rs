@@ -1,0 +1,2537 @@
+//! Exact traffic-invariant affine transit cores, native reweighting, Rust bounds solver,
+//! and v2 endpoint+transit-core tiled search kernel (#58).
+//!
+//! Preserves exact arbitrary mixed-minute traffic (and traffic=False), turn restrictions,
+//! partial-edge endpoints, same-edge return loops, and bounded disk-backed operation.
+
+use crate::heap::Item;
+use std::collections::{BinaryHeap, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::slice;
+
+const NONE: u32 = u32::MAX;
+const INVALID: i32 = -1;
+const LIMIT: i32 = -2;
+const UNREACHABLE: i32 = -3;
+const BOUND_ROUNDING_SLACK: f64 = 1e-5;
+
+const STEP_FULL: u32 = 0;
+const STEP_CORE: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Edge {
+    tile: u32,
+    local: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Endpoint {
+    edge: Edge,
+    head: u32,
+    slot: u32,
+    fraction: f64,
+    seconds: f64,
+}
+
+#[repr(C)]
+struct FullPage {
+    tile: u32,
+    edges: u32,
+    slots: u32,
+    arcs: u32,
+    offsets: *const i64,
+    outgoing: *const u32,
+    weights: *const f64,
+    heads: *const u32,
+    slots_at_head: *const u32,
+}
+
+#[repr(C)]
+struct CorePage {
+    tile: u32,
+    orig_edges: u32,
+    core_edges: u32,
+    ghosts: u32,
+    core_arcs: u32,
+    offsets: *const i64,
+    outgoing: *const u32,
+    c0: *const f64,
+    ca: *const f64,
+    cb: *const f64,
+    heads: *const u32,
+    slots_at_head: *const u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StepV2 {
+    tile: u32,
+    local: u32,
+    slot: u32,
+    kind: u32,
+}
+
+#[repr(C)]
+struct ReportV2 {
+    next: u32,
+    states: u32,
+    expansions: u64,
+    cost: f64,
+    path: *const StepV2,
+    length: usize,
+}
+
+fn status(call: impl FnOnce() -> Result<(), i32>) -> i32 {
+    catch_unwind(AssertUnwindSafe(call))
+        .unwrap_or(Err(INVALID))
+        .err()
+        .unwrap_or(0)
+}
+
+// ============================================================================
+// 1. Fast native tile reweighting
+// ============================================================================
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_reweight_v1(
+    edges: usize,
+    arcs: usize,
+    free: *const f64,
+    cls: *const i8,
+    urban: *const f64,
+    inbound: *const f64,
+    dist_core_km: *const f64,
+    class_weight: *const f64,
+    n_classes: usize,
+    am: f64,
+    pm: f64,
+    dir_weight: f64,
+    core_falloff_km: f64,
+    has_traffic: i32,
+    route_table: *const f64,
+    route_table_len: usize,
+    route_id: *const u8,
+    route_id_width: u32,
+    arc_out: *const u32,
+    out_times: *mut f64,
+    out_weights: *mut f64,
+) -> i32 {
+    status(|| {
+        let free = if edges == 0 { &[] } else { slice::from_raw_parts(free, edges) };
+        let cls = if edges == 0 { &[] } else { slice::from_raw_parts(cls, edges) };
+        let urban = if edges == 0 { &[] } else { slice::from_raw_parts(urban, edges) };
+        let inbound = if edges == 0 { &[] } else { slice::from_raw_parts(inbound, edges) };
+        let dist_core_km = if edges == 0 { &[] } else { slice::from_raw_parts(dist_core_km, edges) };
+        let class_weight = slice::from_raw_parts(class_weight, n_classes);
+        let out_times = if edges == 0 { &mut [] } else { slice::from_raw_parts_mut(out_times, edges) };
+
+        if has_traffic != 0 {
+            let level = am + pm;
+            let inv_falloff = -1.0 / core_falloff_km;
+            for e in 0..edges {
+                let c = cls[e];
+                if c < 0 || (c as usize) >= n_classes {
+                    return Err(INVALID);
+                }
+                let cw = class_weight[c as usize];
+                let falloff = (dist_core_km[e] * inv_falloff).exp();
+                let radial = am * inbound[e] - pm * inbound[e];
+                let f = (1.0 + cw * urban[e] * (level + dir_weight * radial * falloff)).clamp(0.8, 4.0);
+                out_times[e] = free[e] * f;
+            }
+        } else {
+            out_times.copy_from_slice(free);
+        }
+
+        if arcs == 0 {
+            return Ok(());
+        }
+        let route_table = slice::from_raw_parts(route_table, route_table_len);
+        let arc_out = slice::from_raw_parts(arc_out, arcs);
+        let out_weights = slice::from_raw_parts_mut(out_weights, arcs);
+
+        match route_id_width {
+            1 => {
+                let rids = slice::from_raw_parts(route_id, arcs);
+                for a in 0..arcs {
+                    let rid = rids[a] as usize;
+                    let tgt = arc_out[a] as usize;
+                    if rid >= route_table_len || tgt >= edges {
+                        return Err(INVALID);
+                    }
+                    let w = (route_table[rid] + out_times[tgt]).max(1e-6);
+                    if !w.is_finite() || w <= 0.0 {
+                        return Err(INVALID);
+                    }
+                    out_weights[a] = w;
+                }
+            }
+            2 => {
+                let rids = slice::from_raw_parts(route_id as *const u16, arcs);
+                for a in 0..arcs {
+                    let rid = rids[a] as usize;
+                    let tgt = arc_out[a] as usize;
+                    if rid >= route_table_len || tgt >= edges {
+                        return Err(INVALID);
+                    }
+                    let w = (route_table[rid] + out_times[tgt]).max(1e-6);
+                    if !w.is_finite() || w <= 0.0 {
+                        return Err(INVALID);
+                    }
+                    out_weights[a] = w;
+                }
+            }
+            4 => {
+                let rids = slice::from_raw_parts(route_id as *const u32, arcs);
+                for a in 0..arcs {
+                    let rid = rids[a] as usize;
+                    let tgt = arc_out[a] as usize;
+                    if rid >= route_table_len || tgt >= edges {
+                        return Err(INVALID);
+                    }
+                    let w = (route_table[rid] + out_times[tgt]).max(1e-6);
+                    if !w.is_finite() || w <= 0.0 {
+                        return Err(INVALID);
+                    }
+                    out_weights[a] = w;
+                }
+            }
+            _ => return Err(INVALID),
+        }
+        Ok(())
+    })
+}
+
+// ============================================================================
+// 2. Persistent Rust BoundsGraph
+// ============================================================================
+
+pub struct BoundsGraph {
+    n_groups: usize,
+    sizes: Vec<[u32; 2]>,
+    ghost_base: Vec<usize>,
+    lookup: Vec<i32>,
+    indptr: Vec<i32>,
+    indices: Vec<i32>,
+    data: Vec<f64>,
+}
+
+impl BoundsGraph {
+    fn from_slices(
+        n_groups: usize,
+        sizes: &[[u32; 2]],
+        lookup: &[i32],
+        indptr: &[i32],
+        indices: &[i32],
+        data: &[f64],
+    ) -> Result<Self, i32> {
+        if indptr.len() != n_groups + 1 || indices.len() != data.len() {
+            return Err(INVALID);
+        }
+        let mut ghost_base = Vec::with_capacity(sizes.len());
+        let mut total = 0usize;
+        for &[_, g] in sizes {
+            ghost_base.push(total);
+            total += g as usize;
+        }
+        if total != lookup.len() {
+            return Err(INVALID);
+        }
+        for &grp in lookup {
+            if grp < 0 || grp as usize >= n_groups {
+                return Err(INVALID);
+            }
+        }
+        for &idx in indices {
+            if idx < 0 || idx as usize >= n_groups {
+                return Err(INVALID);
+            }
+        }
+        Ok(Self {
+            n_groups,
+            sizes: sizes.to_vec(),
+            ghost_base,
+            lookup: lookup.to_vec(),
+            indptr: indptr.to_vec(),
+            indices: indices.to_vec(),
+            data: data.to_vec(),
+        })
+    }
+
+    #[inline]
+    fn group_of(&self, tile: usize, ghost: usize) -> Option<usize> {
+        let base = *self.ghost_base.get(tile)?;
+        if ghost >= self.sizes[tile][1] as usize {
+            return None;
+        }
+        Some(self.lookup[base + ghost] as usize)
+    }
+
+    #[inline]
+    fn remaining_of(&self, tile: usize, ghost: usize, group_dist: &[f64]) -> Option<f64> {
+        let grp = self.group_of(tile, ghost)?;
+        Some(group_dist[grp])
+    }
+
+    fn solve(&self, seeds: &[(usize, f64)], group_dist: &mut Vec<f64>) {
+        group_dist.clear();
+        group_dist.resize(self.n_groups, f64::INFINITY);
+        let mut heap = BinaryHeap::with_capacity(seeds.len().max(64));
+        for &(grp, d) in seeds {
+            if d < group_dist[grp] {
+                group_dist[grp] = d;
+                heap.push(Item {
+                    cost: d,
+                    node: grp as u32,
+                });
+            }
+        }
+        while let Some(Item { cost, node }) = heap.pop() {
+            let u = node as usize;
+            if cost > group_dist[u] {
+                continue;
+            }
+            let start = self.indptr[u] as usize;
+            let end = self.indptr[u + 1] as usize;
+            for a in start..end {
+                let v = self.indices[a] as usize;
+                let nd = cost + self.data[a];
+                if nd < group_dist[v] {
+                    group_dist[v] = nd;
+                    heap.push(Item {
+                        cost: nd,
+                        node: v as u32,
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_bounds_graph_new_v1(
+    n_groups: usize,
+    sizes: *const [u32; 2],
+    n_tiles: usize,
+    lookup: *const i32,
+    n_ghosts: usize,
+    indptr: *const i32,
+    indices: *const i32,
+    data: *const f64,
+    nnz: usize,
+    out_handle: *mut *mut BoundsGraph,
+) -> i32 {
+    status(|| {
+        let sizes_s = if n_tiles == 0 { &[] } else { slice::from_raw_parts(sizes, n_tiles) };
+        let lookup_s = if n_ghosts == 0 { &[] } else { slice::from_raw_parts(lookup, n_ghosts) };
+        let indptr_s = slice::from_raw_parts(indptr, n_groups + 1);
+        let indices_s = if nnz == 0 { &[] } else { slice::from_raw_parts(indices, nnz) };
+        let data_s = if nnz == 0 { &[] } else { slice::from_raw_parts(data, nnz) };
+        let bg = BoundsGraph::from_slices(n_groups, sizes_s, lookup_s, indptr_s, indices_s, data_s)?;
+        *out_handle = Box::into_raw(Box::new(bg));
+        Ok(())
+    })
+}
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_bounds_graph_free_v1(handle: *mut BoundsGraph) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
+// ============================================================================
+// 3. Exact traffic-invariant affine transit-core builder
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct AffineArc {
+    c0: f64,
+    ca: f64,
+    cb: f64,
+    wmin: f64,
+    wmax: f64,
+    tree_id: u32,
+}
+
+#[derive(Clone, Copy)]
+struct TreeNode {
+    left: u32,  // NONE for leaf
+    right: u32, // leaf index for leaf, else right tree_id
+}
+
+pub struct TransitBuildResult {
+    ok: i32, // 1 = built transit core, 0 = not affine (use full page)
+    core_edges: u32,
+    ghosts: u32,
+    // Chunk A (search-only)
+    arc_off: Vec<i64>,
+    arc_out: Vec<u32>,
+    c0: Vec<f64>,
+    ca: Vec<f64>,
+    cb: Vec<f64>,
+    dst_tile: Vec<u32>,
+    dst_slot: Vec<u32>,
+    orig_local: Vec<u32>,
+    // Chunk B (unpack-only)
+    root_tree: Vec<u32>,
+    tree_left: Vec<u32>,
+    tree_right: Vec<u32>,
+    leaf_edge: Vec<u32>,
+    leaf_eta_id: Vec<u16>,
+    t_local: Vec<u32>,
+}
+
+#[repr(C)]
+struct TransitBuildView {
+    ok: i32,
+    core_edges: u32,
+    ghosts: u32,
+    core_arcs: usize,
+    n_tree: usize,
+    n_leaf: usize,
+    n_tedges: usize,
+    arc_off: *const i64,
+    arc_out: *const u32,
+    c0: *const f64,
+    ca: *const f64,
+    cb: *const f64,
+    dst_tile: *const u32,
+    dst_slot: *const u32,
+    orig_local: *const u32,
+    root_tree: *const u32,
+    tree_left: *const u32,
+    tree_right: *const u32,
+    leaf_edge: *const u32,
+    leaf_eta_id: *const u16,
+    t_local: *const u32,
+}
+
+fn dijkstra_single(
+    _n: usize,
+    off: &[i64],
+    out: &[u32],
+    weights: &[f64],
+    source: usize,
+    limit: f64,
+    dist: &mut [f64],
+    heap: &mut BinaryHeap<Item>,
+) {
+    dist.fill(f64::INFINITY);
+    heap.clear();
+    dist[source] = 0.0;
+    heap.push(Item {
+        cost: 0.0,
+        node: source as u32,
+    });
+    while let Some(Item { cost, node }) = heap.pop() {
+        let u = node as usize;
+        if cost > dist[u] {
+            continue;
+        }
+        if cost > limit {
+            break;
+        }
+        let s = off[u] as usize;
+        let e = off[u + 1] as usize;
+        for a in s..e {
+            let v = out[a] as usize;
+            let nd = cost + weights[a];
+            if nd < dist[v] && nd <= limit {
+                dist[v] = nd;
+                heap.push(Item {
+                    cost: nd,
+                    node: v as u32,
+                });
+            }
+        }
+    }
+}
+
+fn dijkstra_targets(
+    n: usize,
+    off: &[i64],
+    out: &[u32],
+    weights: &[f64],
+    source: usize,
+    is_target: &[bool],
+    mut remaining_targets: usize,
+    dist: &mut [f64],
+    heap: &mut BinaryHeap<Item>,
+) {
+    dist.fill(f64::INFINITY);
+    heap.clear();
+    dist[source] = 0.0;
+    heap.push(Item {
+        cost: 0.0,
+        node: source as u32,
+    });
+    while let Some(Item { cost, node }) = heap.pop() {
+        let u = node as usize;
+        if cost > dist[u] {
+            continue;
+        }
+        if is_target[u] {
+            remaining_targets -= 1;
+            if remaining_targets == 0 {
+                break;
+            }
+        }
+        let s = off[u] as usize;
+        let e = off[u + 1] as usize;
+        for a in s..e {
+            let v = out[a] as usize;
+            let nd = cost + weights[a];
+            if nd < dist[v] {
+                dist[v] = nd;
+                heap.push(Item {
+                    cost: nd,
+                    node: v as u32,
+                });
+            }
+        }
+    }
+    let _ = n;
+}
+
+fn build_transit_core_inner(
+    tile_id: u32,
+    edges: usize,
+    ghosts: usize,
+    arc_off: &[i64],
+    arc_out: &[u32],
+    dst_tile: &[u32],
+    dst_slot: &[u32],
+    free: &[f64],
+    u_coeff: &[f64],
+    k_rad: &[f64],
+    route_turn: &[f64],
+    eta_id: &[u16],
+    hull: &[[f64; 2]],
+) -> Result<TransitBuildResult, i32> {
+    let n = edges + ghosts;
+    let arcs = arc_out.len();
+    if arc_off.len() != n + 1 || hull.is_empty() {
+        return Err(INVALID);
+    }
+
+    // 1. Exact per-edge min/max traffic factor and unclipped check
+    let mut unclipped = vec![false; edges];
+    let mut t_min = vec![0.0f64; edges];
+    let mut t_max = vec![0.0f64; edges];
+    for e in 0..edges {
+        let u = u_coeff[e];
+        let kr = k_rad[e];
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for &[alpha, beta] in hull {
+            let val = 1.0 + u * (alpha + kr * beta);
+            if val < lo {
+                lo = val;
+            }
+            if val > hi {
+                hi = val;
+            }
+        }
+        unclipped[e] = lo >= 0.8 + 1e-12 && hi <= 4.0 - 1e-12;
+        let f_min = lo.clamp(0.8, 4.0);
+        let f_max = hi.clamp(0.8, 4.0);
+        let a = free[e] * f_min;
+        let b = free[e] * f_max;
+        t_min[e] = a.min(b);
+        t_max[e] = a.max(b);
+    }
+
+    let mut unclamped = vec![false; arcs];
+    let mut w_min = vec![0.0f64; arcs];
+    let mut w_max = vec![0.0f64; arcs];
+    for a in 0..arcs {
+        let v = arc_out[a] as usize;
+        if v >= edges {
+            return Err(INVALID);
+        }
+        let raw_min = route_turn[a] + t_min[v];
+        unclamped[a] = raw_min >= 1e-6 + 1e-12;
+        w_min[a] = raw_min.max(1e-6);
+        w_max[a] = (route_turn[a] + t_max[v]).max(1e-6);
+    }
+
+    // Identify exits
+    let mut exits = Vec::new();
+    let mut is_exit = vec![false; n];
+    for e in 0..edges {
+        if dst_tile[e] != tile_id && dst_slot[e] != NONE {
+            exits.push(e);
+            is_exit[e] = true;
+        }
+    }
+
+    // Trivial empty transit core if no ghosts or no exits
+    if ghosts == 0 || exits.is_empty() {
+        return Ok(TransitBuildResult {
+            ok: 1,
+            core_edges: 0,
+            ghosts: ghosts as u32,
+            arc_off: vec![0; ghosts + 1],
+            arc_out: Vec::new(),
+            c0: Vec::new(),
+            ca: Vec::new(),
+            cb: Vec::new(),
+            dst_tile: Vec::new(),
+            dst_slot: Vec::new(),
+            orig_local: Vec::new(),
+            root_tree: Vec::new(),
+            tree_left: Vec::new(),
+            tree_right: Vec::new(),
+            leaf_edge: Vec::new(),
+            leaf_eta_id: Vec::new(),
+            t_local: Vec::new(),
+        });
+    }
+
+    // Build reverse CSR for w_min
+    let mut rev_deg = vec![0i64; n + 1];
+    for &v in arc_out {
+        rev_deg[v as usize + 1] += 1;
+    }
+    for i in 0..n {
+        rev_deg[i + 1] += rev_deg[i];
+    }
+    let mut rev_pos = rev_deg.clone();
+    let mut rev_out = vec![0u32; arcs];
+    let mut rev_wmin = vec![0.0f64; arcs];
+    for u in 0..n {
+        let s = arc_off[u] as usize;
+        let e = arc_off[u + 1] as usize;
+        for a in s..e {
+            let v = arc_out[a] as usize;
+            let p = rev_pos[v] as usize;
+            rev_pos[v] += 1;
+            rev_out[p] = u as u32;
+            rev_wmin[p] = w_min[a];
+        }
+    }
+
+    // Quick multi-source reachability from entries and reverse from exits
+    let mut reach_in = vec![false; n];
+    let mut q = VecDeque::new();
+    for g in 0..ghosts {
+        reach_in[edges + g] = true;
+        q.push_back(edges + g);
+    }
+    while let Some(u) = q.pop_front() {
+        for a in arc_off[u] as usize..arc_off[u + 1] as usize {
+            let v = arc_out[a] as usize;
+            if !reach_in[v] {
+                reach_in[v] = true;
+                q.push_back(v);
+            }
+        }
+    }
+    let mut reach_out = vec![false; n];
+    for &x in &exits {
+        reach_out[x] = true;
+        q.push_back(x);
+    }
+    while let Some(u) = q.pop_front() {
+        for a in rev_deg[u] as usize..rev_deg[u + 1] as usize {
+            let v = rev_out[a] as usize;
+            if !reach_out[v] {
+                reach_out[v] = true;
+                q.push_back(v);
+            }
+        }
+    }
+
+    let n_exits = exits.len();
+    let mut active_exits_flag = vec![false; n];
+    let mut active_exit_count = 0usize;
+    for &x in &exits {
+        if reach_in[x] {
+            active_exits_flag[x] = true;
+            active_exit_count += 1;
+        }
+    }
+
+    // 2. Exact portal-to-portal transit pruning
+    // Compute d_gx_max[g * n_exits + xi]
+    let mut d_gx_max = vec![f64::INFINITY; ghosts * n_exits];
+    let mut max_from_g = vec![0.0f64; ghosts];
+    let mut max_to_x = vec![0.0f64; n_exits];
+    let mut dist = vec![f64::INFINITY; n];
+    let mut heap = BinaryHeap::with_capacity(4096);
+
+    for g in 0..ghosts {
+        if !reach_out[edges + g] || active_exit_count == 0 {
+            continue;
+        }
+        dijkstra_targets(
+            n,
+            arc_off,
+            arc_out,
+            &w_max,
+            edges + g,
+            &active_exits_flag,
+            active_exit_count,
+            &mut dist,
+            &mut heap,
+        );
+        let row = g * n_exits;
+        let mut mx = 0.0f64;
+        for (xi, &x) in exits.iter().enumerate() {
+            let d = dist[x];
+            if d.is_finite() {
+                let d_slack = d * (1.0 + 1e-9) + 1e-9;
+                d_gx_max[row + xi] = d_slack;
+                if d_slack > mx {
+                    mx = d_slack;
+                }
+                if d_slack > max_to_x[xi] {
+                    max_to_x[xi] = d_slack;
+                }
+            }
+        }
+        max_from_g[g] = mx;
+    }
+
+    // Candidate edges
+    let mut cand = Vec::new();
+    let mut cand_pos = vec![NONE; n];
+    for e in 0..edges {
+        if reach_in[e] && reach_out[e] {
+            cand_pos[e] = cand.len() as u32;
+            cand.push(e);
+        }
+    }
+    let n_cand = cand.len();
+
+    // Compute d_ge_min[g][c] for c in 0..n_cand
+    // Store transposed [c * ghosts + g] or [g * n_cand + c]?
+    // Let's store [g * n_cand + c] AND track min_in[c]
+    let mut d_ge_min = vec![f64::INFINITY; ghosts * n_cand];
+    let mut min_in = vec![f64::INFINITY; n_cand];
+    for g in 0..ghosts {
+        if max_from_g[g] <= 0.0 {
+            continue;
+        }
+        dijkstra_single(n, arc_off, arc_out, &w_min, edges + g, max_from_g[g], &mut dist, &mut heap);
+        let row = g * n_cand;
+        for (ci, &e) in cand.iter().enumerate() {
+            let d = dist[e];
+            d_ge_min[row + ci] = d;
+            if d < min_in[ci] {
+                min_in[ci] = d;
+            }
+        }
+    }
+
+    // Compute d_ex_min[xi][c] and check usefulness on the fly!
+    // For each xi, we also save d_ex_min for useful arc pruning afterwards.
+    let mut useful = vec![false; n];
+    for &x in &exits {
+        useful[x] = true;
+    }
+    for g in 0..ghosts {
+        useful[edges + g] = true;
+    }
+
+    let mut d_ex_min = vec![f64::INFINITY; n_exits * n_cand];
+    let mut active_g = Vec::with_capacity(ghosts);
+    for (xi, &x) in exits.iter().enumerate() {
+        if max_to_x[xi] <= 0.0 {
+            continue;
+        }
+        dijkstra_single(n, &rev_deg, &rev_out, &rev_wmin, x, max_to_x[xi], &mut dist, &mut heap);
+        let xrow = xi * n_cand;
+        for (ci, &e) in cand.iter().enumerate() {
+            d_ex_min[xrow + ci] = dist[e];
+        }
+        active_g.clear();
+        for g in 0..ghosts {
+            let lim = d_gx_max[g * n_exits + xi];
+            if lim.is_finite() {
+                active_g.push((g, lim));
+            }
+        }
+        if active_g.is_empty() {
+            continue;
+        }
+        let max_lim = max_to_x[xi];
+        for ci in 0..n_cand {
+            let e = cand[ci];
+            if useful[e] {
+                continue;
+            }
+            let dex = d_ex_min[xrow + ci];
+            if !dex.is_finite() || min_in[ci] + dex > max_lim {
+                continue;
+            }
+            for &(g, lim) in &active_g {
+                if d_ge_min[g * n_cand + ci] + dex <= lim {
+                    useful[e] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Filter useful arcs and verify 100% unclipped / unclamped affine safety
+    let mut useful_nodes = Vec::new();
+    for u in 0..n {
+        if useful[u] {
+            if u < edges && !unclipped[u] {
+                return Ok(TransitBuildResult {
+                    ok: 0,
+                    core_edges: 0,
+                    ghosts: ghosts as u32,
+                    arc_off: Vec::new(),
+                    arc_out: Vec::new(),
+                    c0: Vec::new(),
+                    ca: Vec::new(),
+                    cb: Vec::new(),
+                    dst_tile: Vec::new(),
+                    dst_slot: Vec::new(),
+                    orig_local: Vec::new(),
+                    root_tree: Vec::new(),
+                    tree_left: Vec::new(),
+                    tree_right: Vec::new(),
+                    leaf_edge: Vec::new(),
+                    leaf_eta_id: Vec::new(),
+                    t_local: Vec::new(),
+                });
+            }
+            useful_nodes.push(u);
+        }
+    }
+
+    // Map useful nodes to compact indices 0..nu
+    let nu = useful_nodes.len();
+    let mut u_to_idx = vec![NONE; n];
+    for (idx, &u) in useful_nodes.iter().enumerate() {
+        u_to_idx[u] = idx as u32;
+    }
+
+    // Build adjacency on compact useful graph, pruning arcs not on any portal-to-portal path
+    let mut out_adj: Vec<Vec<(u32, Vec<AffineArc>)>> = vec![Vec::new(); nu];
+    let mut in_adj: Vec<Vec<u32>> = vec![Vec::new(); nu];
+    let mut tree_nodes: Vec<TreeNode> = Vec::new();
+    let mut leaf_orig_edge: Vec<u32> = Vec::new();
+    let mut leaf_eta: Vec<u16> = Vec::new();
+
+    // Helper: exact arc usefulness check
+    // For u >= edges (ghost g), d_min(g, u) = 0; for u < edges, d_min(g, u) = d_ge_min[g, cand_pos[u]]
+    // For v < edges, d_min(v, x) = d_ex_min[xi, cand_pos[v]]
+    for &u in &useful_nodes {
+        let ui = u_to_idx[u] as usize;
+        let u_is_ghost = u >= edges;
+        let u_ghost = if u_is_ghost { u - edges } else { 0 };
+        let u_ci = if u_is_ghost { 0 } else { cand_pos[u] as usize };
+        for a in arc_off[u] as usize..arc_off[u + 1] as usize {
+            let v = arc_out[a] as usize;
+            if !useful[v] || u == v {
+                continue;
+            }
+            let v_ci = cand_pos[v];
+            if v_ci == NONE {
+                continue;
+            }
+            let v_ci = v_ci as usize;
+            let wma = w_min[a];
+            let mut arc_ok = false;
+            if u_is_ghost {
+                let row = u_ghost * n_exits;
+                for xi in 0..n_exits {
+                    let lim = d_gx_max[row + xi];
+                    if lim.is_finite() && wma + d_ex_min[xi * n_cand + v_ci] <= lim {
+                        arc_ok = true;
+                        break;
+                    }
+                }
+            } else if cand_pos[u] != NONE {
+                let min_u = min_in[u_ci];
+                'outer: for xi in 0..n_exits {
+                    let dex = d_ex_min[xi * n_cand + v_ci];
+                    if !dex.is_finite() || min_u + wma + dex > max_to_x[xi] {
+                        continue;
+                    }
+                    let need = wma + dex;
+                    for g in 0..ghosts {
+                        let lim = d_gx_max[g * n_exits + xi];
+                        if lim.is_finite() && d_ge_min[g * n_cand + u_ci] + need <= lim {
+                            arc_ok = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            if !arc_ok {
+                continue;
+            }
+            if !unclamped[a] {
+                return Ok(TransitBuildResult {
+                    ok: 0,
+                    core_edges: 0,
+                    ghosts: ghosts as u32,
+                    arc_off: Vec::new(),
+                    arc_out: Vec::new(),
+                    c0: Vec::new(),
+                    ca: Vec::new(),
+                    cb: Vec::new(),
+                    dst_tile: Vec::new(),
+                    dst_slot: Vec::new(),
+                    orig_local: Vec::new(),
+                    root_tree: Vec::new(),
+                    tree_left: Vec::new(),
+                    tree_right: Vec::new(),
+                    leaf_edge: Vec::new(),
+                    leaf_eta_id: Vec::new(),
+                    t_local: Vec::new(),
+                });
+            }
+            let vi = u_to_idx[v];
+            let leaf_id = leaf_orig_edge.len() as u32;
+            leaf_orig_edge.push(v as u32);
+            leaf_eta.push(eta_id[a]);
+            let tid = tree_nodes.len() as u32;
+            tree_nodes.push(TreeNode {
+                left: NONE,
+                right: leaf_id,
+            });
+            let c0 = route_turn[a] + free[v];
+            let ca = free[v] * u_coeff[v];
+            let cb = ca * k_rad[v];
+            let arc = AffineArc {
+                c0,
+                ca,
+                cb,
+                wmin: w_min[a],
+                wmax: w_max[a],
+                tree_id: tid,
+            };
+            out_adj[ui].push((vi, vec![arc]));
+            in_adj[vi as usize].push(ui as u32);
+        }
+    }
+
+    // Free large distance matrices before contraction
+    drop(d_ge_min);
+    drop(d_ex_min);
+    drop(d_gx_max);
+
+    // 4. Exact affine contraction on compact useful graph
+    let mut alive = vec![true; nu];
+    let mut protected = vec![false; nu];
+    for (idx, &u) in useful_nodes.iter().enumerate() {
+        if u >= edges || is_exit[u] {
+            protected[idx] = true;
+        }
+    }
+
+    let strictly_dominated = |cand_a: &AffineArc, existing: &[AffineArc]| -> bool {
+        for oc in existing {
+            if oc.wmax < cand_a.wmin - 1e-11 * (1.0 + oc.wmax.abs()) {
+                return true;
+            }
+            if oc.wmin <= cand_a.wmax {
+                let mut all_better = true;
+                for &[alpha, beta] in hull {
+                    let v_old = oc.c0 + oc.ca * alpha + oc.cb * beta;
+                    let v_new = cand_a.c0 + cand_a.ca * alpha + cand_a.cb * beta;
+                    if v_old >= v_new - 1e-11 * (1.0 + v_old.abs()) {
+                        all_better = false;
+                        break;
+                    }
+                }
+                if all_better {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    let combine = |a: &AffineArc, b: &AffineArc, tid: u32| -> AffineArc {
+        let c0 = a.c0 + b.c0;
+        let ca = a.ca + b.ca;
+        let cb = a.cb + b.cb;
+        let mut wmin = f64::INFINITY;
+        let mut wmax = f64::NEG_INFINITY;
+        for &[alpha, beta] in hull {
+            let v = c0 + ca * alpha + cb * beta;
+            if v < wmin {
+                wmin = v;
+            }
+            if v > wmax {
+                wmax = v;
+            }
+        }
+        AffineArc {
+            c0,
+            ca,
+            cb,
+            wmin,
+            wmax,
+            tree_id: tid,
+        }
+    };
+
+    let mut queue = VecDeque::with_capacity(nu);
+    let mut in_q = vec![false; nu];
+
+    for &lim in &[1usize, 2, 4, 8, 12] {
+        queue.clear();
+        in_q.fill(false);
+        for u in 0..nu {
+            if alive[u] && !protected[u] {
+                queue.push_back(u);
+                in_q[u] = true;
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            in_q[u] = false;
+            if !alive[u] || protected[u] {
+                continue;
+            }
+            // Clean dead entries in in_adj[u] and out_adj[u]
+            in_adj[u].retain(|&p| alive[p as usize]);
+            in_adj[u].sort_unstable();
+            in_adj[u].dedup();
+            out_adj[u].retain(|(w, _)| alive[*w as usize]);
+
+            if in_adj[u].is_empty() || out_adj[u].is_empty() {
+                alive[u] = false;
+                let ins = std::mem::take(&mut in_adj[u]);
+                let outs = std::mem::take(&mut out_adj[u]);
+                for p in ins {
+                    let pu = p as usize;
+                    out_adj[pu].retain(|(t, _)| *t != u as u32);
+                    if !protected[pu] && !in_q[pu] {
+                        queue.push_back(pu);
+                        in_q[pu] = true;
+                    }
+                }
+                for (w, _) in outs {
+                    let wu = w as usize;
+                    in_adj[wu].retain(|&p| p != u as u32);
+                    if !protected[wu] && !in_q[wu] {
+                        queue.push_back(wu);
+                        in_q[wu] = true;
+                    }
+                }
+                continue;
+            }
+
+            let mut n_in_arcs = 0usize;
+            for &p in &in_adj[u] {
+                if let Some((_, lst)) = out_adj[p as usize].iter().find(|(t, _)| *t == u as u32) {
+                    n_in_arcs += lst.len();
+                }
+            }
+            let n_out_arcs: usize = out_adj[u].iter().map(|(_, lst)| lst.len()).sum();
+            if n_in_arcs * n_out_arcs > lim {
+                continue;
+            }
+
+            // Collect incoming arc lists
+            let ins = std::mem::take(&mut in_adj[u]);
+            let outs = std::mem::take(&mut out_adj[u]);
+            let mut in_lists: Vec<(u32, Vec<AffineArc>)> = Vec::with_capacity(ins.len());
+            for &p in &ins {
+                let pu = p as usize;
+                if let Some(pos) = out_adj[pu].iter().position(|(t, _)| *t == u as u32) {
+                    let (_, lst) = out_adj[pu].swap_remove(pos);
+                    in_lists.push((p, lst));
+                }
+            }
+            // Check multi-arc cap (avoid any pair exceeding 4 parallel nondominated arcs)
+            let mut too_many = false;
+            for &(p, ref plst) in &in_lists {
+                for &(w, ref wlst) in &outs {
+                    if p == w {
+                        continue;
+                    }
+                    let cur = out_adj[p as usize]
+                        .iter()
+                        .find(|(t, _)| *t == w)
+                        .map_or(0, |(_, l)| l.len());
+                    if cur + plst.len() * wlst.len() > 8 {
+                        too_many = true;
+                        break;
+                    }
+                }
+                if too_many {
+                    break;
+                }
+            }
+            if too_many {
+                // Restore
+                for (p, lst) in in_lists {
+                    out_adj[p as usize].push((u as u32, lst));
+                }
+                in_adj[u] = ins;
+                out_adj[u] = outs;
+                continue;
+            }
+
+            alive[u] = false;
+            for &(w, _) in &outs {
+                in_adj[w as usize].retain(|&p| p != u as u32);
+            }
+
+            for &(p, ref plst) in &in_lists {
+                let pu = p as usize;
+                for &(w, ref wlst) in &outs {
+                    if p == w {
+                        continue;
+                    }
+                    for ca in plst {
+                        for cb in wlst {
+                            let new_tid = tree_nodes.len() as u32;
+                            let nc = combine(ca, cb, new_tid);
+                            if let Some((_, existing)) = out_adj[pu].iter_mut().find(|(t, _)| *t == w) {
+                                if strictly_dominated(&nc, existing) {
+                                    continue;
+                                }
+                                tree_nodes.push(TreeNode {
+                                    left: ca.tree_id,
+                                    right: cb.tree_id,
+                                });
+                                existing.retain(|oc| !strictly_dominated(oc, &[nc]));
+                                existing.push(nc);
+                            } else {
+                                tree_nodes.push(TreeNode {
+                                    left: ca.tree_id,
+                                    right: cb.tree_id,
+                                });
+                                out_adj[pu].push((w, vec![nc]));
+                                in_adj[w as usize].push(p);
+                            }
+                        }
+                    }
+                }
+                if !protected[pu] && !in_q[pu] {
+                    queue.push_back(pu);
+                    in_q[pu] = true;
+                }
+            }
+            for &(w, _) in &outs {
+                let wu = w as usize;
+                if !protected[wu] && !in_q[wu] {
+                    queue.push_back(wu);
+                    in_q[wu] = true;
+                }
+            }
+        }
+    }
+
+    // 5. Compact surviving core nodes:
+    //    0..core_edges: surviving edges (orig < edges)
+    //    core_edges..core_edges + ghosts: ALL original ghosts in order 0..ghosts-1
+    let mut core_orig_local = Vec::new();
+    let mut core_dst_tile = Vec::new();
+    let mut core_dst_slot = Vec::new();
+    let mut u_to_core = vec![NONE; nu];
+
+    for idx in 0..nu {
+        let orig = useful_nodes[idx];
+        if orig < edges && alive[idx] {
+            u_to_core[idx] = core_orig_local.len() as u32;
+            core_orig_local.push(orig as u32);
+            core_dst_tile.push(dst_tile[orig]);
+            core_dst_slot.push(dst_slot[orig]);
+        }
+    }
+    let core_edges = core_orig_local.len();
+    for g in 0..ghosts {
+        let idx = u_to_idx[edges + g];
+        if idx != NONE {
+            u_to_core[idx as usize] = (core_edges + g) as u32;
+        }
+    }
+
+    let total_core_slots = core_edges + ghosts;
+    let mut core_to_u = vec![NONE; total_core_slots];
+    for idx in 0..nu {
+        let c = u_to_core[idx];
+        if c != NONE {
+            core_to_u[c as usize] = idx as u32;
+        }
+    }
+
+    let mut out_arc_off = Vec::with_capacity(total_core_slots + 1);
+    let mut out_arc_out = Vec::new();
+    let mut out_c0 = Vec::new();
+    let mut out_ca = Vec::new();
+    let mut out_cb = Vec::new();
+    let mut out_raw_root_tree = Vec::new();
+
+    out_arc_off.push(0i64);
+    for cs in 0..total_core_slots {
+        let uidx = core_to_u[cs];
+        if uidx != NONE {
+            let mut entries: Vec<(u32, AffineArc)> = Vec::new();
+            for &(w, ref lst) in &out_adj[uidx as usize] {
+                if !alive[w as usize] {
+                    continue;
+                }
+                let tgt = u_to_core[w as usize];
+                if tgt == NONE || (tgt as usize) >= core_edges {
+                    continue;
+                }
+                for arc in lst {
+                    entries.push((tgt, *arc));
+                }
+            }
+            entries.sort_by_key(|(tgt, _)| *tgt);
+            for (tgt, arc) in entries {
+                out_arc_out.push(tgt);
+                out_c0.push(arc.c0);
+                out_ca.push(arc.ca);
+                out_cb.push(arc.cb);
+                out_raw_root_tree.push(arc.tree_id);
+            }
+        }
+        out_arc_off.push(out_arc_out.len() as i64);
+    }
+
+    // 6. Garbage-collect contraction tree and transit edges to only those reachable from surviving core arcs
+    let mut tree_remap = vec![NONE; tree_nodes.len()];
+    let mut stack: Vec<u32> = out_raw_root_tree.clone();
+    while let Some(tid) = stack.pop() {
+        let t = tid as usize;
+        if tree_remap[t] != NONE {
+            continue;
+        }
+        tree_remap[t] = 1; // mark visited
+        let node = tree_nodes[t];
+        if node.left != NONE {
+            stack.push(node.left);
+            stack.push(node.right);
+        }
+    }
+
+    let mut new_tree_left = Vec::new();
+    let mut new_tree_right = Vec::new();
+    let mut leaf_remap = vec![NONE; leaf_orig_edge.len()];
+    let mut new_leaf_edge = Vec::new();
+    let mut new_leaf_eta_id = Vec::new();
+    let mut orig_to_tedge = vec![NONE; edges];
+    let mut t_local = Vec::new();
+
+    for t in 0..tree_nodes.len() {
+        if tree_remap[t] == NONE {
+            continue;
+        }
+        tree_remap[t] = new_tree_left.len() as u32;
+        new_tree_left.push(0);
+        new_tree_right.push(0);
+    }
+    for t in 0..tree_nodes.len() {
+        let nt = tree_remap[t];
+        if nt == NONE {
+            continue;
+        }
+        let node = tree_nodes[t];
+        if node.left == NONE {
+            let old_leaf = node.right as usize;
+            let new_leaf = if leaf_remap[old_leaf] != NONE {
+                leaf_remap[old_leaf]
+            } else {
+                let oe = leaf_orig_edge[old_leaf] as usize;
+                let te = if orig_to_tedge[oe] != NONE {
+                    orig_to_tedge[oe]
+                } else {
+                    let id = t_local.len() as u32;
+                    orig_to_tedge[oe] = id;
+                    t_local.push(oe as u32);
+                    id
+                };
+                let nl = new_leaf_edge.len() as u32;
+                leaf_remap[old_leaf] = nl;
+                new_leaf_edge.push(te);
+                new_leaf_eta_id.push(leaf_eta[old_leaf]);
+                nl
+            };
+            new_tree_left[nt as usize] = NONE;
+            new_tree_right[nt as usize] = new_leaf;
+        } else {
+            new_tree_left[nt as usize] = tree_remap[node.left as usize];
+            new_tree_right[nt as usize] = tree_remap[node.right as usize];
+        }
+    }
+    let root_tree: Vec<u32> = out_raw_root_tree
+        .iter()
+        .map(|&t| tree_remap[t as usize])
+        .collect();
+
+    Ok(TransitBuildResult {
+        ok: 1,
+        core_edges: core_edges as u32,
+        ghosts: ghosts as u32,
+        arc_off: out_arc_off,
+        arc_out: out_arc_out,
+        c0: out_c0,
+        ca: out_ca,
+        cb: out_cb,
+        dst_tile: core_dst_tile,
+        dst_slot: core_dst_slot,
+        orig_local: core_orig_local,
+        root_tree,
+        tree_left: new_tree_left,
+        tree_right: new_tree_right,
+        leaf_edge: new_leaf_edge,
+        leaf_eta_id: new_leaf_eta_id,
+        t_local,
+    })
+}
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_build_transit_v1(
+    tile_id: u32,
+    edges: usize,
+    ghosts: usize,
+    arcs: usize,
+    arc_off: *const i64,
+    arc_out: *const u32,
+    dst_tile: *const u32,
+    dst_slot: *const u32,
+    free: *const f64,
+    u_coeff: *const f64,
+    k_rad: *const f64,
+    route_turn: *const f64,
+    eta_id: *const u16,
+    hull: *const [f64; 2],
+    n_hull: usize,
+    out_handle: *mut *mut TransitBuildResult,
+    out_view: *mut TransitBuildView,
+) -> i32 {
+    status(|| {
+        let n = edges + ghosts;
+        let res = build_transit_core_inner(
+            tile_id,
+            edges,
+            ghosts,
+            slice::from_raw_parts(arc_off, n + 1),
+            if arcs == 0 { &[] } else { slice::from_raw_parts(arc_out, arcs) },
+            if edges == 0 { &[] } else { slice::from_raw_parts(dst_tile, edges) },
+            if edges == 0 { &[] } else { slice::from_raw_parts(dst_slot, edges) },
+            if edges == 0 { &[] } else { slice::from_raw_parts(free, edges) },
+            if edges == 0 { &[] } else { slice::from_raw_parts(u_coeff, edges) },
+            if edges == 0 { &[] } else { slice::from_raw_parts(k_rad, edges) },
+            if arcs == 0 { &[] } else { slice::from_raw_parts(route_turn, arcs) },
+            if arcs == 0 { &[] } else { slice::from_raw_parts(eta_id, arcs) },
+            slice::from_raw_parts(hull, n_hull),
+        )?;
+        let boxed = Box::new(res);
+        *out_view = TransitBuildView {
+            ok: boxed.ok,
+            core_edges: boxed.core_edges,
+            ghosts: boxed.ghosts,
+            core_arcs: boxed.arc_out.len(),
+            n_tree: boxed.tree_left.len(),
+            n_leaf: boxed.leaf_edge.len(),
+            n_tedges: boxed.t_local.len(),
+            arc_off: boxed.arc_off.as_ptr(),
+            arc_out: boxed.arc_out.as_ptr(),
+            c0: boxed.c0.as_ptr(),
+            ca: boxed.ca.as_ptr(),
+            cb: boxed.cb.as_ptr(),
+            dst_tile: boxed.dst_tile.as_ptr(),
+            dst_slot: boxed.dst_slot.as_ptr(),
+            orig_local: boxed.orig_local.as_ptr(),
+            root_tree: boxed.root_tree.as_ptr(),
+            tree_left: boxed.tree_left.as_ptr(),
+            tree_right: boxed.tree_right.as_ptr(),
+            leaf_edge: boxed.leaf_edge.as_ptr(),
+            leaf_eta_id: boxed.leaf_eta_id.as_ptr(),
+            t_local: boxed.t_local.as_ptr(),
+        };
+        *out_handle = Box::into_raw(boxed);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_transit_result_free_v1(handle: *mut TransitBuildResult) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
+// ============================================================================
+// 4. V2 Exact Endpoint + Transit-Core Search Kernel
+// ============================================================================
+
+struct GoalTile {
+    tile: u32,
+    edges: usize,
+    ghost_dist: Vec<f64>, // len = ghosts (includes target_offset_arc)
+    local_dist: Vec<f64>, // len = edges (includes target_offset_arc)
+    next_edge: Vec<u32>,  // len = edges + ghosts (NONE at target edge)
+    slots: Vec<u32>,      // dst_slot for edges (len = edges)
+}
+
+struct StartTile {
+    tile: u32,
+    pred_edge: Vec<u32>,  // prev edge in S, or NONE if direct from start_idx
+    pred_start: Vec<u32>, // start endpoint index if pred_edge == NONE
+    slots: Vec<u32>,      // dst_slot for edges in S
+}
+
+#[derive(Clone, Copy)]
+enum LabelParent {
+    Label(u32),
+    StartDirect(u32),
+    StartExit { start_tile_idx: u32, exit_edge: u32 },
+}
+
+#[derive(Clone, Copy)]
+struct LabelV2 {
+    cost: f64,
+    parent: LabelParent,
+    step: StepV2,
+    is_ghost: bool,
+    core_node: u32, // for core internal node, else NONE
+}
+
+#[derive(Default)]
+struct WorkV2 {
+    queue: BinaryHeap<Item>,
+    ids: Vec<u32>,
+    best_ghost: Vec<f64>,
+    orig_edges: usize,
+    minimum: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+enum BestCompletion {
+    None,
+    SameEdge(u32),
+    SameTile { start_tile_idx: u32, goal_tile_idx: u32, edge: u32 },
+    GoalGhost { parent: LabelParent, goal_tile_idx: u32, ghost_slot: u32 },
+}
+
+pub struct QueryV2 {
+    work: Vec<WorkV2>,
+    labels: Vec<LabelV2>,
+    starts: Vec<Endpoint>,
+    targets: Vec<Endpoint>,
+    goal_tiles: Vec<GoalTile>,
+    goal_index: Vec<u32>, // per tile: index in goal_tiles or NONE
+    start_tiles: Vec<StartTile>,
+    group_dist: Vec<f64>,
+    bounds: Option<*const BoundsGraph>,
+    offset: f64,
+    limit: u32,
+    states: u32,
+    expansions: u64,
+    best: f64,
+    completion: BestCompletion,
+    path: Vec<StepV2>,
+}
+
+impl QueryV2 {
+    fn create(
+        tiles: u32,
+        limit: u32,
+        starts: &[Endpoint],
+        targets: &[Endpoint],
+        bounds: Option<*const BoundsGraph>,
+    ) -> Result<Self, i32> {
+        if starts.is_empty() || targets.is_empty() {
+            return Err(INVALID);
+        }
+        let n_tiles = tiles as usize;
+        Ok(Self {
+            work: (0..n_tiles).map(|_| WorkV2::default()).collect(),
+            labels: Vec::new(),
+            starts: starts.to_vec(),
+            targets: targets.to_vec(),
+            goal_tiles: Vec::new(),
+            goal_index: vec![NONE; n_tiles],
+            start_tiles: Vec::new(),
+            group_dist: Vec::new(),
+            bounds,
+            offset: targets.iter().map(|e| e.seconds).fold(0.0, f64::max) + 1.0,
+            limit,
+            states: starts.len() as u32,
+            expansions: 0,
+            best: f64::INFINITY,
+            completion: BestCompletion::None,
+            path: Vec::new(),
+        })
+    }
+
+    #[inline]
+    fn target_offset_arc(&self, end: &Endpoint) -> f64 {
+        (self.offset - (1.0 - end.fraction) * end.seconds).max(1e-6)
+    }
+
+    unsafe fn add_goal_tile(&mut self, page: &FullPage) -> Result<(), i32> {
+        let tile = page.tile as usize;
+        if tile >= self.work.len() || self.goal_index[tile] != NONE {
+            return Err(INVALID);
+        }
+        let edges = page.edges as usize;
+        let slots = page.slots as usize;
+        let _ghosts = slots.checked_sub(edges).ok_or(INVALID)?;
+        let arcs = page.arcs as usize;
+        let offsets = slice::from_raw_parts(page.offsets, slots + 1);
+        let outgoing = if arcs == 0 { &[] } else { slice::from_raw_parts(page.outgoing, arcs) };
+        let weights = if arcs == 0 { &[] } else { slice::from_raw_parts(page.weights, arcs) };
+        let dst_slots = if edges == 0 { &[] } else { slice::from_raw_parts(page.slots_at_head, edges) };
+
+        // Build reverse CSR for this single tile
+        let mut rev_off = vec![0u32; edges + 1];
+        for &v in outgoing {
+            let vi = v as usize;
+            if vi >= edges {
+                return Err(INVALID);
+            }
+            rev_off[vi + 1] += 1;
+        }
+        for i in 0..edges {
+            rev_off[i + 1] += rev_off[i];
+        }
+        let mut rev_pos = rev_off.clone();
+        let mut rev_in = vec![0u32; arcs];
+        let mut rev_w = vec![0.0f64; arcs];
+        for u in 0..slots {
+            let s = offsets[u] as usize;
+            let e = offsets[u + 1] as usize;
+            for a in s..e {
+                let v = outgoing[a] as usize;
+                let p = rev_pos[v] as usize;
+                rev_pos[v] += 1;
+                rev_in[p] = u as u32;
+                rev_w[p] = weights[a];
+            }
+        }
+
+        let mut dist = vec![f64::INFINITY; slots];
+        let mut next_edge = vec![NONE; slots];
+        let mut heap = BinaryHeap::with_capacity(256);
+        for end in &self.targets {
+            if end.edge.tile == page.tile {
+                let e = end.edge.local as usize;
+                if e >= edges {
+                    return Err(INVALID);
+                }
+                let d0 = self.target_offset_arc(end);
+                if d0 < dist[e] {
+                    dist[e] = d0;
+                    next_edge[e] = NONE;
+                    heap.push(Item {
+                        cost: d0,
+                        node: e as u32,
+                    });
+                }
+            }
+        }
+
+        while let Some(Item { cost, node }) = heap.pop() {
+            let v = node as usize;
+            if cost > dist[v] {
+                continue;
+            }
+            self.expansions += 1;
+            if v < edges {
+                let s = rev_off[v] as usize;
+                let e = rev_off[v + 1] as usize;
+                for a in s..e {
+                    let u = rev_in[a] as usize;
+                    let nd = cost + rev_w[a];
+                    if nd < dist[u] {
+                        dist[u] = nd;
+                        next_edge[u] = v as u32;
+                        heap.push(Item {
+                            cost: nd,
+                            node: u as u32,
+                        });
+                    }
+                }
+            }
+        }
+
+        let ghost_dist = dist[edges..slots].to_vec();
+        let local_dist = dist[..edges].to_vec();
+        let gidx = self.goal_tiles.len() as u32;
+        self.goal_tiles.push(GoalTile {
+            tile: page.tile,
+            edges,
+            ghost_dist,
+            local_dist,
+            next_edge,
+            slots: dst_slots.to_vec(),
+        });
+        self.goal_index[tile] = gidx;
+        Ok(())
+    }
+
+    unsafe fn solve_bounds(&mut self) -> Result<(), i32> {
+        let Some(bg_ptr) = self.bounds else {
+            return Ok(());
+        };
+        let bg = &*bg_ptr;
+        if bg.sizes.len() != self.work.len() {
+            return Err(INVALID);
+        }
+        let mut seeds = Vec::new();
+        for gt in &self.goal_tiles {
+            let t = gt.tile as usize;
+            if gt.edges != bg.sizes[t][0] as usize || gt.ghost_dist.len() != bg.sizes[t][1] as usize {
+                return Err(INVALID);
+            }
+            for (g, &d) in gt.ghost_dist.iter().enumerate() {
+                if d.is_finite() {
+                    if let Some(grp) = bg.group_of(t, g) {
+                        seeds.push((grp, d));
+                    }
+                }
+            }
+        }
+        bg.solve(&seeds, &mut self.group_dist);
+        for (t, w) in self.work.iter_mut().enumerate() {
+            w.orig_edges = bg.sizes[t][0] as usize;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    unsafe fn remaining_bound(&self, tile: usize, ghost_slot: u32) -> Result<f64, i32> {
+        let Some(bg_ptr) = self.bounds else {
+            return Ok(0.0);
+        };
+        let bg = &*bg_ptr;
+        let orig_edges = bg.sizes[tile][0] as usize;
+        let ghost = (ghost_slot as usize).checked_sub(orig_edges).ok_or(INVALID)?;
+        bg.remaining_of(tile, ghost, &self.group_dist).ok_or(INVALID)
+    }
+
+    unsafe fn arrive_at_ghost(
+        &mut self,
+        target_tile: u32,
+        ghost_slot: u32,
+        cost: f64,
+        parent: LabelParent,
+    ) -> Result<(), i32> {
+        let tt = target_tile as usize;
+        if tt >= self.work.len() {
+            return Err(INVALID);
+        }
+        // 1. Direct completion if target_tile is a goal tile
+        let gidx = self.goal_index[tt];
+        if gidx != NONE {
+            let gt = &self.goal_tiles[gidx as usize];
+            let gi = (ghost_slot as usize).checked_sub(gt.edges).ok_or(INVALID)?;
+            let gd = *gt.ghost_dist.get(gi).ok_or(INVALID)?;
+            if gd.is_finite() {
+                let total = cost + gd;
+                if total < self.best {
+                    self.best = total;
+                    self.completion = BestCompletion::GoalGhost {
+                        parent,
+                        goal_tile_idx: gidx,
+                        ghost_slot,
+                    };
+                }
+            }
+        }
+
+        // 2. Check lower bound before enqueuing for transit through target_tile
+        let rem = self.remaining_bound(tt, ghost_slot)?;
+        let bound = if self.bounds.is_some() {
+            cost.max((cost + rem) * (1.0 - BOUND_ROUNDING_SLACK))
+        } else {
+            cost
+        };
+        if bound >= self.best {
+            return Ok(());
+        }
+
+        // Deduplicate dominated arrivals at the exact same ghost slot
+        let work = &mut self.work[tt];
+        if work.orig_edges > 0 {
+            if let Some(gi) = (ghost_slot as usize).checked_sub(work.orig_edges) {
+                if work.best_ghost.len() <= gi {
+                    work.best_ghost.resize(gi + 1, f64::INFINITY);
+                }
+                if cost >= work.best_ghost[gi] {
+                    return Ok(());
+                }
+                work.best_ghost[gi] = cost;
+            }
+        }
+
+        if self.states >= self.limit {
+            return Err(LIMIT);
+        }
+        self.states += 1;
+        let node = self.labels.len() as u32;
+        self.labels.push(LabelV2 {
+            cost,
+            parent,
+            step: StepV2 {
+                tile: target_tile,
+                local: NONE,
+                slot: ghost_slot,
+                kind: STEP_FULL,
+            },
+            is_ghost: true,
+            core_node: NONE,
+        });
+        work.minimum = Some(work.minimum.unwrap_or(f64::INFINITY).min(bound));
+        work.queue.push(Item { cost, node });
+        Ok(())
+    }
+
+    unsafe fn add_start_tile(&mut self, page: &FullPage) -> Result<(), i32> {
+        let tile = page.tile as usize;
+        if tile >= self.work.len() {
+            return Err(INVALID);
+        }
+        let edges = page.edges as usize;
+        let slots = page.slots as usize;
+        let arcs = page.arcs as usize;
+        let offsets = slice::from_raw_parts(page.offsets, slots + 1);
+        let outgoing = if arcs == 0 { &[] } else { slice::from_raw_parts(page.outgoing, arcs) };
+        let weights = if arcs == 0 { &[] } else { slice::from_raw_parts(page.weights, arcs) };
+        let heads = if edges == 0 { &[] } else { slice::from_raw_parts(page.heads, edges) };
+        let dst_slots = if edges == 0 { &[] } else { slice::from_raw_parts(page.slots_at_head, edges) };
+
+        let mut dist = vec![f64::INFINITY; edges];
+        let mut pred_edge = vec![NONE; edges];
+        let mut pred_start = vec![NONE; edges];
+        let mut heap = BinaryHeap::with_capacity(256);
+
+        let st_idx = self.start_tiles.len() as u32;
+        let gidx = self.goal_index[tile];
+
+        // Collect direct exits first to avoid borrow conflicts
+        let mut direct_exits: Vec<(u32, u32, f64, u32)> = Vec::new();
+        for (si, start) in self.starts.iter().enumerate() {
+            if start.edge.tile != page.tile {
+                continue;
+            }
+            let cost0 = ((1.0 - start.fraction) * start.seconds).max(1e-6);
+            // Same-edge completion check
+            for end in &self.targets {
+                if start.edge == end.edge && end.fraction >= start.fraction {
+                    let total = cost0 + self.target_offset_arc(end);
+                    if total < self.best {
+                        self.best = total;
+                        self.completion = BestCompletion::SameEdge(si as u32);
+                    }
+                }
+            }
+            if start.slot == NONE {
+                continue;
+            }
+            if start.head != page.tile {
+                direct_exits.push((start.head, start.slot, cost0, si as u32));
+            } else {
+                // Start-copy trick: relax outgoing turns of start.slot first!
+                let sl = start.slot as usize;
+                let s = offsets[sl] as usize;
+                let e = offsets[sl + 1] as usize;
+                for a in s..e {
+                    let v = outgoing[a] as usize;
+                    let nd = cost0 + weights[a];
+                    if nd < self.best && nd < dist[v] {
+                        if dist[v] == f64::INFINITY {
+                            if self.states >= self.limit {
+                                return Err(LIMIT);
+                            }
+                            self.states += 1;
+                        }
+                        dist[v] = nd;
+                        pred_edge[v] = NONE;
+                        pred_start[v] = si as u32;
+                        heap.push(Item {
+                            cost: nd,
+                            node: v as u32,
+                        });
+                    }
+                }
+            }
+        }
+
+        for (head, slot, cost0, si) in direct_exits {
+            self.arrive_at_ghost(head, slot, cost0, LabelParent::StartDirect(si))?;
+        }
+
+        // Compute minimum remaining lower bound across all exits of S (valid when S is not a goal tile)
+        let mut min_rem = 0.0f64;
+        if gidx == NONE && self.bounds.is_some() {
+            let mut mr = f64::INFINITY;
+            for e in 0..edges {
+                if heads[e] != page.tile && dst_slots[e] != NONE {
+                    if let Ok(r) = self.remaining_bound(heads[e] as usize, dst_slots[e]) {
+                        if r < mr {
+                            mr = r;
+                        }
+                    }
+                }
+            }
+            if mr.is_finite() {
+                min_rem = mr;
+            }
+        }
+
+        let mut exit_arrivals: Vec<(u32, u32, f64, u32)> = Vec::new();
+        while let Some(Item { cost, node }) = heap.pop() {
+            let u = node as usize;
+            if cost > dist[u] {
+                continue;
+            }
+            if cost >= self.best {
+                break;
+            }
+            if min_rem > 0.0 && (cost + min_rem) * (1.0 - BOUND_ROUNDING_SLACK) >= self.best {
+                break;
+            }
+            self.expansions += 1;
+
+            // Check same-tile completion via goal reverse Dijkstra
+            if gidx != NONE {
+                let gd = self.goal_tiles[gidx as usize].local_dist[u];
+                if gd.is_finite() {
+                    let total = cost + gd;
+                    if total < self.best {
+                        self.best = total;
+                        self.completion = BestCompletion::SameTile {
+                            start_tile_idx: st_idx,
+                            goal_tile_idx: gidx,
+                            edge: u as u32,
+                        };
+                    }
+                }
+            }
+
+            let sl = dst_slots[u];
+            if sl == NONE {
+                continue;
+            }
+            if heads[u] != page.tile {
+                exit_arrivals.push((heads[u], sl, cost, u as u32));
+                continue;
+            }
+            let s = offsets[sl as usize] as usize;
+            let e = offsets[sl as usize + 1] as usize;
+            for a in s..e {
+                let v = outgoing[a] as usize;
+                let nd = cost + weights[a];
+                if nd < self.best && nd < dist[v] {
+                    if dist[v] == f64::INFINITY {
+                        if self.states >= self.limit {
+                            return Err(LIMIT);
+                        }
+                        self.states += 1;
+                    }
+                    dist[v] = nd;
+                    pred_edge[v] = u as u32;
+                    pred_start[v] = NONE;
+                    heap.push(Item {
+                        cost: nd,
+                        node: v as u32,
+                    });
+                }
+            }
+        }
+
+        self.start_tiles.push(StartTile {
+            tile: page.tile,
+            pred_edge,
+            pred_start,
+            slots: dst_slots.to_vec(),
+        });
+
+        for (head, slot, cost, exit_edge) in exit_arrivals {
+            self.arrive_at_ghost(
+                head,
+                slot,
+                cost,
+                LabelParent::StartExit {
+                    start_tile_idx: st_idx,
+                    exit_edge,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn next(&self) -> Option<u32> {
+        self.work
+            .iter()
+            .enumerate()
+            .filter_map(|(tile, work)| {
+                let cost = work.minimum?;
+                (cost < self.best).then_some(Item {
+                    cost,
+                    node: tile as u32,
+                })
+            })
+            .max()
+            .map(|item| item.node)
+    }
+
+    unsafe fn sweep_core(&mut self, page: &CorePage, alpha: f64, beta: f64) -> Result<(), i32> {
+        let tile = page.tile as usize;
+        let orig_edges = page.orig_edges as usize;
+        let core_edges = page.core_edges as usize;
+        let ghosts = page.ghosts as usize;
+        let total_slots = core_edges + ghosts;
+        let arcs = page.core_arcs as usize;
+
+        let work = self.work.get_mut(tile).ok_or(INVALID)?;
+        let mut ids = std::mem::take(&mut work.ids);
+        if ids.is_empty() {
+            ids.resize(core_edges, NONE);
+        } else if ids.len() != core_edges {
+            return Err(INVALID);
+        }
+
+        let offsets = slice::from_raw_parts(page.offsets, total_slots + 1);
+        let outgoing = if arcs == 0 { &[] } else { slice::from_raw_parts(page.outgoing, arcs) };
+        let c0 = if arcs == 0 { &[] } else { slice::from_raw_parts(page.c0, arcs) };
+        let ca = if arcs == 0 { &[] } else { slice::from_raw_parts(page.ca, arcs) };
+        let cb = if arcs == 0 { &[] } else { slice::from_raw_parts(page.cb, arcs) };
+        let heads = if core_edges == 0 { &[] } else { slice::from_raw_parts(page.heads, core_edges) };
+        let slots = if core_edges == 0 { &[] } else { slice::from_raw_parts(page.slots_at_head, core_edges) };
+
+        // Compute minimum remaining lower bound across exits of this core page
+        let mut min_rem = 0.0f64;
+        if self.bounds.is_some() {
+            let mut mr = f64::INFINITY;
+            for c in 0..core_edges {
+                if heads[c] != page.tile && slots[c] != NONE {
+                    if let Ok(r) = self.remaining_bound(heads[c] as usize, slots[c]) {
+                        if r < mr {
+                            mr = r;
+                        }
+                    }
+                }
+            }
+            if mr.is_finite() {
+                min_rem = mr;
+            }
+        }
+
+        while let Some(item) = self.work[tile].queue.pop() {
+            if item.cost >= self.best {
+                self.work[tile].queue.clear();
+                break;
+            }
+            if min_rem > 0.0 && (item.cost + min_rem) * (1.0 - BOUND_ROUNDING_SLACK) >= self.best {
+                self.work[tile].queue.clear();
+                break;
+            }
+            let current = self.labels[item.node as usize];
+            if item.cost != current.cost {
+                continue;
+            }
+            self.expansions += 1;
+            let core_slot = if current.is_ghost {
+                let gi = (current.step.slot as usize).checked_sub(orig_edges).ok_or(INVALID)?;
+                core_edges + gi
+            } else {
+                current.core_node as usize
+            };
+            if core_slot >= total_slots {
+                return Err(INVALID);
+            }
+            let s = offsets[core_slot] as usize;
+            let e = offsets[core_slot + 1] as usize;
+            for a in s..e {
+                let v = outgoing[a] as usize;
+                let w = c0[a] + alpha * ca[a] + beta * cb[a];
+                let ncost = item.cost + w;
+                let id = ids[v];
+                if ncost >= self.best || (id != NONE && ncost >= self.labels[id as usize].cost) {
+                    continue;
+                }
+                let head = heads[v];
+                let head_slot = slots[v];
+                let step = StepV2 {
+                    tile: page.tile,
+                    local: a as u32,
+                    slot: if head != page.tile { head_slot } else { NONE },
+                    kind: STEP_CORE,
+                };
+                let label = LabelV2 {
+                    cost: ncost,
+                    parent: LabelParent::Label(item.node),
+                    step,
+                    is_ghost: false,
+                    core_node: v as u32,
+                };
+                let new_node = if id == NONE {
+                    if self.states >= self.limit {
+                        return Err(LIMIT);
+                    }
+                    self.states += 1;
+                    let idx = self.labels.len() as u32;
+                    self.labels.push(label);
+                    ids[v] = idx;
+                    idx
+                } else {
+                    self.labels[id as usize] = label;
+                    id
+                };
+                if head != page.tile {
+                    if head_slot != NONE {
+                        self.arrive_at_ghost(head, head_slot, ncost, LabelParent::Label(new_node))?;
+                    }
+                } else {
+                    if min_rem == 0.0 || (ncost + min_rem) * (1.0 - BOUND_ROUNDING_SLACK) < self.best {
+                        self.work[tile].queue.push(Item {
+                            cost: ncost,
+                            node: new_node,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.work[tile].ids = ids;
+        self.work[tile].minimum = None;
+        Ok(())
+    }
+
+    unsafe fn sweep_full(&mut self, page: &FullPage) -> Result<(), i32> {
+        let tile = page.tile as usize;
+        let edges = page.edges as usize;
+        let slots_cnt = page.slots as usize;
+        let arcs = page.arcs as usize;
+
+        let work = self.work.get_mut(tile).ok_or(INVALID)?;
+        let mut ids = std::mem::take(&mut work.ids);
+        if ids.is_empty() {
+            ids.resize(edges, NONE);
+        } else if ids.len() != edges {
+            return Err(INVALID);
+        }
+
+        let offsets = slice::from_raw_parts(page.offsets, slots_cnt + 1);
+        let outgoing = if arcs == 0 { &[] } else { slice::from_raw_parts(page.outgoing, arcs) };
+        let weights = if arcs == 0 { &[] } else { slice::from_raw_parts(page.weights, arcs) };
+        let heads = if edges == 0 { &[] } else { slice::from_raw_parts(page.heads, edges) };
+        let dst_slots = if edges == 0 { &[] } else { slice::from_raw_parts(page.slots_at_head, edges) };
+
+        while let Some(item) = self.work[tile].queue.pop() {
+            if item.cost >= self.best {
+                self.work[tile].queue.clear();
+                break;
+            }
+            let current = self.labels[item.node as usize];
+            if item.cost != current.cost {
+                continue;
+            }
+            self.expansions += 1;
+            let slot = current.step.slot as usize;
+            if slot >= slots_cnt {
+                return Err(INVALID);
+            }
+            let s = offsets[slot] as usize;
+            let e = offsets[slot + 1] as usize;
+            for a in s..e {
+                let v = outgoing[a] as usize;
+                let ncost = item.cost + weights[a];
+                let id = ids[v];
+                if ncost >= self.best || (id != NONE && ncost >= self.labels[id as usize].cost) {
+                    continue;
+                }
+                let head = heads[v];
+                let head_slot = dst_slots[v];
+                let step = StepV2 {
+                    tile: page.tile,
+                    local: v as u32,
+                    slot: head_slot,
+                    kind: STEP_FULL,
+                };
+                let label = LabelV2 {
+                    cost: ncost,
+                    parent: LabelParent::Label(item.node),
+                    step,
+                    is_ghost: false,
+                    core_node: NONE,
+                };
+                let new_node = if id == NONE {
+                    if self.states >= self.limit {
+                        return Err(LIMIT);
+                    }
+                    self.states += 1;
+                    let idx = self.labels.len() as u32;
+                    self.labels.push(label);
+                    ids[v] = idx;
+                    idx
+                } else {
+                    self.labels[id as usize] = label;
+                    id
+                };
+                if head != page.tile {
+                    if head_slot != NONE {
+                        self.arrive_at_ghost(head, head_slot, ncost, LabelParent::Label(new_node))?;
+                    }
+                } else if head_slot != NONE {
+                    self.work[tile].queue.push(Item {
+                        cost: ncost,
+                        node: new_node,
+                    });
+                }
+            }
+        }
+
+        self.work[tile].ids = ids;
+        self.work[tile].minimum = None;
+        Ok(())
+    }
+
+    fn append_start_prefix(&self, st_idx: u32, exit_edge: u32, out: &mut Vec<StepV2>) {
+        let st = &self.start_tiles[st_idx as usize];
+        let mut rev = Vec::new();
+        let mut cur = exit_edge;
+        loop {
+            rev.push(StepV2 {
+                tile: st.tile,
+                local: cur,
+                slot: st.slots[cur as usize],
+                kind: STEP_FULL,
+            });
+            let p = st.pred_edge[cur as usize];
+            if p == NONE {
+                let si = st.pred_start[cur as usize] as usize;
+                let s = self.starts[si];
+                rev.push(StepV2 {
+                    tile: s.edge.tile,
+                    local: s.edge.local,
+                    slot: s.slot,
+                    kind: STEP_FULL,
+                });
+                break;
+            }
+            cur = p;
+        }
+        rev.reverse();
+        out.extend(rev);
+    }
+
+    fn append_goal_suffix(&self, gidx: u32, start_slot: u32, out: &mut Vec<StepV2>) {
+        let gt = &self.goal_tiles[gidx as usize];
+        let mut cur = gt.next_edge[start_slot as usize];
+        while cur != NONE {
+            out.push(StepV2 {
+                tile: gt.tile,
+                local: cur,
+                slot: gt.slots[cur as usize],
+                kind: STEP_FULL,
+            });
+            cur = gt.next_edge[cur as usize];
+        }
+    }
+
+    fn report(&mut self, report: &mut ReportV2) -> Result<(), i32> {
+        report.states = self.states;
+        report.expansions = self.expansions;
+        if let Some(tile) = self.next() {
+            report.next = tile;
+            return Ok(());
+        }
+        if !self.best.is_finite() {
+            return Err(UNREACHABLE);
+        }
+        self.path.clear();
+        let mut built = Vec::new();
+        match self.completion {
+            BestCompletion::None => return Err(UNREACHABLE),
+            BestCompletion::SameEdge(si) => {
+                let s = self.starts[si as usize];
+                built.push(StepV2 {
+                    tile: s.edge.tile,
+                    local: s.edge.local,
+                    slot: s.slot,
+                    kind: STEP_FULL,
+                });
+            }
+            BestCompletion::SameTile {
+                start_tile_idx,
+                goal_tile_idx,
+                edge,
+            } => {
+                self.append_start_prefix(start_tile_idx, edge, &mut built);
+                self.append_goal_suffix(goal_tile_idx, edge, &mut built);
+            }
+            BestCompletion::GoalGhost {
+                mut parent,
+                goal_tile_idx,
+                ghost_slot,
+            } => {
+                let mut mid = Vec::new();
+                let origin = loop {
+                    match parent {
+                        LabelParent::Label(nid) => {
+                            let lbl = self.labels[nid as usize];
+                            if !lbl.is_ghost {
+                                mid.push(lbl.step);
+                            }
+                            parent = lbl.parent;
+                        }
+                        other => break other,
+                    }
+                };
+                match origin {
+                    LabelParent::StartDirect(si) => {
+                        let s = self.starts[si as usize];
+                        built.push(StepV2 {
+                            tile: s.edge.tile,
+                            local: s.edge.local,
+                            slot: s.slot,
+                            kind: STEP_FULL,
+                        });
+                    }
+                    LabelParent::StartExit {
+                        start_tile_idx,
+                        exit_edge,
+                    } => {
+                        self.append_start_prefix(start_tile_idx, exit_edge, &mut built);
+                    }
+                    LabelParent::Label(_) => unreachable!(),
+                }
+                mid.reverse();
+                built.extend(mid);
+                self.append_goal_suffix(goal_tile_idx, ghost_slot, &mut built);
+            }
+        }
+        self.path = built;
+        report.next = NONE;
+        report.cost = self.best - self.offset;
+        report.path = self.path.as_ptr();
+        report.length = self.path.len();
+        Ok(())
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_begin_v1(
+    tiles: u32,
+    limit: u32,
+    starts: *const Endpoint,
+    n_starts: usize,
+    targets: *const Endpoint,
+    n_targets: usize,
+    bounds: *const BoundsGraph,
+    out_handle: *mut *mut QueryV2,
+) -> i32 {
+    status(|| {
+        let query = QueryV2::create(
+            tiles,
+            limit,
+            slice::from_raw_parts(starts, n_starts),
+            slice::from_raw_parts(targets, n_targets),
+            (!bounds.is_null()).then_some(bounds),
+        )?;
+        *out_handle = Box::into_raw(Box::new(query));
+        Ok(())
+    })
+}
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_add_goal_v1(handle: *mut QueryV2, page: *const FullPage) -> i32 {
+    status(|| (&mut *handle).add_goal_tile(&*page))
+}
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_solve_bounds_v1(handle: *mut QueryV2) -> i32 {
+    status(|| (&mut *handle).solve_bounds())
+}
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_add_start_v1(handle: *mut QueryV2, page: *const FullPage) -> i32 {
+    status(|| (&mut *handle).add_start_tile(&*page))
+}
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_report_v1(handle: *mut QueryV2, report: *mut ReportV2) -> i32 {
+    status(|| (&mut *handle).report(&mut *report))
+}
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_step_core_v1(
+    handle: *mut QueryV2,
+    page: *const CorePage,
+    alpha: f64,
+    beta: f64,
+    report: *mut ReportV2,
+) -> i32 {
+    status(|| {
+        let q = &mut *handle;
+        q.sweep_core(&*page, alpha, beta)?;
+        q.report(&mut *report)
+    })
+}
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_step_full_v1(
+    handle: *mut QueryV2,
+    page: *const FullPage,
+    report: *mut ReportV2,
+) -> i32 {
+    status(|| {
+        let q = &mut *handle;
+        q.sweep_full(&*page)?;
+        q.report(&mut *report)
+    })
+}
+
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_free_v1(handle: *mut QueryV2) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
+/// Expand one contracted transit-core arc into its ordered sequence of leaf indices.
+/// Supports compact u16 trees (`tree_width == 2`, leaf sentinel `u16::MAX`) or u32 trees
+/// (`tree_width == 4`, leaf sentinel `u32::MAX`). Returns the leaf count written, or negative
+/// error (-4 if `out_leaves` capacity is exceeded, -1 on invalid data).
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_unpack_core_v1(
+    root: u32,
+    tree_left: *const u8,
+    tree_right: *const u8,
+    n_tree: usize,
+    tree_width: u32,
+    n_leaf: usize,
+    out_leaves: *mut u32,
+    capacity: usize,
+) -> i32 {
+    let call = || -> Result<i32, i32> {
+        let out = if capacity == 0 {
+            &mut []
+        } else {
+            slice::from_raw_parts_mut(out_leaves, capacity)
+        };
+        let mut stack = Vec::with_capacity(64);
+        stack.push(root);
+        let mut count = 0usize;
+        match tree_width {
+            2 => {
+                let left = slice::from_raw_parts(tree_left as *const u16, n_tree);
+                let right = slice::from_raw_parts(tree_right as *const u16, n_tree);
+                while let Some(tid) = stack.pop() {
+                    let t = tid as usize;
+                    if t >= n_tree {
+                        return Err(INVALID);
+                    }
+                    let l = left[t];
+                    let r = right[t];
+                    if l == u16::MAX {
+                        if (r as usize) >= n_leaf {
+                            return Err(INVALID);
+                        }
+                        if count >= out.len() {
+                            return Err(-4);
+                        }
+                        out[count] = r as u32;
+                        count += 1;
+                    } else {
+                        stack.push(r as u32);
+                        stack.push(l as u32);
+                    }
+                }
+            }
+            4 => {
+                let left = slice::from_raw_parts(tree_left as *const u32, n_tree);
+                let right = slice::from_raw_parts(tree_right as *const u32, n_tree);
+                while let Some(tid) = stack.pop() {
+                    let t = tid as usize;
+                    if t >= n_tree {
+                        return Err(INVALID);
+                    }
+                    let l = left[t];
+                    let r = right[t];
+                    if l == NONE {
+                        if (r as usize) >= n_leaf {
+                            return Err(INVALID);
+                        }
+                        if count >= out.len() {
+                            return Err(-4);
+                        }
+                        out[count] = r;
+                        count += 1;
+                    } else {
+                        stack.push(r);
+                        stack.push(l);
+                    }
+                }
+            }
+            _ => return Err(INVALID),
+        }
+        Ok(count as i32)
+    };
+    catch_unwind(AssertUnwindSafe(call))
+        .unwrap_or(Err(INVALID))
+        .unwrap_or_else(|e| e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transit_core_contracts_chain_and_prunes_dead_end() {
+        // Tile 0: ghost 4 -> edge 0 -> edge 1 -> edge 2 (exit to tile 1, slot 0)
+        // plus dead-end branch edge 0 -> edge 3 (no exit)
+        let arc_off = [0i64, 2, 3, 3, 3, 4];
+        let arc_out = [1u32, 3, 2, 0];
+        let dst_tile = [0u32, 0, 1, 0];
+        let dst_slot = [0u32, 1, 0, 3];
+        let free = [10.0, 20.0, 30.0, 5.0];
+        let u_coeff = [0.2, 0.3, 0.1, 0.05];
+        let k_rad = [0.5, -0.2, 0.1, 0.0];
+        let route_turn = [1.0, 2.0, 3.0, 4.0];
+        let eta_id = [0u16, 1, 2, 3];
+        let hull = [[0.0, 0.0], [1.25, 1.0], [1.25, -1.0]];
+
+        let res = build_transit_core_inner(
+            0,
+            4,
+            1,
+            &arc_off,
+            &arc_out,
+            &dst_tile,
+            &dst_slot,
+            &free,
+            &u_coeff,
+            &k_rad,
+            &route_turn,
+            &eta_id,
+            &hull,
+        )
+        .unwrap();
+
+        assert_eq!(res.ok, 1);
+        // Only exit edge 2 survives in core_edges; edges 0 and 1 contracted, edge 3 pruned!
+        assert_eq!(res.core_edges, 1);
+        assert_eq!(res.orig_local, vec![2]);
+        assert_eq!(res.arc_out, vec![0]); // ghost 0 -> core node 0 (exit edge 2)
+        // Check exact affine sum at arbitrary (alpha=0.8, beta=-0.3)
+        let alpha = 0.8;
+        let beta = -0.3;
+        let expected = (4.0 + 10.0 * (1.0 + 0.2 * (alpha + 0.5 * beta)))
+            + (1.0 + 20.0 * (1.0 + 0.3 * (alpha - 0.2 * beta)))
+            + (3.0 + 30.0 * (1.0 + 0.1 * (alpha + 0.1 * beta)));
+        let actual = res.c0[0] + alpha * res.ca[0] + beta * res.cb[0];
+        assert!((actual - expected).abs() < 1e-12);
+        // Unpack tree via FFI helper should yield 3 leaves: orig edges 0, 1, 2
+        let mut out_leaves = [0u32; 8];
+        let n = unsafe {
+            opennav_tiles_unpack_core_v1(
+                res.root_tree[0],
+                res.tree_left.as_ptr() as *const u8,
+                res.tree_right.as_ptr() as *const u8,
+                res.tree_left.len(),
+                4,
+                res.leaf_edge.len(),
+                out_leaves.as_mut_ptr(),
+                out_leaves.len(),
+            )
+        };
+        assert_eq!(n, 3);
+        let edges_out: Vec<u32> = out_leaves[..n as usize]
+            .iter()
+            .map(|&l| res.t_local[res.leaf_edge[l as usize] as usize])
+            .collect();
+        assert_eq!(edges_out, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn query_v2_reentry_and_transit_core_exact() {
+        // 3-tile path: tile 0 (start edge 0 -> exit to tile 1 ghost 4)
+        // -> tile 1 (transit core: ghost 4 -> edge 0 -> edge 1 -> exit to tile 2 ghost 1)
+        // -> tile 2 (ghost 1 -> target edge 0)
+        let t1_off = [0i64, 1, 1, 1, 1, 2];
+        let t1_out = [1u32, 0];
+        let t1_dst_tile = [1u32, 2, 1, 1];
+        let t1_dst_slot = [0u32, 1, 2, 3];
+        let t1_free = [5.0, 7.0, 100.0, 100.0];
+        let t1_u = [0.2, 0.1, 0.0, 0.0];
+        let t1_krad = [0.5, -0.5, 0.0, 0.0];
+        let t1_route = [2.0, 1.0];
+        let t1_eta = [0u16, 0];
+        let hull = [[0.0, 0.0], [1.0, 0.5], [1.0, -0.5]];
+        let core = build_transit_core_inner(
+            1, 4, 1, &t1_off, &t1_out, &t1_dst_tile, &t1_dst_slot,
+            &t1_free, &t1_u, &t1_krad, &t1_route, &t1_eta, &hull,
+        ).unwrap();
+        assert_eq!(core.ok, 1);
+        assert_eq!(core.core_edges, 1);
+
+        let start = Endpoint {
+            edge: Edge { tile: 0, local: 0 },
+            head: 1,
+            slot: 4,
+            fraction: 0.25,
+            seconds: 4.0,
+        };
+        let target = Endpoint {
+            edge: Edge { tile: 2, local: 0 },
+            head: 2,
+            slot: NONE,
+            fraction: 0.5,
+            seconds: 6.0,
+        };
+        let mut q = QueryV2::create(3, 1000, &[start], &[target], None).unwrap();
+        // Goal tile 2: 1 edge, 1 ghost (slot 1 -> edge 0, weight 8.0)
+        let g_off = [0i64, 0, 1];
+        let g_out = [0u32];
+        let g_w = [8.0];
+        let g_h = [2u32];
+        let g_s = [NONE];
+        let g_page = FullPage {
+            tile: 2, edges: 1, slots: 2, arcs: 1,
+            offsets: g_off.as_ptr(), outgoing: g_out.as_ptr(), weights: g_w.as_ptr(),
+            heads: g_h.as_ptr(), slots_at_head: g_s.as_ptr(),
+        };
+        unsafe { q.add_goal_tile(&g_page).unwrap() };
+        // Start tile 0: 1 edge, 0 ghosts (direct exit to tile 1 ghost 4)
+        let s_off = [0i64, 0];
+        let s_h = [1u32];
+        let s_s = [4u32];
+        let s_page = FullPage {
+            tile: 0, edges: 1, slots: 1, arcs: 0,
+            offsets: s_off.as_ptr(), outgoing: std::ptr::null(), weights: std::ptr::null(),
+            heads: s_h.as_ptr(), slots_at_head: s_s.as_ptr(),
+        };
+        unsafe { q.add_start_tile(&s_page).unwrap() };
+        assert_eq!(q.next(), Some(1));
+
+        let c_page = CorePage {
+            tile: 1, orig_edges: 4, core_edges: core.core_edges, ghosts: core.ghosts,
+            core_arcs: core.arc_out.len() as u32,
+            offsets: core.arc_off.as_ptr(), outgoing: core.arc_out.as_ptr(),
+            c0: core.c0.as_ptr(), ca: core.ca.as_ptr(), cb: core.cb.as_ptr(),
+            heads: core.dst_tile.as_ptr(), slots_at_head: core.dst_slot.as_ptr(),
+        };
+        let (alpha, beta) = (0.6, 0.2);
+        unsafe { q.sweep_core(&c_page, alpha, beta).unwrap() };
+        // Without bounds, tile 2 is still queued for potential exit-and-reentry; sweeping it drains it.
+        assert_eq!(q.next(), Some(2));
+        unsafe { q.sweep_full(&g_page).unwrap() };
+        let mut rep = ReportV2 { next: NONE, states: 0, expansions: 0, cost: 0.0, path: std::ptr::null(), length: 0 };
+        q.report(&mut rep).unwrap();
+        assert_eq!(rep.next, NONE);
+        let expected_cost = 0.75 * 4.0
+            + (1.0 + 5.0 * (1.0 + 0.2 * (alpha + 0.5 * beta)))
+            + (2.0 + 7.0 * (1.0 + 0.1 * (alpha - 0.5 * beta)))
+            + 8.0
+            - 0.5 * 6.0;
+        assert!((rep.cost - expected_cost).abs() < 1e-12);
+        assert_eq!(rep.length, 3);
+        assert_eq!(q.path[0], StepV2 { tile: 0, local: 0, slot: 4, kind: STEP_FULL });
+        assert_eq!(q.path[1], StepV2 { tile: 1, local: 0, slot: 1, kind: STEP_CORE });
+        assert_eq!(q.path[2], StepV2 { tile: 2, local: 0, slot: NONE, kind: STEP_FULL });
+    }
+}
