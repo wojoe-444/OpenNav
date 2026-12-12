@@ -7,6 +7,9 @@ A `.opennav` file is one tile package directory (`manifest.json`, `tiles/*.otile
 `snap-order/`) stored in a single file. You can copy it as one file, check it offline, unpack it safely, or
 route on it directly without unpacking.
 
+To build a pack for your own bounds, with attribution, catalogs, mirrors and offline import, see
+[custom-regions.md](custom-regions.md) (#77).
+
 ## Use
 
 ```python
