@@ -9,7 +9,7 @@ change it, the CLI or the routing engine.
 
 | Source file (in the region data dir) | Where it comes from | Used for |
 | --- | --- | --- |
-| `addresses.parquet` | `opennav data build --region R` (Overture addresses, already part of the data build) | address search |
+| `addresses.parquet` | `opennav data build --region R --addresses` (optional download) | address search |
 | `places.parquet` | `python -m opennav.places fetch --region R` (Overture places; **opt-in download**, public bucket, no key) | POI search |
 | `place_index.parquet` | `python -m opennav.places build --region R` (offline) | what searches load |
 
@@ -17,6 +17,10 @@ Either source alone is enough to build. The region data dir is `$OPENNAV_DATA_DI
 (see `opennav.cases.data_dir`). None of these files are committed.
 
 ## Usage
+
+Rebuild after adding, removing or updating sources. `PlaceIndex.for_region`
+checks the source list and modification times when opening the index.
+Use `PlaceIndex.load(path)` to open a standalone copy without the source files.
 
 ```bash
 python -m opennav.places build --region atlanta            # or --dir PATH with the parquet sources

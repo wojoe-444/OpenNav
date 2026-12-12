@@ -252,9 +252,30 @@ def test_partial_sources_report_missing_kind(tmp_path):
     idx = PlaceIndex.load(out)
     r = idx.search("Piedmont Park")
     assert r.status == "missing_data" and "places.parquet" in r.message
+    assert places.main(["search", "Piedmont Park", "--index", str(out)]) == 2
     with pytest.raises(PlaceDataMissing):
         idx.resolve("Piedmont Park")
     assert idx.search("10 Main St, 30301").status == "found"
+
+
+@pytest.mark.parametrize("change", ["add", "remove", "replace"])
+def test_region_rejects_stale_sources(tmp_path, monkeypatch, change):
+    import os
+    monkeypatch.setenv("OPENNAV_DATA_DIR", str(tmp_path))
+    d = tmp_path / "regions" / "atlanta"
+    d.mkdir(parents=True)
+    source = d / "places.parquet"
+    write_places(source, PLACES)
+    index, _ = build_place_index("atlanta")
+    if change == "add":
+        write_addresses(d / "addresses.parquet", ADDRESSES)
+    elif change == "remove":
+        source.unlink()
+    else:
+        later = index.stat().st_mtime + 10
+        os.utime(source, (later, later))
+    with pytest.raises(PlaceDataMissing, match="build --region atlanta"):
+        PlaceIndex.for_region("atlanta")
 
 
 def test_region_lookup_uses_data_dir_and_unknown_region(tmp_path, monkeypatch):

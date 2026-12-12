@@ -286,7 +286,7 @@ def build_place_index(region: str | None = None, *, directory: Path | None = Non
     readers = [(f, r) for f, r in ((ADDRESS_SOURCE, address_rows), (PLACE_SOURCE, place_rows)) if (d / f).exists()]
     if not readers:
         raise PlaceDataMissing(
-            f"no place or address data in {d}: expected {ADDRESS_SOURCE} (from `opennav data build`) "
+            f"no place or address data in {d}: expected {ADDRESS_SOURCE} (from `opennav data build --addresses`) "
             f"and/or {PLACE_SOURCE} (from `python -m opennav.places fetch`)")
     out = out or d / INDEX_FILE
     rows = itertools.chain.from_iterable(reader(d / f) for f, reader in readers)
@@ -435,7 +435,20 @@ class PlaceIndex:
 
     @classmethod
     def for_region(cls, region: str) -> PlaceIndex:
-        return cls.load(_region_path(region, None) / INDEX_FILE)
+        directory = _region_path(region, None)
+        index = directory / INDEX_FILE
+        rebuild = f"python -m opennav.places build --region {region}"
+        if not index.is_file():
+            raise PlaceDataMissing(f"no place index at {index}; build it with `{rebuild}`")
+        metadata = pq.read_schema(index).metadata or {}
+        sources = metadata.get(b"opennav_place_sources", b"").decode().split(",")
+        stamp = index.stat().st_mtime_ns
+        for name in (ADDRESS_SOURCE, PLACE_SOURCE):
+            source = directory / name
+            present = source.is_file()
+            if present != (name in sources) or (present and source.stat().st_mtime_ns > stamp):
+                raise PlaceDataMissing(f"{name} changed; rebuild the place index with `{rebuild}`")
+        return cls.load(index)
 
     def __len__(self) -> int:
         return self._len
@@ -679,7 +692,7 @@ def main(argv: list[str] | None = None) -> int:
             res = idx.search(args.query, kind=args.kind, near=near, radius_km=args.radius_km,
                              city=args.city, postcode=args.postcode, category=args.category, limit=args.limit)
             print(json.dumps(res.to_dict(), indent=2))
-            return 0 if res.status == "found" else 1
+            return {"found": 0, "missing_data": 2}.get(res.status, 1)
     except (PlaceDataMissing, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
