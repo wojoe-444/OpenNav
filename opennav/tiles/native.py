@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ctypes as ct
 from collections import OrderedDict
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from datetime import datetime
 import math
 import os
@@ -15,7 +15,7 @@ import numpy as np
 from ..engine.native import library_path
 from ..engine.search import traversed_fractions
 from .keys import NONE32, SearchLimitError, SnapError, TileIntegrityError
-from .native_pages import QueryPages
+from .native_pages import QueryPages, _CorePage
 from .router import EdgeRef, TileRoute, TileRouter, TileSnap
 
 
@@ -39,6 +39,15 @@ class _Report(ct.Structure):
                 ('cost', ct.c_double), ('path', ct.POINTER(_Step)), ('length', ct.c_size_t)]
 
 
+class _StepV2(ct.Structure):
+    _fields_ = [('tile', ct.c_uint32), ('local', ct.c_uint32), ('slot', ct.c_uint32), ('kind', ct.c_uint32)]
+
+
+class _ReportV2(ct.Structure):
+    _fields_ = [('next', ct.c_uint32), ('states', ct.c_uint32), ('expansions', ct.c_uint64),
+                ('cost', ct.c_double), ('path', ct.POINTER(_StepV2)), ('length', ct.c_size_t)]
+
+
 def tile_library_path():
     return Path(os.environ.get('OPENNAV_TILE_LIBRARY') or library_path()).resolve()
 
@@ -53,48 +62,115 @@ def _library(path):
     library.opennav_tiles_step_v1.restype = ct.c_int32
     library.opennav_tiles_free_v1.argtypes = [ct.c_void_p]
     library.opennav_tiles_free_v1.restype = None
+    if hasattr(library, 'opennav_tiles_reweight_v1'):
+        library.opennav_tiles_reweight_v1.argtypes = [
+            ct.c_size_t, ct.c_size_t,
+            ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p,
+            ct.c_void_p, ct.c_size_t,
+            ct.c_double, ct.c_double, ct.c_double, ct.c_double, ct.c_int32,
+            ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_uint32, ct.c_void_p,
+            ct.c_void_p, ct.c_void_p,
+        ]
+        library.opennav_tiles_reweight_v1.restype = ct.c_int32
+    if hasattr(library, 'opennav_tiles_bounds_graph_new_v1'):
+        library.opennav_tiles_bounds_graph_new_v1.argtypes = [
+            ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t,
+            ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.POINTER(ct.c_void_p),
+        ]
+        library.opennav_tiles_bounds_graph_new_v1.restype = ct.c_int32
+        library.opennav_tiles_bounds_graph_free_v1.argtypes = [ct.c_void_p]
+        library.opennav_tiles_bounds_graph_free_v1.restype = None
+    if hasattr(library, 'opennav_tiles_v2_begin_v1'):
+        library.opennav_tiles_v2_begin_v1.argtypes = [
+            ct.c_uint32, ct.c_uint32, ct.POINTER(_Endpoint), ct.c_size_t,
+            ct.POINTER(_Endpoint), ct.c_size_t, ct.c_void_p, ct.POINTER(ct.c_void_p),
+        ]
+        library.opennav_tiles_v2_begin_v1.restype = ct.c_int32
+        library.opennav_tiles_v2_add_goal_v1.argtypes = [ct.c_void_p, ct.POINTER(_Page)]
+        library.opennav_tiles_v2_add_goal_v1.restype = ct.c_int32
+        library.opennav_tiles_v2_solve_bounds_v1.argtypes = [ct.c_void_p]
+        library.opennav_tiles_v2_solve_bounds_v1.restype = ct.c_int32
+        library.opennav_tiles_v2_add_start_v1.argtypes = [ct.c_void_p, ct.POINTER(_Page)]
+        library.opennav_tiles_v2_add_start_v1.restype = ct.c_int32
+        library.opennav_tiles_v2_report_v1.argtypes = [ct.c_void_p, ct.POINTER(_ReportV2)]
+        library.opennav_tiles_v2_report_v1.restype = ct.c_int32
+        library.opennav_tiles_v2_step_core_v1.argtypes = [
+            ct.c_void_p, ct.POINTER(_CorePage), ct.c_double, ct.c_double, ct.POINTER(_ReportV2),
+        ]
+        library.opennav_tiles_v2_step_core_v1.restype = ct.c_int32
+        library.opennav_tiles_v2_step_full_v1.argtypes = [
+            ct.c_void_p, ct.POINTER(_Page), ct.POINTER(_ReportV2),
+        ]
+        library.opennav_tiles_v2_step_full_v1.restype = ct.c_int32
+        library.opennav_tiles_v2_free_v1.argtypes = [ct.c_void_p]
+        library.opennav_tiles_v2_free_v1.restype = None
+    if hasattr(library, 'opennav_tiles_unpack_core_v1'):
+        library.opennav_tiles_unpack_core_v1.argtypes = [
+            ct.c_uint32, ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_uint32,
+            ct.c_size_t, ct.c_void_p, ct.c_size_t,
+        ]
+        library.opennav_tiles_unpack_core_v1.restype = ct.c_int32
     return library
 
 
-def _address(array, dtype, size):
+def _address(array, dtype, size, allow_empty=False):
     if (array.dtype != dtype or array.shape != (size,) or not array.flags.c_contiguous
-            or not array.flags.aligned or not array.ctypes.data or not 0 <= size <= NONE32):
+            or not array.flags.aligned or (not allow_empty and not array.ctypes.data) or not 0 <= size <= NONE32):
         raise TileIntegrityError('invalid tile column for native search')
-    return array.ctypes.data
+    return array.ctypes.data if size else (array.ctypes.data or 0)
 
 
 class _TurnPage:
-    """Own copies, never views that would pin the geometry or other file bytes."""
+    """Own copies for raw tiles; zero-copy views for immutable prepared pages."""
 
-    def __init__(self, tile, weights, times=None):
+    def __init__(self, tile, weights, times=None, *, copy_columns=True, validated=False):
         columns = tile.c
         edges, arcs = tile.n_edges, tile.n_arcs
         slots = edges + tile.n_ghosts
-        self.c = {key: columns[key].copy() for key in ('arc_off', 'arc_out', 'dst_tile', 'dst_slot')}
-        if times is not None:
-            self.c.update({key: columns[key].copy() for key in ('edge_key', 'length_m', 'eta', 'eta_id')})
+        if copy_columns:
+            self.c = {key: columns[key].copy() for key in ('arc_off', 'arc_out', 'dst_tile', 'dst_slot')}
+            if times is not None:
+                self.c.update({key: columns[key].copy() for key in ('edge_key', 'length_m', 'eta', 'eta_id')})
+                self.c['edge_time'] = times
+            self.c['weights'] = weights
+            self.nbytes = sum(column.nbytes for column in self.c.values())
+            self.weights_nbytes = self.nbytes
+        else:
+            self.c = dict(columns)
             self.c['edge_time'] = times
-        self.c['weights'] = weights
-        self.nbytes = sum(column.nbytes for column in self.c.values())
+            self.c['weights'] = weights
+            self.weights_nbytes = times.nbytes + weights.nbytes
+            self.nbytes = self.weights_nbytes
         offsets, outgoing = self.c['arc_off'], self.c['arc_out']
         heads, head_slots = self.c['dst_tile'], self.c['dst_slot']
-        self.page = _Page(tile.id, edges, slots, arcs, _address(offsets, np.int64, slots + 1),
-                          _address(outgoing, np.uint32, arcs), _address(weights, np.float64, arcs),
-                          _address(heads, np.uint32, edges), _address(head_slots, np.uint32, edges))
-        if not np.isfinite(weights).all() or (weights <= 0).any():
+        self.page = _Page(tile.id, edges, slots, arcs,
+                          _address(offsets, np.int64, slots + 1, allow_empty=not copy_columns),
+                          _address(outgoing, np.uint32, arcs, allow_empty=not copy_columns),
+                          _address(weights, np.float64, arcs, allow_empty=not copy_columns),
+                          _address(heads, np.uint32, edges, allow_empty=not copy_columns),
+                          _address(head_slots, np.uint32, edges, allow_empty=not copy_columns))
+        if not validated and (not np.isfinite(weights).all() or (weights <= 0).any()):
             raise TileIntegrityError('invalid turn weights for native search')
 
     def real_turns(self, incoming, outgoing):
         offsets, arcs = self.c['arc_off'], self.c['arc_out']
+        eta, eta_id = self.c['eta'], self.c['eta_id']
         result = np.empty(len(incoming))
         for index, (slot, edge) in enumerate(zip(incoming, outgoing)):
-            for arc in range(offsets[slot], offsets[slot + 1]):
+            for arc in range(int(offsets[slot]), int(offsets[slot + 1])):
                 if arcs[arc] == edge:
-                    result[index] = self.c['eta'][self.c['eta_id'][arc]]
+                    result[index] = eta[eta_id[arc]]
                     break
             else:
                 raise TileIntegrityError('missing turn in native path')
         return result
+
+    def real_turn_one(self, slot, edge):
+        offsets, arcs = self.c['arc_off'], self.c['arc_out']
+        for arc in range(int(offsets[slot]), int(offsets[slot + 1])):
+            if arcs[arc] == edge:
+                return float(self.c['eta'][self.c['eta_id'][arc]])
+        raise TileIntegrityError('missing turn in native path')
 
 
 class _QueryCache:
@@ -108,34 +184,102 @@ class _QueryCache:
         self.pages = OrderedDict()
         self.resident = 0
 
+    def _retained_prepared(self):
+        prepared = self.router.prepared
+        uncached = sum(prepared.pages[o][1] for o in self.pages if o not in prepared.decoded)
+        return self.resident + uncached + prepared.total_resident
+
+    def _query_extra_bytes(self):
+        prepared = self.router.prepared
+        if prepared is None:
+            return self.resident
+        uncached = sum(prepared.pages[o][1] for o in self.pages if o not in prepared.decoded)
+        return self.resident + uncached
+
+    def available_for_prepared(self):
+        return max(0, self.router.page_budget - self._query_extra_bytes())
+
+    def record_peak(self):
+        router = self.router
+        if router.prepared is not None:
+            router.peak_page_bytes = max(router.peak_page_bytes, self._retained_prepared())
+        else:
+            router.peak_page_bytes = max(router.peak_page_bytes, self.resident)
+
+    def load_core(self, owner):
+        prepared = self.router.prepared
+        size = prepared.transit_entries[owner][0][1]
+        if ('core', owner) not in prepared.transit_cache and size <= self.router.page_budget:
+            self._make_room(size)
+        core = prepared.load_core(owner, self.available_for_prepared(), pinned=self.pages)
+        self.record_peak()
+        return core
+
+    def load_unpack(self, owner):
+        prepared = self.router.prepared
+        size = prepared.transit_entries[owner][1][1]
+        if ('unpack', owner) not in prepared.transit_cache and size <= self.router.page_budget:
+            self._make_room(size)
+        unpack = prepared.load_unpack(owner, self.available_for_prepared(), pinned=self.pages)
+        self.record_peak()
+        return unpack
+
+    def _make_room(self, needed):
+        prepared = self.router.prepared
+        budget = self.router.page_budget
+        while self._retained_prepared() + needed > budget:
+            target = max(0, budget - self._query_extra_bytes() - needed)
+            before = prepared.total_resident
+            prepared.trim(target, pinned=self.pages)
+            if self._retained_prepared() + needed <= budget:
+                break
+            if self.pages:
+                _, evicted = self.pages.popitem(last=False)
+                self.resident -= evicted.weights_nbytes
+            elif prepared.total_resident == before:
+                break
+
     def page(self, owner):
         router = self.router
         if owner in self.pages:
             self.pages.move_to_end(owner)
             return self.pages[owner]
         router.page_misses += 1
-        if self.stream is not None:
-            columns = router.prepared.load(self.stream, owner, router.page_budget - self.resident)
-            router.peak_page_bytes = max(router.peak_page_bytes, self.resident + router.prepared.resident)
-            tile, times, weights = router.prepared.reweight(owner, columns, self.departure, self.traffic)
-            entry = _TurnPage(tile, weights, times)
-        else:
-            with router.cache.acquire(owner) as tile:
-                entry = _TurnPage(tile, tile.derive(router.params, self.departure, self.traffic)['arc_w'])
+        if router.prepared is not None:
+            prepared = router.prepared
+            page_size = prepared.pages[owner][1]
+            if owner not in prepared.decoded and page_size <= router.page_budget:
+                self._make_room(page_size)
+            columns = prepared.load(self.stream, owner, self.available_for_prepared(), pinned=self.pages)
+            self.record_peak()
+            use_native_reweight = hasattr(router.library, 'opennav_tiles_reweight_v1')
+            tile, times, weights = prepared.reweight(
+                owner, columns, self.departure, self.traffic,
+                library=router.library if use_native_reweight else None,
+            )
+            entry = _TurnPage(tile, weights, times, copy_columns=False, validated=use_native_reweight)
+            min_needed = entry.weights_nbytes + (0 if owner in prepared.decoded else page_size)
+            if min_needed <= router.page_budget:
+                self._make_room(min_needed)
+                min_needed = entry.weights_nbytes + (0 if owner in prepared.decoded else page_size)
+                if self._retained_prepared() + min_needed <= router.page_budget:
+                    self.pages[owner] = entry
+                    self.resident += entry.weights_nbytes
+                    self.record_peak()
+            return entry
+        with router.cache.acquire(owner) as tile:
+            entry = _TurnPage(tile, tile.derive(router.params, self.departure, self.traffic)['arc_w'])
         while self.pages and self.resident + entry.nbytes > router.page_budget:
             self.resident -= self.pages.popitem(last=False)[1].nbytes
         if entry.nbytes <= router.page_budget:
             self.pages[owner] = entry
             self.resident += entry.nbytes
-            if router.prepared:
-                router.prepared.trim(router.page_budget - self.resident)
-            retained = self.resident + (router.prepared.resident if router.prepared else 0)
-            router.peak_page_bytes = max(router.peak_page_bytes, retained)
+            self.record_peak()
         return entry
 
     @contextmanager
     def details(self, owner):
-        if self.stream is not None:
+        if self.router.prepared is not None:
             entry = self.page(owner)
             yield entry.c, entry.c['edge_time'], entry.real_turns
         else:
@@ -165,7 +309,8 @@ class NativeTileRouter(TileRouter):
         if not (0 <= self.max_states <= NONE32 and store.n_tiles < NONE32 and self.cache.max_bytes >= 0):
             raise ValueError('invalid state limit, tile count or cache size')
         self.library = _library(library or tile_library_path())
-        self.prepared = QueryPages(store, pages, self.params, self.page_budget) if pages is not None else None
+        self.prepared = (QueryPages(store, pages, self.params, self.page_budget, library=self.library)
+                         if pages is not None else None)
         if self.prepared and self.prepared.snap_entries is not None and self.snap_mode == 'oracle':
             from .snap_pages import SnapPages
             self.snap_pages = SnapPages(pages, self.prepared.snap_entries, store.n_tiles, raw_bytes)
@@ -175,6 +320,8 @@ class NativeTileRouter(TileRouter):
             self.library.opennav_tiles_bounds_v1.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t,
                                                             ct.c_void_p, ct.c_size_t]
             self.library.opennav_tiles_bounds_v1.restype = ct.c_int32
+        self._use_v2 = bool(self.prepared is not None and hasattr(self.library, 'opennav_tiles_v2_begin_v1'))
+        self._unpack_buf = np.empty(1024, dtype=np.uint32)
         self.last_sweeps = self.last_expansions = 0
         self.peak_page_bytes = self.page_misses = 0
 
@@ -187,6 +334,25 @@ class NativeTileRouter(TileRouter):
             _check(self.library.opennav_tiles_step_v1(handle, ct.byref(entry.page), ct.byref(report)), self.max_states)
             self.last_sweeps += 1
             del entry
+        return len(touched)
+
+    def _run_v2(self, handle, report, cache, alpha, beta, touched):
+        prepared = self.prepared
+        lib = self.library
+        while report.next != NONE32:
+            owner = report.next
+            touched.add(owner)
+            if prepared.has_transit(owner):
+                core = cache.load_core(owner)
+                _check(lib.opennav_tiles_v2_step_core_v1(
+                    handle, ct.byref(core.page), alpha, beta, ct.byref(report)), self.max_states)
+                del core
+            else:
+                entry = cache.page(owner)
+                _check(lib.opennav_tiles_v2_step_full_v1(
+                    handle, ct.byref(entry.page), ct.byref(report)), self.max_states)
+                del entry
+            self.last_sweeps += 1
         return len(touched)
 
     def _endpoints(self, snap, cache):
@@ -212,8 +378,154 @@ class NativeTileRouter(TileRouter):
         self.last_sweeps = self.last_expansions = 0
         if traffic and departure is None:
             departure = datetime.now()
-        with (self.prepared.path.open('rb') if self.prepared else nullcontext()) as stream:
-            return self._search(src, dst, _QueryCache(self, stream, departure, traffic))
+        cache = _QueryCache(self, None, departure, traffic)
+        if self._use_v2:
+            return self._search_v2(src, dst, cache)
+        return self._search(src, dst, cache)
+
+    def _search_v2(self, src, dst, cache):
+        starts = self._endpoints(src, cache)
+        targets = self._endpoints(dst, cache)
+        prepared = self.prepared
+        lib = self.library
+        _, _, alpha, beta, has_traffic = prepared.peak_scalars(cache.departure, cache.traffic)
+        handle, report = ct.c_void_p(), _ReportV2()
+        bounds_ptr = prepared.bounds_handle if prepared.bounds_handle is not None else None
+        touched = set()
+        try:
+            _check(lib.opennav_tiles_v2_begin_v1(
+                self.store.n_tiles, self.max_states, starts, len(starts), targets, len(targets),
+                bounds_ptr, ct.byref(handle)), self.max_states)
+            goal_tiles = []
+            seen_goal = set()
+            for point in targets:
+                if point.tile not in seen_goal:
+                    seen_goal.add(point.tile)
+                    goal_tiles.append(point.tile)
+            for owner in goal_tiles:
+                entry = cache.page(owner)
+                _check(lib.opennav_tiles_v2_add_goal_v1(handle, ct.byref(entry.page)), self.max_states)
+                del entry
+            if bounds_ptr is not None:
+                _check(lib.opennav_tiles_v2_solve_bounds_v1(handle), self.max_states)
+            start_tiles = []
+            seen_start = set()
+            for point in starts:
+                if point.tile not in seen_start:
+                    seen_start.add(point.tile)
+                    start_tiles.append(point.tile)
+            for owner in start_tiles:
+                entry = cache.page(owner)
+                _check(lib.opennav_tiles_v2_add_start_v1(handle, ct.byref(entry.page)), self.max_states)
+                del entry
+            _check(lib.opennav_tiles_v2_report_v1(handle, ct.byref(report)), self.max_states)
+            if report.next != NONE32:
+                touched.update(start_tiles)
+                touched.update(goal_tiles)
+                self._run_v2(handle, report, cache, alpha, beta, touched)
+            elif report.length > 1:
+                touched.update(start_tiles)
+                touched.update(goal_tiles)
+            self.last_expansions = report.expansions
+            steps = [(s.tile, s.local, s.slot, s.kind) for s in report.path[:report.length]]
+            cost = report.cost
+            states = report.states
+        finally:
+            if handle.value:
+                lib.opennav_tiles_v2_free_v1(handle)
+        start = next(point.fraction for point in starts if steps[0][:2] == (point.tile, point.local))
+        end = next(point.fraction for point in targets if steps[-1][:2] == (point.tile, point.local))
+        refs, distance, duration = self._unpack_v2(steps, start, end, cache, alpha, beta, has_traffic)
+        return TileRoute(distance, duration, cost, refs, start, end, len(touched), states)
+
+    def _unpack_v2(self, steps, start, end, cache, alpha, beta, has_traffic):
+        lib = self.library
+        has_native_unpack = hasattr(lib, 'opennav_tiles_unpack_core_v1')
+        refs = []
+        len_chunks = []
+        time_chunks = []
+        turn_chunks = []
+        prev_slot = NONE32
+        unpack_local_cache = {}
+
+        for index, (owner, local, slot, kind) in enumerate(steps):
+            if kind == 0:
+                entry = cache.page(owner)
+                cols = entry.c
+                refs.append(EdgeRef(owner, int(local), int(cols['edge_key'][local])))
+                len_chunks.append(np.array((cols['length_m'][local],), dtype=np.float64))
+                time_chunks.append(np.array((cols['edge_time'][local],), dtype=np.float64))
+                turn_chunks.append(np.array((0.0 if index == 0 else entry.real_turn_one(prev_slot, local),),
+                                            dtype=np.float64))
+                prev_slot = slot
+            else:
+                ucols = unpack_local_cache.get(owner)
+                if ucols is None:
+                    ucols = cache.load_unpack(owner)
+                    unpack_local_cache[owner] = ucols
+                root_tree = ucols['root_tree']
+                tree_left = ucols['tree_left']
+                tree_right = ucols['tree_right']
+                leaf_edge = ucols['leaf_edge']
+                leaf_eta_id = ucols['leaf_eta_id']
+                eta = ucols['eta']
+                t_local = ucols['t_local']
+                t_key = ucols['t_key']
+                t_length = ucols['t_length']
+                t_free = ucols['t_free']
+                t_u = ucols['t_u']
+                t_krad = ucols['t_krad']
+
+                root = int(root_tree[local])
+                if has_native_unpack:
+                    tw = tree_left.dtype.itemsize
+                    nt = len(tree_left)
+                    nl = len(leaf_edge)
+                    while True:
+                        buf = self._unpack_buf
+                        n = lib.opennav_tiles_unpack_core_v1(
+                            root, tree_left.ctypes.data, tree_right.ctypes.data,
+                            nt, tw, nl, buf.ctypes.data, len(buf),
+                        )
+                        if n == -4:
+                            self._unpack_buf = np.empty(len(buf) * 2, dtype=np.uint32)
+                            continue
+                        if n < 0:
+                            raise TileIntegrityError(f'invalid transit unpack tree (status {n})')
+                        leaves = buf[:n]
+                        break
+                else:
+                    sentinel = 65535 if tree_left.dtype == np.uint16 else NONE32
+                    out = []
+                    stack = [root]
+                    while stack:
+                        tid = stack.pop()
+                        left = int(tree_left[tid])
+                        right = int(tree_right[tid])
+                        if left == sentinel:
+                            out.append(right)
+                        else:
+                            stack.append(right)
+                            stack.append(left)
+                    leaves = np.asarray(out, dtype=np.uint32)
+
+                te = leaf_edge[leaves]
+                refs.extend(EdgeRef(owner, l, k) for l, k in zip(t_local[te].tolist(), t_key[te].tolist()))
+                len_chunks.append(t_length[te])
+                if has_traffic:
+                    f = np.clip(1.0 + t_u[te] * (alpha + t_krad[te] * beta), 0.8, 4.0)
+                    time_chunks.append(t_free[te] * f)
+                else:
+                    time_chunks.append(t_free[te])
+                turn_chunks.append(eta[leaf_eta_id[leaves]])
+                prev_slot = slot
+
+        count = len(refs)
+        fractions = traversed_fractions(count, start, end)
+        arr_len = np.concatenate(len_chunks) * fractions
+        arr_time = np.concatenate(time_chunks) * fractions
+        arr_turn = np.concatenate(turn_chunks)
+        return refs, float(arr_len.sum()), float((arr_time + arr_turn).sum())
 
     def _search(self, src, dst, cache):
         starts = self._endpoints(src, cache)
@@ -259,7 +571,7 @@ class NativeTileRouter(TileRouter):
                 skip = int(positions[0] == 0)
                 entering = positions[skip:]
                 if entering:
-                    incoming = np.array([steps[index-1][2] for index in entering])
+                    incoming = np.array([steps[index - 1][2] for index in entering])
                     turns[entering] = real_turns(incoming, local[skip:])
             del columns, edge_time, real_turns
         return refs, float(lengths.sum()), float((times + turns).sum())

@@ -1,5 +1,9 @@
 # native/: turn-aware hierarchical shortcuts (prototype for #58)
 
+> **Using this crate from other code or the command line?** See [api.md](api.md): the stable
+> `opennav_shortcuts::api` module and the offline `opennav-shortcuts` CLI (#74). Everything below
+> documents the #58 prototype internals.
+
 A small, **dependency-free** (std only) Rust prototype of the shortcut layer in
 [`docs/national-tiles.md`](../docs/national-tiles.md) section 7, checked against the Python oracle
 from #55 (`opennav.engine.summary.route_summary`). The shortcut prototype is isolated from the

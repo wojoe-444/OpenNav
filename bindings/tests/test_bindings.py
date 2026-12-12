@@ -2,7 +2,8 @@
 Python oracle's answers stored in native/fixtures/ and, when the engine's dependencies are
 importable, against fixtures regenerated live from `opennav.engine` in this very process.
 
-Build first (see bindings/README.md); every test skips cleanly if `opennav_native` is not installed.
+Runs through `opennav.accel`, i.e. the extension bundled in the installed `opennav` (or a standalone
+`opennav_native` developer build). Every test skips cleanly if neither is installed.
 """
 from __future__ import annotations
 
@@ -15,7 +16,11 @@ from pathlib import Path
 
 import pytest
 
-on = pytest.importorskip("opennav_native")
+# The bundled opennav._native, else a standalone opennav_native developer build.
+from opennav import accel as on
+
+if not on.available():
+    pytest.skip("no OpenNav Rust extension installed (see bindings/README.md)", allow_module_level=True)
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "native" / "fixtures"

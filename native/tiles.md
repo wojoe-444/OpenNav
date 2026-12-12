@@ -139,6 +139,40 @@ from the original graph with `write_snap_order(graph, root)`; the rank LRU is a
 separate 4 MB maximum. Without ranks, ties use deterministic edge-key order. The
 existing radius limit and potential ambiguity at a tied 64th vertex still apply.
 
+### Optional exact affine transit cores (`transit.bin`)
+
+Use `prepare_pages(store, directory, fine_bounds=True, snap_index=True, transit_core=True)`
+to add `transit.bin`, a checked per-tile disk-backed hierarchy that stays **100% exact
+across arbitrary mixed departure minutes and `traffic=False`** without a resident monolith:
+
+* Because `CostModel.peak` depends only on `(weekday >= 5, hour, minute)` (plus `traffic=False`),
+  the traffic scalars $(\alpha, \beta) = (\text{am} + \text{pm}, \text{am} - \text{pm})$ take
+  at most 2,881 exact values. Preparation computes their exact 2D convex hull $H$ and streams
+  each prepared tile through Rust (`opennav_tiles_build_transit_v1`) to:
+  1. Compute exact per-edge $[f_{\min}, f_{\max}]$ and per-arc $[w_{\min}, w_{\max}]$ over $H$.
+  2. Prune every interior edge and arc that can never lie on any portal-to-portal shortest path
+     crossing the tile at any minute ($d_{\min}(g, e) + d_{\min}(e, x) > d_{\max}(g, x)$).
+  3. Verify every surviving transit edge and arc is strictly inside the `[0.8, 4.0]` traffic clip
+     and above the `1e-6` arc clamp across all of $H$; any tile with a clipped/clamped transit
+     edge safely falls back to its full page in `pages.bin`.
+  4. Contract low-fill interior transit nodes into exact affine shortcuts
+     $w(\alpha, \beta) = c_0 + c_\alpha \alpha + c_\beta \beta$ (pruning only strictly dominated
+     parallel arcs over $H$) while recording a compact binary contraction tree for exact unpacking.
+* Each contracted tile writes two individually SHA-256-checked chunks to `transit.bin`: a small
+  search-only core chunk (`arc_off`, `arc_out`, `c0/ca/cb`, exits) and a compact `uint16`-indexed
+  unpack chunk (`root_tree`, `tree_left/right`, leaf edge/ETA ids, transit edge metadata). Both
+  share the bounded `page_budget` LRU alongside `pages.bin` (`peak_page_bytes <= page_budget`,
+  including `cache_bytes=0`).
+* At query time, the v2 Rust kernel (`opennav_tiles_v2_*`) runs one local reverse Dijkstra on
+  each target tile (reweighted in Rust with zero column copies), solves the `bounds.bin` reverse
+  overlay in Rust (`BoundsGraph`), runs one local forward Dijkstra on each origin tile (preserving
+  the start-copy trick for same-edge return loops), and sweeps intermediate tiles using only their
+  immutable search cores (evaluating $c_0 + \alpha c_\alpha + \beta c_\beta$ inline with zero
+  per-query reweighting). Winning intermediate shortcuts are unpacked directly from their unpack
+  chunks via `opennav_tiles_unpack_core_v1` without loading full intermediate tiles. Existing
+  sidecars without `transit.bin` remain compatible and still use native reweighting, Rust bounds
+  and endpoint sweeps.
+
 ## Offline Atlanta smoke measurement
 
 Use a new scratch directory and an existing local Atlanta `graph.pkl`. Run each line in
@@ -186,6 +220,70 @@ foreach ($budget in 32000000,192000000) {
 outcome, not a dropped sample. Its latency percentiles are per pair; mismatch IDs are
 zero-based endpoint positions. Route throughput includes both snaps and path unpacking
 but not `load_s` (router setup, excluding interpreter launch and common imports).
+
+### Exact affine transit cores + v2 native kernel (Atlanta seed 52)
+
+Reproduce the ordered seed-52 before/after comparison (12-trip smoke and 26-trip routable prefix;
+row 26 in seed 52 is genuinely unreachable in both the Python oracle and native router):
+
+```powershell
+$env:PATH = "$HOME\.cargo\bin;$env:PATH"
+cargo build --offline --release --lib --manifest-path native/Cargo.toml --target-dir native/target/tile-sweep
+$env:OPENNAV_TILE_LIBRARY = 'native/target/tile-sweep/release/opennav_shortcuts.dll'
+$pkg = 'native/target/tile-sweep/ordered'
+$base = 'native/target/tile-sweep/base'
+$transit = 'native/target/tile-sweep/transit'
+python -m benchmarks.native_tiles_atlanta build $pkg --seed 52 --rows 60
+python -m benchmarks.native_tiles_atlanta oracle $pkg --limit 26
+python -m benchmarks.native_tiles_atlanta prepare $pkg --pages $base --fine-bounds --snap-index
+python -m benchmarks.native_tiles_atlanta prepare $pkg --pages $transit --fine-bounds --snap-index --transit-core
+foreach ($limit in 12,26) {
+    foreach ($budget in 32000000,192000000) {
+        python -m benchmarks.native_tiles_atlanta native $pkg --pages $base --cache-bytes $budget --limit $limit
+        python -m benchmarks.native_tiles_atlanta native $pkg --pages $transit --cache-bytes $budget --limit $limit
+    }
+}
+```
+
+Windows offline release build, seed 52 (distinct minutes starting 08:15, ordered snaps, fine
+bounds, spatial snap blocks), single-process runs pinned to 2 CPUs. After numbers are column
+medians over three interleaved fresh processes per configuration; Before (`87352f0`) was measured
+on the same host and package (`bench-pkg`, 1 profiled run per budget). Decimal MB; peak is Windows
+peak working set (non-qualifying; no national capacity claim from Windows).
+
+#### 12 trips (seed 52, 08:15–08:26, including trips 1 and 11)
+
+| Budget / configuration | Startup s | Query wall / CPU s | Snap s | Valid routes/h (incl. snaps) | p50 / p95 ms | Peak RSS MB | Expansions | Logical reads MB (page + transit + snap) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 MB / `87352f0` before | 1.75 | 1.084 / 0.953 | 0.164 | 39,862 | 81.2 / 143.2 | 124.9 | 1,807,034 | 129.40 (126.57 + 0 + 2.83) |
+| 32 MB / v2 no transit | 1.24 | 0.861 / 0.844 | 0.095 | 50,161 | 62.6 / 127.2 | 132.2 | 1,915,317 | 125.78 (122.95 + 0 + 2.83) |
+| **32 MB / v2 + transit core** | **1.28** | **0.332 / 0.312** | **0.102** | **129,954** | **25.6 / 35.0** | **121.4** | **285,165** | **44.80 (26.83 + 15.14 + 2.83)** |
+| 192 MB / `87352f0` before | 1.47 | 0.842 / 0.813 | 0.132 | 51,302 | 64.3 / 110.8 | 170.7 | 1,807,034 | 56.39 (53.56 + 0 + 2.83) |
+| 192 MB / v2 no transit | 1.30 | 0.737 / 0.719 | 0.097 | 58,655 | 53.4 / 99.7 | 167.7 | 1,915,317 | 56.39 (53.56 + 0 + 2.83) |
+| **192 MB / v2 + transit core** | **1.16** | **0.276 / 0.281** | **0.082** | **156,791** | **21.8 / 29.6** | **133.2** | **285,165** | **36.26 (18.30 + 15.14 + 2.83)** |
+
+#### 26 consecutive routable trips (seed 52, 08:15–08:40)
+
+| Budget / configuration | Startup s | Query wall / CPU s | Snap s | Valid routes/h (incl. snaps) | p50 / p95 ms | Peak RSS MB | Expansions | Logical reads MB (page + transit + snap) | Evictions (page + transit) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 MB / v2 no transit | 1.15 | 2.380 / 2.297 | 0.171 | 39,329 | 63.0 / 252.7 | 151.0 | 4,835,160 | 505.35 (499.57 + 0 + 5.79) | 395 + 0 |
+| **32 MB / v2 + transit core** | **1.19** | **0.581 / 0.547** | **0.161** | **161,179** | **21.6 / 30.0** | **127.8** | **742,549** | **89.94 (59.78 + 24.37 + 5.79)** | **47 + 25** |
+| 192 MB / v2 no transit | 1.13 | 1.548 / 1.531 | 0.165 | 60,451 | 50.7 / 127.2 | 212.3 | 4,835,160 | 78.90 (73.11 + 0 + 5.79) | 0 + 0 |
+| **192 MB / v2 + transit core** | **1.12** | **0.547 / 0.547** | **0.159** | **171,100** | **21.1 / 30.2** | **169.6** | **742,549** | **69.73 (41.46 + 22.48 + 5.79)** | **0 + 0** |
+
+* **Exact parity**: 0 endpoint, route, replay-input, or matched-snap mismatches across all 12-trip
+  and 26-trip runs at both budgets (including trips 1 and 11). Extended verification across all 60
+  seed-52 trips matched the monolithic Python oracle on 59/59 routable trips and 1/1 unreachable
+  trip (row 26) at both 32 MB and 192 MB, and 800/800 independent endpoints (including 2 no-road
+  outcomes) matched exactly.
+* **Storage and preparation tradeoff**: All 64/64 Atlanta tiles built exact affine transit cores.
+  Offline sidecar size grew from 302.63 MB to 328.21 MB (+25.58 MB / +8.5%: 6.78 MB search cores
+  plus 18.78 MB compact unpack chunks). One-time offline preparation grew from 33.37 s wall
+  (23.17 CPU s, 113.6 MB peak) to 87.51 s wall (85.89 CPU s, 185.0 MB peak), streaming one tile
+  at a time.
+* **Bounded eviction**: At 32 MB on 26 trips, `peak_page_bytes` stayed at 22.06 MB within the
+  22.07 MB page budget while actively evicting 47 decoded full pages and 25 transit chunks, cutting
+  logical disk reads by 5.6x (505.35 → 89.94 MB) and p95 latency by 8.4x (252.7 → 30.0 ms).
 
 ### Ordered Atlanta results with spatial blocks
 

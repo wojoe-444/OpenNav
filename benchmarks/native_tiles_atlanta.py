@@ -39,14 +39,25 @@ def profile_native(router):
 
         setattr(obj, name, timed)
 
-    for method in ('snap', '_endpoints', '_unpack', '_run', 'search'):
-        time_call(router, method, method.strip('_'))
+    for method in ('snap', '_endpoints', '_unpack', '_unpack_v2', '_run', '_run_v2', 'search'):
+        if hasattr(router, method):
+            time_call(router, method, method.strip('_'))
     time_call(router.store, 'load', 'raw_load')
     if router.prepared:
-        for method in ('load', 'reweight', 'bounds'):
-            time_call(router.prepared, method, 'page_' + method)
+        for method in ('load', 'reweight', 'bounds', 'load_core', 'load_unpack'):
+            if hasattr(router.prepared, method):
+                time_call(router.prepared, method, 'page_' + method)
     time_call(LoadedTile, 'derive', 'derive')
     time_call(router.library, 'opennav_tiles_step_v1', 'rust_sweep')
+    for fn, label in (
+        ('opennav_tiles_v2_add_goal_v1', 'rust_goal'),
+        ('opennav_tiles_v2_solve_bounds_v1', 'rust_bounds'),
+        ('opennav_tiles_v2_add_start_v1', 'rust_start'),
+        ('opennav_tiles_v2_step_core_v1', 'rust_core_sweep'),
+        ('opennav_tiles_v2_step_full_v1', 'rust_full_sweep'),
+    ):
+        if hasattr(router.library, fn):
+            time_call(router.library, fn, label)
     return seconds
 
 
@@ -84,7 +95,8 @@ def prepare(args, process):
     loaded = perf_counter()
     loaded_rss = process.memory_info().rss
     cpu = process_time()
-    stats = prepare_pages(store, args.pages, fine_bounds=args.fine_bounds, snap_index=args.snap_index)
+    stats = prepare_pages(store, args.pages, fine_bounds=args.fine_bounds, snap_index=args.snap_index,
+                          transit_core=args.transit_core, library=args.library)
     return dict(load_s=loaded-start, loaded_rss=loaded_rss, prepare_s=perf_counter()-loaded,
                 cpu_s=process_time()-cpu, reads=store.n_tiles, bytes_read=sum(t['bytes'] for t in store.tiles),
                 sidecar_bytes=sum(file.stat().st_size for file in args.pages.iterdir()), **stats, **peak(process))
@@ -230,6 +242,15 @@ def run(args, process):
                   bound_bytes=router.prepared.bound_bytes if router.prepared else 0,
                   peak_page_bytes=router.peak_page_bytes, page_misses=router.page_misses,
                   tile_sweeps=sweeps, touched=touched, states=states, expansions=expansions, snap_ties=ties)
+    if router.prepared and router.prepared.transit_entries is not None:
+        report.update(transit_core_loaded=True,
+                      transit_reads=router.prepared.transit_reads,
+                      transit_bytes_read=router.prepared.transit_bytes_read,
+                      transit_hits=router.prepared.transit_hits,
+                      transit_evictions=router.prepared.transit_evictions,
+                      transit_resident=router.prepared.transit_resident)
+    else:
+        report.update(transit_core_loaded=False)
     blocks = router.snap_pages
     report.update(snap_index_loaded=blocks is not None)
     if blocks is not None:
@@ -283,6 +304,7 @@ def main():
     parser.add_argument('--pages', type=Path, help='new directory for prepare; existing directory for native')
     parser.add_argument('--fine-bounds', action='store_true', help='prepare: use 0.005-degree entrance cells')
     parser.add_argument('--snap-index', action='store_true', help='prepare: include checked spatial snap blocks')
+    parser.add_argument('--transit-core', action='store_true', help='prepare: include exact affine transit cores')
     parser.add_argument('--profile', action='store_true', help='native: record exclusive wall times')
     parser.add_argument('--snap-only', action='store_true', help='oracle/native: compare just endpoints, including failures')
     parser.add_argument('--limit', type=int, help='time a prefix of the saved trips')

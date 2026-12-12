@@ -85,6 +85,19 @@ impl<'a> Router<'a> {
         }
     }
 
+    /// For an overlay the caller built from exactly these `weights` and already checked (no key
+    /// mismatch, no stale tile): skips re-hashing every tile on each construction.
+    pub(crate) fn prevalidated(topo: &'a Topology, weights: &'a Weights, overlay: &'a Overlay) -> Router<'a> {
+        Router {
+            topo,
+            weights,
+            overlay: Some(overlay),
+            state: State::Usable {
+                usable: vec![true; overlay.tiles.len()],
+            },
+        }
+    }
+
     /// Why shortcuts are not used at all (`None` = usable, possibly with some stale tiles).
     pub fn rejected(&self) -> Option<Fallback> {
         match &self.state {
