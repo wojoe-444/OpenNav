@@ -3,20 +3,47 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import nullcontext
+import ctypes as ct
 from dataclasses import asdict
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
+import weakref
 
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
-from ..engine.profile import CostModel, Params
+from ..engine.profile import CostModel, Params, _vec
 from .build import manifest_hash
 from .format import decode_tile, encode_tile
 from .keys import NONE32, TileIntegrityError, TileMismatchError, sha256_bytes
 from .snap_pages import write_snap_pages
+
+
+class _CorePage(ct.Structure):
+    _fields_ = [('tile', ct.c_uint32), ('orig_edges', ct.c_uint32), ('core_edges', ct.c_uint32),
+                ('ghosts', ct.c_uint32), ('core_arcs', ct.c_uint32), ('offsets', ct.c_void_p),
+                ('outgoing', ct.c_void_p), ('c0', ct.c_void_p), ('ca', ct.c_void_p), ('cb', ct.c_void_p),
+                ('heads', ct.c_void_p), ('slots_at_head', ct.c_void_p)]
+
+
+class _TransitBuildView(ct.Structure):
+    _fields_ = [('ok', ct.c_int32), ('core_edges', ct.c_uint32), ('ghosts', ct.c_uint32),
+                ('core_arcs', ct.c_size_t), ('n_tree', ct.c_size_t), ('n_leaf', ct.c_size_t),
+                ('n_tedges', ct.c_size_t), ('arc_off', ct.c_void_p), ('arc_out', ct.c_void_p),
+                ('c0', ct.c_void_p), ('ca', ct.c_void_p), ('cb', ct.c_void_p), ('dst_tile', ct.c_void_p),
+                ('dst_slot', ct.c_void_p), ('orig_local', ct.c_void_p), ('root_tree', ct.c_void_p),
+                ('tree_left', ct.c_void_p), ('tree_right', ct.c_void_p), ('leaf_edge', ct.c_void_p),
+                ('leaf_eta_id', ct.c_void_p), ('t_local', ct.c_void_p)]
+
+
+def _copy_view(ptr, count, dtype):
+    if not count:
+        return np.zeros(0, dtype=dtype)
+    ctype = np.ctypeslib.as_ctypes_type(dtype)
+    return np.ctypeslib.as_array(ct.cast(ptr, ct.POINTER(ctype)), shape=(count,)).copy()
 
 
 def _groups(tile, fine):
@@ -36,6 +63,33 @@ def _floor(columns, params):
                    and (np.abs(columns['inbound']) <= 1).all())
     times = np.where(free < 0, 4 * free, free if nonnegative else 0.8 * free)
     return np.maximum(columns['route'][columns['route_id']] + times[columns['arc_out']], 1e-6)
+
+
+def _traffic_hull(params):
+    """Exact 2D convex hull of all 2,881 possible (am+pm, am-pm) traffic points for `params`."""
+    h = np.arange(1440, dtype=np.float64) / 60.0
+    am_w = params.am_amplitude * np.exp(-0.5 * ((h - params.am_peak_hour) / params.peak_width_h) ** 2) + params.offpeak_level
+    pm_w = params.pm_amplitude * np.exp(-0.5 * ((h - params.pm_peak_hour) / params.peak_width_h) ** 2)
+    ams = np.concatenate(([0.0], am_w, params.weekend_scale * am_w))
+    pms = np.concatenate(([0.0], pm_w, params.weekend_scale * pm_w))
+    pts = np.unique(np.column_stack((ams + pms, ams - pms)), axis=0)
+    if len(pts) <= 2:
+        return np.ascontiguousarray(pts, dtype=np.float64)
+    pts = pts[np.lexsort((pts[:, 1], pts[:, 0]))]
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower, upper = [], []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    for p in pts[::-1]:
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return np.ascontiguousarray(np.array(lower[:-1] + upper[:-1], dtype=np.float64))
 
 
 def _overlay(store, groups, directory, params, pages, stats):
@@ -84,6 +138,119 @@ def _overlay(store, groups, directory, params, pages, stats):
                                 data=reverse.data, indices=reverse.indices, indptr=reverse.indptr))
 
 
+def _build_transit_cores(store, directory, params, pages, stats, library=None):
+    """Build exact traffic-invariant affine transit cores (search chunk + unpack chunk) per tile."""
+    from .native import tile_library_path
+
+    lib = ct.PyDLL(str(library or tile_library_path()))
+    lib.opennav_tiles_build_transit_v1.argtypes = [
+        ct.c_uint32, ct.c_size_t, ct.c_size_t, ct.c_size_t,
+        ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p,
+        ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p,
+        ct.c_void_p, ct.c_size_t,
+        ct.POINTER(ct.c_void_p), ct.POINTER(_TransitBuildView),
+    ]
+    lib.opennav_tiles_build_transit_v1.restype = ct.c_int32
+    lib.opennav_tiles_transit_result_free_v1.argtypes = [ct.c_void_p]
+    lib.opennav_tiles_transit_result_free_v1.restype = None
+
+    hull = _traffic_hull(params)
+    cw_vec = _vec(params.class_weight)
+    entries = []
+    core_bytes = unpack_bytes = built_tiles = 0
+
+    with (directory / 'pages.bin').open('rb') as stream, (directory / 'transit.bin').open('xb') as out:
+        for owner in range(store.n_tiles):
+            columns = _columns(stream, owner, pages)
+            stats['page_reads'] += 1
+            stats['page_bytes_read'] += pages[owner][1]
+            counts = store.tiles[owner]
+            edges, ghosts, arcs = counts['edges'], counts['ghosts'], counts['arcs']
+
+            u_coeff = np.ascontiguousarray(cw_vec[columns['cls']] * columns['urban'], dtype=np.float64)
+            k_rad = np.ascontiguousarray(
+                params.dir_weight * columns['inbound'] * np.exp(-columns['dist_core_km'] / params.core_falloff_km),
+                dtype=np.float64,
+            )
+            route_turn = np.ascontiguousarray(columns['route'][columns['route_id']], dtype=np.float64)
+            eta_id_u16 = np.ascontiguousarray(columns['eta_id'], dtype=np.uint16)
+
+            handle = ct.c_void_p()
+            view = _TransitBuildView()
+            try:
+                rc = lib.opennav_tiles_build_transit_v1(
+                    owner, edges, ghosts, arcs,
+                    columns['arc_off'].ctypes.data, columns['arc_out'].ctypes.data,
+                    columns['dst_tile'].ctypes.data, columns['dst_slot'].ctypes.data,
+                    columns['free'].ctypes.data, u_coeff.ctypes.data, k_rad.ctypes.data,
+                    route_turn.ctypes.data, eta_id_u16.ctypes.data,
+                    hull.ctypes.data, len(hull),
+                    ct.byref(handle), ct.byref(view),
+                )
+                if rc != 0:
+                    raise TileIntegrityError(f'transit core build failed on tile {owner} (status {rc})')
+                if not view.ok:
+                    entries.append(None)
+                    continue
+                core_cols = dict(
+                    arc_off=_copy_view(view.arc_off, view.core_edges + view.ghosts + 1, np.int64),
+                    arc_out=_copy_view(view.arc_out, view.core_arcs, np.uint32),
+                    c0=_copy_view(view.c0, view.core_arcs, np.float64),
+                    ca=_copy_view(view.ca, view.core_arcs, np.float64),
+                    cb=_copy_view(view.cb, view.core_arcs, np.float64),
+                    dst_tile=_copy_view(view.dst_tile, view.core_edges, np.uint32),
+                    dst_slot=_copy_view(view.dst_slot, view.core_edges, np.uint32),
+                    orig_local=_copy_view(view.orig_local, view.core_edges, np.uint32),
+                )
+                t_local = _copy_view(view.t_local, view.n_tedges, np.uint32)
+                root_tree = _copy_view(view.root_tree, view.core_arcs, np.uint32)
+                tree_left = _copy_view(view.tree_left, view.n_tree, np.uint32)
+                tree_right = _copy_view(view.tree_right, view.n_tree, np.uint32)
+                leaf_edge = _copy_view(view.leaf_edge, view.n_leaf, np.uint32)
+                if max(view.n_tree, view.n_leaf, view.n_tedges) < 65535:
+                    root_tree = root_tree.astype(np.uint16)
+                    tree_left = np.where(tree_left == NONE32, 65535, tree_left).astype(np.uint16)
+                    tree_right = tree_right.astype(np.uint16)
+                    leaf_edge = leaf_edge.astype(np.uint16)
+                unpack_cols = dict(
+                    root_tree=root_tree,
+                    tree_left=tree_left,
+                    tree_right=tree_right,
+                    leaf_edge=leaf_edge,
+                    leaf_eta_id=_copy_view(view.leaf_eta_id, view.n_leaf, np.uint16),
+                    eta=np.ascontiguousarray(columns['eta'], dtype=np.float64),
+                    t_local=t_local,
+                    t_key=np.ascontiguousarray(columns['edge_key'][t_local], dtype=np.uint64),
+                    t_length=np.ascontiguousarray(columns['length_m'][t_local], dtype=np.float64),
+                    t_free=np.ascontiguousarray(columns['free'][t_local], dtype=np.float64),
+                    t_u=np.ascontiguousarray(u_coeff[t_local], dtype=np.float64),
+                    t_krad=np.ascontiguousarray(k_rad[t_local], dtype=np.float64),
+                )
+            finally:
+                if handle.value:
+                    lib.opennav_tiles_transit_result_free_v1(handle)
+
+            core_blob = encode_tile(
+                dict(tile_id=owner, kind='core', orig_edges=edges, core_edges=int(view.core_edges), ghosts=ghosts),
+                core_cols,
+            )
+            core_entry = [out.tell(), len(core_blob), sha256_bytes(core_blob)]
+            out.write(core_blob)
+            unpack_blob = encode_tile(dict(tile_id=owner, kind='unpack'), unpack_cols)
+            unpack_entry = [out.tell(), len(unpack_blob), sha256_bytes(unpack_blob)]
+            out.write(unpack_blob)
+            entries.append([core_entry, unpack_entry])
+            core_bytes += len(core_blob)
+            unpack_bytes += len(unpack_blob)
+            built_tiles += 1
+            del columns, core_cols, unpack_cols, core_blob, unpack_blob
+
+    stats['transit_tiles'] = built_tiles
+    stats['transit_core_bytes'] = core_bytes
+    stats['transit_unpack_bytes'] = unpack_bytes
+    return entries
+
+
 def _identity(store, params):
     return dict(format='native-car-pages-v1', package=store.manifest['manifest_hash'], params=asdict(params))
 
@@ -115,7 +282,8 @@ def _encode(tile, params):
     return encode_tile(dict(tile_id=tile.id), columns)
 
 
-def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_index=False):
+def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_index=False,
+                  transit_core=False, library=None):
     """Write a new immutable sidecar directory, publishing its index last."""
     params = params or Params.load()
     store.check_params(params)
@@ -146,13 +314,43 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
         if overlay:
             (directory / 'bounds.bin').write_bytes(overlay)
             index['bounds'] = [len(overlay), sha256_bytes(overlay)]
+    if transit_core:
+        index['transit_core_v1'] = _build_transit_cores(store, directory, params, index['pages'], stats, library)
     index['manifest_hash'] = manifest_hash(index)
     (directory / 'index.json').write_text(json.dumps(index, sort_keys=True))
     return stats
 
 
+def _addr_opt(array, dtype, size):
+    if (array.dtype != dtype or array.shape != (size,) or not array.flags.c_contiguous
+            or not array.flags.aligned or not 0 <= size <= NONE32):
+        raise TileIntegrityError('invalid transit core column')
+    return array.ctypes.data if size else 0
+
+
+class _TransitCoreEntry:
+    __slots__ = ('columns', 'page', 'size')
+
+    def __init__(self, header, columns, size):
+        self.columns = columns
+        self.size = size
+        core_edges = int(header['core_edges'])
+        ghosts = int(header['ghosts'])
+        core_arcs = len(columns['arc_out'])
+        self.page = _CorePage(
+            int(header['tile_id']), int(header['orig_edges']), core_edges, ghosts, core_arcs,
+            _addr_opt(columns['arc_off'], np.int64, core_edges + ghosts + 1),
+            _addr_opt(columns['arc_out'], np.uint32, core_arcs),
+            _addr_opt(columns['c0'], np.float64, core_arcs),
+            _addr_opt(columns['ca'], np.float64, core_arcs),
+            _addr_opt(columns['cb'], np.float64, core_arcs),
+            _addr_opt(columns['dst_tile'], np.uint32, core_edges),
+            _addr_opt(columns['dst_slot'], np.uint32, core_edges),
+        )
+
+
 class QueryPages:
-    def __init__(self, store, directory, params, budget):
+    def __init__(self, store, directory, params, budget, library=None):
         self.directory = Path(directory)
         try:
             index = json.loads((self.directory / 'index.json').read_text())
@@ -162,17 +360,37 @@ class QueryPages:
                 raise TileMismatchError('rebuild native pages for this package and profile')
             self.pages = index['pages']
             self.snap_entries = index.get('snap_blocks_v1')
+            self.transit_entries = index.get('transit_core_v1')
             self.path = self.directory / 'pages.bin'
             if self.path.stat().st_size != sum(size for _, size, _ in self.pages):
                 raise TileIntegrityError('incorrect native page file size')
+            self.transit_path = self.directory / 'transit.bin' if self.transit_entries is not None else None
+            if self.transit_entries is not None:
+                if len(self.transit_entries) != store.n_tiles:
+                    raise TileIntegrityError('incorrect transit core entry count')
+                expected_size = sum(
+                    c[1] + u[1] for pair in self.transit_entries if pair is not None for c, u in (pair,)
+                )
+                if self.transit_path.stat().st_size != expected_size:
+                    raise TileIntegrityError('incorrect transit core file size')
         except (KeyError, ValueError, TypeError, OSError) as error:
             raise TileIntegrityError('cannot open native page index') from error
         self.params = params
         self.tiles = store.tiles
+        self._cw_vec = np.ascontiguousarray(_vec(params.class_weight), dtype=np.float64)
         self.reads = self.bytes_read = 0
         self.decoded = OrderedDict()
         self.resident = self.hits = self.evictions = 0
+        self.transit_cache = OrderedDict()
+        self.transit_resident = self.transit_reads = self.transit_bytes_read = 0
+        self.transit_hits = self.transit_evictions = 0
+        self._pages_stream = None
+        self._pages_fin = None
+        self._transit_stream = None
+        self._transit_fin = None
         self.bound_bytes = 0
+        self.bounds_handle = None
+        self._bounds_fin = None
         if 'bounds' in index and index['bounds'][0] <= budget:
             size, digest = index['bounds']
             with (self.directory / 'bounds.bin').open('rb') as stream:
@@ -191,6 +409,43 @@ class QueryPages:
             self.reverse = csr_matrix((columns['data'], columns['indices'], columns['indptr']),
                                       shape=(len(self.owners), len(self.owners)))
             self.bound_bytes = size
+            if library is not None and hasattr(library, 'opennav_tiles_bounds_graph_new_v1'):
+                handle = ct.c_void_p()
+                indptr = np.ascontiguousarray(columns['indptr'], dtype=np.int32)
+                indices = np.ascontiguousarray(columns['indices'], dtype=np.int32)
+                bdata = np.ascontiguousarray(columns['data'], dtype=np.float64)
+                lookup = np.ascontiguousarray(self.lookup, dtype=np.int32)
+                rc = library.opennav_tiles_bounds_graph_new_v1(
+                    len(self.owners), self.sizes.ctypes.data, len(expected),
+                    lookup.ctypes.data if len(lookup) else 0, len(lookup),
+                    indptr.ctypes.data, indices.ctypes.data if len(indices) else 0,
+                    bdata.ctypes.data if len(bdata) else 0, len(bdata), ct.byref(handle),
+                )
+                if rc != 0:
+                    raise TileIntegrityError('invalid native bounds graph')
+                self.bounds_handle = handle
+                self._bounds_fin = weakref.finalize(self, library.opennav_tiles_bounds_graph_free_v1, handle)
+
+    def _get_pages_stream(self):
+        if self._pages_stream is None or self._pages_stream.closed:
+            stream = self.path.open('rb', buffering=0)
+            self._pages_stream = stream
+            self._pages_fin = weakref.finalize(self, stream.close)
+        return self._pages_stream
+
+    def _get_transit_stream(self):
+        if self._transit_stream is None or self._transit_stream.closed:
+            stream = self.transit_path.open('rb', buffering=0)
+            self._transit_stream = stream
+            self._transit_fin = weakref.finalize(self, stream.close)
+        return self._transit_stream
+
+    @property
+    def total_resident(self):
+        return self.resident + self.transit_resident
+
+    def has_transit(self, owner):
+        return self.transit_entries is not None and self.transit_entries[owner] is not None
 
     def bounds(self, targets, cache):
         '''Price the last entry into a goal tile; earlier visits may exit again.'''
@@ -219,38 +474,119 @@ class QueryPages:
                                shape=(count + 1, count + 1))
         return dijkstra(augmented, indices=count)[self.lookup]
 
-    def trim(self, available):
-        while self.resident > available:
-            owner, _ = self.decoded.popitem(last=False)
-            self.resident -= self.pages[owner][1]
-            self.evictions += 1
+    def trim(self, available, pinned=()):
+        available = max(0, available)
+        while self.resident + self.transit_resident > available:
+            victim = next((o for o in self.decoded if o not in pinned), None)
+            if victim is not None:
+                self.decoded.pop(victim)
+                self.resident -= self.pages[victim][1]
+                self.evictions += 1
+            elif self.transit_cache:
+                _, (size, _) = self.transit_cache.popitem(last=False)
+                self.transit_resident -= size
+                self.transit_evictions += 1
+            else:
+                break
 
-    def load(self, stream, owner, available):
+    def load(self, stream, owner, available, pinned=()):
         if owner in self.decoded:
             self.decoded.move_to_end(owner)
             self.hits += 1
             return self.decoded[owner]
+        if stream is None:
+            stream = self._get_pages_stream()
         size = self.pages[owner][1]
         columns = _columns(stream, owner, self.pages)
         self.reads += 1
         self.bytes_read += size
         if size <= available:
-            self.trim(available - size)
-            self.decoded[owner] = columns
-            self.resident += size
+            self.trim(available - size, pinned=pinned)
+            if self.resident + self.transit_resident + size <= available:
+                self.decoded[owner] = columns
+                self.resident += size
         return columns
 
-    def reweight(self, owner, columns, departure, traffic):
-        shell = CostModel.__new__(CostModel)
-        shell.g = SimpleNamespace(cls=columns['cls'])
-        shell.p = self.params
-        shell._urban = columns['urban']
-        shell._geo_cache = columns['inbound'], columns['dist_core_km']
-        shell.free_time = columns['free']
-        times = shell.edge_times(departure, traffic)
-        weights = columns['route'][columns['route_id']] + times[columns['arc_out']]
-        np.maximum(weights, 1e-6, out=weights)
+    def _load_transit_chunk(self, owner, slot_idx, kind, available, pinned=()):
+        key = (kind, owner)
+        if key in self.transit_cache:
+            self.transit_cache.move_to_end(key)
+            self.transit_hits += 1
+            return self.transit_cache[key][1]
+        entry = self.transit_entries[owner][slot_idx]
+        offset, size, digest = entry
+        stream = self._get_transit_stream()
+        stream.seek(offset)
+        data = stream.read(size)
+        if len(data) != size or sha256_bytes(data) != digest:
+            raise TileIntegrityError(f'transit {kind} {owner}: SHA-256 does not match the index')
+        header, columns = decode_tile(data)
+        if header.get('tile_id') != owner or header.get('kind') != kind:
+            raise TileIntegrityError(f'incorrect transit {kind} header for tile {owner}')
+        self.transit_reads += 1
+        self.transit_bytes_read += size
+        obj = _TransitCoreEntry(header, columns, size) if kind == 'core' else columns
+        if size <= available:
+            self.trim(available - size, pinned=pinned)
+            if self.resident + self.transit_resident + size <= available:
+                self.transit_cache[key] = (size, obj)
+                self.transit_resident += size
+        return obj
+
+    def load_core(self, owner, available, pinned=()):
+        return self._load_transit_chunk(owner, 0, 'core', available, pinned=pinned)
+
+    def load_unpack(self, owner, available, pinned=()):
+        return self._load_transit_chunk(owner, 1, 'unpack', available, pinned=pinned)
+
+    def peak_scalars(self, departure, traffic):
+        if not traffic:
+            return 0.0, 0.0, 0.0, 0.0, 0
+        p = self.params
+        h = departure.hour + departure.minute / 60.0
+        am = p.am_amplitude * math.exp(-0.5 * ((h - p.am_peak_hour) / p.peak_width_h) ** 2)
+        pm = p.pm_amplitude * math.exp(-0.5 * ((h - p.pm_peak_hour) / p.peak_width_h) ** 2)
+        scale = p.weekend_scale if departure.weekday() >= 5 else 1.0
+        am = scale * (am + p.offpeak_level)
+        pm = scale * pm
+        return am, pm, am + pm, am - pm, 1
+
+    def reweight(self, owner, columns, departure, traffic, library=None):
         counts = self.tiles[owner]
-        tile = SimpleNamespace(id=owner, n_edges=counts['edges'], n_ghosts=counts['ghosts'],
-                               n_arcs=counts['arcs'], c=columns)
+        edges, arcs = counts['edges'], counts['arcs']
+        if library is not None and hasattr(library, 'opennav_tiles_reweight_v1'):
+            am, pm, _, _, has_traffic = self.peak_scalars(departure, traffic)
+            times = np.empty(edges, dtype=np.float64)
+            weights = np.empty(arcs, dtype=np.float64)
+            route = columns['route']
+            route_id = columns['route_id']
+            rc = library.opennav_tiles_reweight_v1(
+                edges, arcs,
+                columns['free'].ctypes.data if edges else 0,
+                columns['cls'].ctypes.data if edges else 0,
+                columns['urban'].ctypes.data if edges else 0,
+                columns['inbound'].ctypes.data if edges else 0,
+                columns['dist_core_km'].ctypes.data if edges else 0,
+                self._cw_vec.ctypes.data, len(self._cw_vec),
+                am, pm, self.params.dir_weight, self.params.core_falloff_km, has_traffic,
+                route.ctypes.data if len(route) else 0, len(route),
+                route_id.ctypes.data if arcs else 0, route_id.dtype.itemsize,
+                columns['arc_out'].ctypes.data if arcs else 0,
+                times.ctypes.data if edges else 0,
+                weights.ctypes.data if arcs else 0,
+            )
+            if rc != 0:
+                raise TileIntegrityError('invalid turn weights for native search')
+        else:
+            shell = CostModel.__new__(CostModel)
+            shell.g = SimpleNamespace(cls=columns['cls'])
+            shell.p = self.params
+            shell._urban = columns['urban']
+            shell._geo_cache = columns['inbound'], columns['dist_core_km']
+            shell.free_time = columns['free']
+            times = shell.edge_times(departure, traffic)
+            weights = columns['route'][columns['route_id']] + times[columns['arc_out']]
+            np.maximum(weights, 1e-6, out=weights)
+        tile = SimpleNamespace(id=owner, n_edges=edges, n_ghosts=counts['ghosts'],
+                               n_arcs=arcs, c=columns)
         return tile, times, weights
