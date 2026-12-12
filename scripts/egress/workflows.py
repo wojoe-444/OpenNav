@@ -23,7 +23,7 @@ It refuses to run against a source checkout. Every step asserts the workflow's r
   region        `region list/inspect` see the generated region (offline)
   viewer        `opennav serve` on 127.0.0.1: the bundled app, its assets, /api/health,
                 /api/cases and an isochrone request, all over loopback
-  native        the bundled Rust extension (#97), when the wheel has one
+  native        the bundled Rust extension (#97), including a real routing call
   remove        `region remove --yes` deletes it and routing is back to "missing maps"
 
 The roads are a generated 6 x 4.5 km street grid ("Synthetic ..." names) placed inside the
@@ -35,7 +35,6 @@ from __future__ import annotations
 import argparse
 import csv
 import importlib
-import importlib.util
 import json
 import os
 import pkgutil
@@ -434,15 +433,16 @@ def run(work: Path) -> Runner:
 
     @r.step("native")
     def _():
-        if importlib.util.find_spec("opennav.accel") is None:
-            return "no opennav.accel in this wheel (pure Python build); nothing to check"
         from opennav import accel
-        if not accel.available():
-            return "opennav.accel present, extension not bundled in this wheel"
-        origin = str(accel.origin())
-        check(Path(opennav.__file__).resolve().parent.as_posix() in Path(origin).resolve().as_posix(),
+        check(accel.available(), "wheel is missing its Rust extension")
+        name, origin = accel.origin()
+        check(name == "opennav._native" and Path(origin).resolve().parent == Path(opennav.__file__).resolve().parent,
               f"extension loaded from {origin}")
-        return f"bundled extension loaded from {origin}"
+        graph = accel.Graph([0, 0, 0], [0, 0.001, 0.002], [0, 1], [1, 2], [100., 100.], [0], [1])
+        router = accel.Router(graph, [10., 10.], [11.], [1.])
+        route = router.route([(0, 0.)], [(1, 1.)])
+        check(list(route.edges) == [0, 1] and route.cost == 21., "incorrect native route")
+        return f"bundled extension routed two edges from {origin}"
 
     @r.step("remove")
     def _():

@@ -11,8 +11,8 @@ The workflow is `.github/workflows/offline-egress.yml`, on Linux x86-64 with CPy
 
 1. **Build and install.** It builds the wheel from the checkout with `pip wheel .` and installs
    it into a fresh venv outside the checkout. This is the only stage with network access. It is
-   the same command the bundled-extension build (#97) uses. When that wheel contains
-   `opennav._native`, the run also checks that the extension loads from the installed package.
+   the same command the bundled-extension build (#97) uses. CI requires the Rust extension
+   and checks that it loads from the installed package.
 2. **Workflows with egress blocked** (`scripts/egress/workflows.py`). Each step checks the
    real result, so a step can't pass by failing quietly:
 
@@ -29,7 +29,7 @@ The workflow is `.github/workflows/offline-egress.yml`, on Linux x86-64 with CPy
    | sweep, isochrone | departure sweep, and drive-time bands written to GeoJSON |
    | region | `region list/inspect` see the generated region |
    | viewer | `opennav serve` on 127.0.0.1: the bundled page and assets, `/api/health`, `/api/cases` and an isochrone request, all over loopback |
-   | native | the bundled Rust extension, when the wheel has one |
+   | native | the bundled Rust extension routes a two-edge graph and returns the expected cost |
    | remove | `region remove --yes`, after which routing asks for data again |
 
 3. **Viewer in a real browser.** `web/scripts/check-offline.mjs` runs headless Chrome on the
