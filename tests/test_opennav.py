@@ -182,7 +182,7 @@ def test_renderers(google_payload):
     d = res.to_dict()
     assert polyline.decode(d["routes"][0]["encoded_polyline"])[0] == HOME
     json.dumps(d)  # serializable
-    assert "L.geoJSON" in render.to_html(res)
+    assert "id=\"route-data\"" in render.to_html(res)
 
 
 # ---------- OSRM provider (offline) ----------

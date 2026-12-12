@@ -19,6 +19,13 @@ class RoutingProvider(ABC):
     """
 
     name: str = "base"
+    # True when routing sends the origin and destination to another service (a paid API or an
+    # HTTP server). Such providers are developer tools and are only used when chosen explicitly.
+    online: bool = True
+
+    def network_target(self) -> str:
+        """Where an online provider sends requests, for the notice printed before it is called."""
+        return self.name
 
     @abstractmethod
     def fetch_raw(self, request: RouteRequest) -> dict[str, Any]:

@@ -168,7 +168,12 @@ def test_post_rejects_bad_requests(api_server, calls, data, status, message):
 
 def test_post_bounds_the_body(api_server, calls):
     url, _ = api_server
-    got, body = post(url, b" " * (server.MAX_BODY_BYTES + 1))
+    # The server rejects the declared size before reading. Sending the body
+    # can race its connection close and hide the 413 behind a broken pipe.
+    got, body = post(url, b"", headers={
+        "Content-Type": "application/json",
+        "Content-Length": str(server.MAX_BODY_BYTES + 1),
+    })
     assert got == 413 and "larger" in body["error"] and not calls
 
 

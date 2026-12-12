@@ -2,8 +2,9 @@
 turn-aware routing, a time-of-day traffic model, Google-style guidance.
 
 Origin/destination: "lat,lon", or an address resolved by `opennav.geocode`
-(Overture address points). Road data is downloaded and built once per region
-into the local data dir (see `opennav data build`).
+(Overture address points in the local data dir). Fully offline: road and address
+data are downloaded only by the explicit `opennav data build` command, and a
+missing region or address file is an error naming that command, never a fetch.
 """
 from __future__ import annotations
 
@@ -38,6 +39,7 @@ def parse_latlon(text: str) -> tuple[float, float] | None:
 class OpenNavProvider(RoutingProvider):
     name = "opennav"
     stores_responses = False  # our own answers are recomputed, never stored as ground truth
+    online = False  # local road graph and local address points only; nothing leaves the machine
 
     def __init__(self, region: str | None = None, alternatives: int = 2, traffic_model: bool = True,
                  params=None, geocoder=None, clock: Callable[[], datetime] | None = None):
@@ -58,7 +60,13 @@ class OpenNavProvider(RoutingProvider):
             self._geocoder = OvertureGeocoder()
         hit = self._geocoder.geocode(text)
         if hit is None:
-            raise ProviderError(f"could not geocode {text!r}; pass 'lat,lon' instead")
+            missing = getattr(self._geocoder, "missing_address_data", lambda: [])()
+            if missing and len(missing) == len(getattr(self._geocoder, "regions", missing)):
+                cmds = " or ".join(f"`opennav data build --region {r} --addresses`" for r in missing)
+                raise ProviderError(
+                    f"cannot geocode {text!r}: no local address data (run {cmds} once to download "
+                    "address points; geocoding never goes online), or pass 'lat,lon' instead")
+            raise ProviderError(f"could not geocode {text!r} from local address points; pass 'lat,lon' instead")
         return hit
 
     def engine(self, points):
