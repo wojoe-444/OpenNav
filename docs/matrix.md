@@ -62,6 +62,9 @@ A failed cell is never a number. Its distance and duration are `NaN`, its `statu
 | `no_road` | the origin or destination has no drivable road nearby |
 | `error` | anything else; the message names it. One failed cell never stops the matrix |
 
+For pandas, Polars or GeoPandas tables (row IDs, streaming frames, GeoDataFrame inputs in any CRS) see
+[dataframes.md](dataframes.md).
+
 ## Streaming large matrices
 
 `Region.matrix` holds the whole result in memory and refuses more than

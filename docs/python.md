@@ -152,6 +152,9 @@ pd.DataFrame(rows)
 For thousands of pairs from a CSV, `opennav batch` (see the README) shares work between
 trips with the same origin and is faster than a Python loop.
 
+`opennav.frames` builds these tables for you from pandas, Polars or GeoPandas inputs
+(`route_frame`, `trips_frame`, `matrix_frame`); see [dataframes.md](dataframes.md).
+
 ## Your own engine
 
 `nav.Region(engine, name, timezone=..., bbox=None)` wraps an `opennav.engine.Engine` you
