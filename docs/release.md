@@ -150,12 +150,11 @@ Warnings that do not block publication but should be fixed before the first one:
 - **One platform verified locally.** Everything above ran on Windows x64 only. The script is
   cross-platform (`.exe` handling, `bin`/`Scripts` venvs, both path styles in the leak scan), but
   Linux and macOS runs, and the manylinux/delocate repair that CI does, were not run here. The
-  per-platform builds stay in `.github/workflows/wheels.yml`, which this change does not touch.
-- **CI does not use this script yet.** Workflows and root packaging files are owned by concurrent
-  PRs. Suggested follow-ups for whoever owns `wheels.yml`: build the CLI binaries, set
-  `CARGO_ENCODED_RUSTFLAGS` with `--remap-path-prefix` as `remap_rustflags()` does, and run
-  `verify_release.py audit` on the `opennav-dist` artifact. CI paths (`/home/runner/...`) are not
-  private, but they still make builds less reproducible.
+  per-platform builds stay in `.github/workflows/wheels.yml`.
+- **CI runs a separate Linux dry run.** The `release-dry-run` job runs `verify_release.py all`
+  on Python 3.12. Artifact scan failures block the job. Publishing metadata blockers are
+  reported for maintainers. The job discards its builds. The separate `opennav-dist` wheels
+  still need their own path remapping and artifact scan before distribution.
 - **The sdist is not bit-for-bit reproducible** (its contents are). Fixing that means normalising the
   tar and gzip metadata after setuptools writes it, or changing the build backend.
 - **No signing or attestation.** `PROVENANCE.json` plus `SHA256SUMS` let you check integrity against a
