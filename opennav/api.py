@@ -249,6 +249,7 @@ class Region:
         from .providers.opennav_local import OpenNavProvider
         self.name = name
         self.engine = engine
+        self._native_engine = None
         self.timezone = timezone
         self.bbox = bbox  # (west, south, east, north), or None for "whatever the graph covers"
         self._geocoder = geocoder
@@ -302,8 +303,10 @@ class Region:
 
     # ---- routing
     def route(self, origin: Place, destination: Place, depart: datetime | str | None = None, *,
-              alternatives: bool = True, overlay: TrafficOverlay | None = None) -> Trip:
-        """Route at region-local time. A private overlay applies only to this query."""
+              alternatives: bool = True, overlay: TrafficOverlay | None = None, native: bool = False) -> Trip:
+        """Route at region-local time. Set native=True for Rust snapping and path search."""
+        if native and overlay is not None:
+            raise ValueError("private overlays require Python routing; omit native=True")
         o, d = self.resolve(origin), self.resolve(destination)
         when = self.departure(depart)
         request = RouteRequest(origin=origin if isinstance(origin, str) else str(o),
@@ -312,7 +315,13 @@ class Region:
         details = None
         try:
             if overlay is None:
-                result = self._provider.route_points(self.engine, request, o, d)
+                engine = self.engine
+                if native:
+                    if self._native_engine is None:
+                        from .passenger import native_engine
+                        self._native_engine = native_engine(engine)
+                    engine = self._native_engine
+                result = self._provider.route_points(engine, request, o, d)
             else:
                 from .overlay import _route_points
                 details = _route_points(self.engine, request, overlay, self._provider, o, d)

@@ -138,6 +138,10 @@ def _geometry_latlon(gdf, ids, name):
                          f"can be read as WGS84 lat/lon")
     geo = gdf.geometry
     if not geo.crs.equals(WGS84):
+        from pyproj import network
+        if network.is_network_enabled():
+            raise ValueError(f"{name}: disable PROJ networking before reprojection "
+                             "(pyproj.network.set_network_enabled(False)) or supply EPSG:4326 points")
         geo = geo.to_crs(WGS84)
     lats, lons = [], []
     for k, g in enumerate(geo):

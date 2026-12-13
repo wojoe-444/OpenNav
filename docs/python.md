@@ -24,6 +24,12 @@ trip                  # in Jupyter: the same panel as HTML
 trip.map()            # interactive offline map of every route (renders inline in Jupyter)
 ```
 
+With the bundled Rust extension, opt in to native snapping, path search and alternatives
+for a single trip with `atl.route(origin, destination, native=True)`. The first call builds
+an in-memory index that the region reuses. Traffic weights and directions still use
+Python. Private overlays require the default Python router. Native routing raises an
+import error if the extension is unavailable.
+
 ## Try it offline in 60 seconds
 
 [`examples/quickstart.ipynb`](../examples/quickstart.ipynb) routes a trip, compares the

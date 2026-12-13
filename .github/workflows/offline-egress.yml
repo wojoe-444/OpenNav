@@ -1,0 +1,109 @@
+name: Offline egress
+
+# Installs the opennav wheel, then runs every user-facing workflow on generated data in a
+# private network namespace (loopback only) under strace and a Python audit hook, and fails on
+# any attempted outbound connection or DNS lookup (#80). A negative control proves the detector
+# sees such attempts. Synthetic data only: no region downloads, no keys, no secrets. The host's
+# network is not changed; see docs/offline-verification.md.
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: egress-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  egress:
+    name: installed wheel, egress blocked (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # Pushes to the default branch only; PR branches run once, via pull_request.
+    if: >-
+      github.event_name != 'push' ||
+      github.ref_name == github.event.repository.default_branch
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - name: Set per-run installation and trace directories
+        run: |
+          echo "OUT=$RUNNER_TEMP/egress" >> "$GITHUB_ENV"
+          echo "VENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Tools (strace)
+        run: command -v strace || { sudo apt-get update -q && sudo apt-get install -yq strace; }
+
+      # Network is allowed up to here: building and installing need PyPI (and crates.io when
+      # the wheel bundles the Rust extension). Everything after runs with egress blocked.
+      - name: Build the wheel and install it outside the checkout
+        run: |
+          OPENNAV_NATIVE=required python -m pip wheel --no-deps -w "$RUNNER_TEMP/dist" .
+          ls -l "$RUNNER_TEMP"/dist
+          python -m venv "$VENV"
+          "$VENV/bin/python" -m pip install -q "$RUNNER_TEMP"/dist/opennav-*.whl
+          "$VENV/bin/python" -m pip check
+          mkdir -p "$OUT"
+
+      - name: Workflows with egress blocked
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$GITHUB_WORKSPACE/scripts/egress/run-isolated.sh" "$OUT/main" -- \
+            "$VENV/bin/python" "$GITHUB_WORKSPACE/scripts/egress/workflows.py" "$OUT/work" --results "$OUT/results.json"
+
+      - name: No outbound connection or DNS attempt
+        if: always()
+        run: |
+          python -I scripts/egress/check_egress.py "$OUT/main/trace" --audit-dir "$OUT/main/audit" \
+            --require-loopback --min-processes 20 --report "$OUT/main-report.json"
+
+      - name: Negative control (the detector must see deliberate attempts)
+        working-directory: ${{ runner.temp }}
+        run: |
+          "$GITHUB_WORKSPACE/scripts/egress/run-isolated.sh" "$OUT/control" -- \
+            "$VENV/bin/python" "$GITHUB_WORKSPACE/scripts/egress/control.py" "$OUT/control-work"
+          python -I "$GITHUB_WORKSPACE/scripts/egress/check_egress.py" "$OUT/control/trace" \
+            --audit-dir "$OUT/control/audit" --expect dns,inet,http --report "$OUT/control-report.json"
+
+      - name: Installed viewer in headless Chrome, egress blocked
+        working-directory: ${{ runner.temp }}
+        run: |
+          static=$("$VENV/bin/python" -c "import opennav, pathlib; print(pathlib.Path(opennav.__file__).parent / 'viewer' / 'static')")
+          OPENNAV_STATIC="$static" CHROME_PATH="$(command -v google-chrome || command -v chromium || true)" \
+            "$GITHUB_WORKSPACE/scripts/egress/run-isolated.sh" "$OUT/browser" -- \
+            node "$GITHUB_WORKSPACE/web/scripts/check-offline.mjs"
+          python -I "$GITHUB_WORKSPACE/scripts/egress/check_egress.py" "$OUT/browser/trace" \
+            --browser --require-loopback --report "$OUT/browser-report.json"
+
+      - name: Summary
+        if: always()
+        run: |
+          python -I scripts/egress/summary.py "$OUT/results.json" "$OUT/main-report.json" \
+            "$OUT/control-report.json" "$OUT/browser-report.json" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: egress-reports-py${{ matrix.python-version }}
+          path: |
+            ${{ runner.temp }}/egress/*.json
+          if-no-files-found: warn
+          retention-days: 14
