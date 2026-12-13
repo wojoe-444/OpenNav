@@ -357,6 +357,16 @@ fn bench(args: &[String]) -> Result<String, Error> {
 
 // ---- parity check (#58), unchanged behaviour
 
+/// `check` with no files reads the crate's own fixtures, but only in debug builds
+/// (`cargo run -- check`). `env!("CARGO_MANIFEST_DIR")` is an absolute build-machine path, and a
+/// release binary must not carry it (it names the builder's home directory), so release builds
+/// need explicit files.
+#[cfg(not(debug_assertions))]
+fn default_fixtures() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(debug_assertions)]
 fn default_fixtures() -> Vec<PathBuf> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
     let mut v: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -377,7 +387,7 @@ fn check(args: &[String]) -> ExitCode {
         files = default_fixtures();
     }
     if files.is_empty() {
-        eprintln!("no fixtures found; run `python native/tools/export_fixtures.py` first");
+        eprintln!("no fixtures given; pass fixture files (release builds have no default), or run `python native/tools/export_fixtures.py`");
         return ExitCode::from(2);
     }
     let mut failed = false;
