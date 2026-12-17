@@ -1513,7 +1513,10 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
         row_base = 0
         bi = 0
         for f in files:
-            pf = pq.ParquetFile(f)
+            # pre_buffer=False: with pre-buffering (the pyarrow default) the reader keeps every column chunk it
+            # has read for the life of the ParquetFile, so the driver grew by ~2.6 MB per batch on the Lower 48
+            # (12.5 GB, 4,111 batches: >13 GB private, MemoryError). Without it the driver stays flat.
+            pf = pq.ParquetFile(f, pre_buffer=False)
             names = set(pf.schema_arrow.names)
             cols = [c for c in COLUMNS if c in names]
             if traffic == "anchored" and "bbox" in names:

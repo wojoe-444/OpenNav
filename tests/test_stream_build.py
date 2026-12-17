@@ -331,6 +331,25 @@ def test_anchor_masks_match_the_row_rule_and_allow_62_anchors(tmp_path):
         build_tiles_streaming(pab, tmp_path / "x", national=True, anchors=far + [box_a] * 3, log=Q)
 
 
+def test_input_is_read_without_pre_buffering(tmp_path, monkeypatch):
+    """The driver reads the input with pre_buffer=False: pre-buffering keeps every column chunk read so far for
+    the life of the ParquetFile, so driver memory grew with the input (13.7 GB on the Lower 48)."""
+    import pyarrow.parquet as pq
+    import opennav.tiles.stream as S
+    seen = []
+    real = pq.ParquetFile
+
+    class Spy(real):
+        def __init__(self, *a, **k):
+            seen.append(k.get("pre_buffer"))
+            super().__init__(*a, **k)
+    monkeypatch.setattr(S.pq, "ParquetFile", Spy)
+    pqt = write_parquet(fixture_rows(), tmp_path / "s.parquet")
+    build_tiles_streaming(pqt, tmp_path / "p", tile_target_edges=10, workers=1, tuning=TINY, log=Q)
+    batch_reads = [k for k in seen if k is not None]
+    assert batch_reads and all(k is False for k in batch_reads)
+
+
 def test_bad_options_are_refused(tmp_path):
     pqt = write_parquet(fixture_rows(), tmp_path / "s.parquet")
     with pytest.raises(ValueError):
