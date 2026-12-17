@@ -28,11 +28,12 @@ from ..engine.graph import F_LINK, TRUNK
 from ..engine.profile import Params
 from ..engine.search import traversed_fractions
 from ..measure.ledger import active_ledger
-from .keys import NONE32, SearchLimitError, SnapError
+from .keys import NONE32, SearchLimitError, SnapError, TileMismatchError
 from .snap import SnapOrder, snap_oracle
 from .store import TileCache, TileStore
 
 SNAP_HYSTERESIS_M = 0.05
+PROFILE = "car@1"  # the one cost model the tile routers implement
 
 
 @dataclass(frozen=True)
@@ -67,11 +68,17 @@ class TileRoute:
 class TileRouter:
     def __init__(self, store: TileStore, params: Params | None = None, *, cache_bytes: int = 150_000_000,
                  r_max_m: float = 2000.0, max_states: int = 5_000_000, snap_mode: str = "oracle",
-                 snap_order: bool | None = None, ledger=None):
+                 snap_order: bool | None = None, profile: str = PROFILE, ledger=None):
         """`snap_order`: None = use the package's sidecar if present, True = require it, False = ignore it.
+        `profile`: the routing profile the caller wants; the only cost model here is `car@1`, and a package
+        (or a sidecar) built for another profile is refused, never silently used (design 7.5).
         `ledger`: an `opennav.measure.Ledger` (default: the process's active one, normally none)."""
         if snap_mode not in ("oracle", "radius"):
             raise ValueError(f"snap_mode must be 'oracle' or 'radius', not {snap_mode!r}")
+        if profile != PROFILE or store.manifest.get("profile") != profile:
+            raise TileMismatchError(f"package profile {store.manifest.get('profile')!r}, requested {profile!r}; "
+                                    f"this router implements {PROFILE!r} only")
+        self.profile = profile
         self.snap_mode = snap_mode
         self.store = store
         self.params = params or Params.load()

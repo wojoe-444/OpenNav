@@ -372,6 +372,58 @@ def _identity(store, params):
     return dict(format='native-car-pages-v1', package=store.manifest['manifest_hash'], params=asdict(params))
 
 
+# Order matters: the first differing field is the most fundamental reason (design 7.5).
+VALIDITY_FIELDS = ('schema', 'profile', 'data_version', 'tile_sha256', 'package', 'cost_model', 'time_key',
+                   'params_key')
+
+
+def _sha(obj):
+    return sha256_bytes(json.dumps(obj, sort_keys=True, separators=(',', ':')).encode())
+
+
+def _cost_model_hash():
+    """Content hash of the code that turns stored inputs into weights (turn model, traffic model).
+    Any edit to `engine/profile.py` changes it, so stale shortcuts are refused rather than trusted."""
+    import inspect
+    from ..engine import profile
+    try:
+        return sha256_bytes(inspect.getsource(profile).encode())
+    except (OSError, TypeError):  # no source shipped: refuse to vouch for any sidecar
+        return 'unavailable'
+
+
+def validity_key(store, params, profile=None):
+    """The full validity key of every shortcut in a prepared sidecar (design 7.5).
+
+    Each page, bound graph and transit core is derived from exactly one source tile plus `params`, so a
+    shortcut "spans" its tile; the key lists every tile's SHA-256. Transit cores are exact for every
+    minute (and `traffic=False`) under `params`, so the time key is that whole domain plus a hash of the
+    convex hull of all traffic points it was built over; a change to the time model is a mismatch."""
+    hull = _traffic_hull(params)
+    return dict(
+        schema='native-car-pages-v1',
+        profile=profile or store.manifest.get('profile'),
+        data_version=store.data_version,
+        tile_sha256=[tile['sha256'] for tile in store.tiles],
+        package=store.manifest['manifest_hash'],
+        cost_model=_cost_model_hash(),
+        time_key=dict(domain='every-minute+free', hull_sha256=sha256_bytes(np.ascontiguousarray(hull).tobytes())),
+        params_key=_sha(asdict(params)),
+    )
+
+
+def validity_mismatch(stored, wanted):
+    """Names of the differing validity fields, most fundamental first; `stale_tiles` lists tile ids."""
+    if not isinstance(stored, dict):
+        return ['missing'], []
+    fields = [name for name in VALIDITY_FIELDS if stored.get(name) != wanted[name]]
+    stale = []
+    if 'tile_sha256' in fields and isinstance(stored.get('tile_sha256'), list) \
+            and len(stored['tile_sha256']) == len(wanted['tile_sha256']):
+        stale = [i for i, (a, b) in enumerate(zip(stored['tile_sha256'], wanted['tile_sha256'])) if a != b]
+    return fields, stale
+
+
 def _columns(stream, owner, pages):
     offset, size, digest = pages[owner]
     stream.seek(offset)
@@ -441,6 +493,7 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     index = _identity(store, params)
+    index['validity'] = validity_key(store, params)
     index['pages'] = []
     groups = [] if _bounds_wanted(store, bounds_limits) else None
     if snap_index:
@@ -559,12 +612,19 @@ class _TransitCoreEntry:
 
 
 class QueryPages:
-    def __init__(self, store, directory, params, budget, library=None):
+    def __init__(self, store, directory, params, budget, library=None, profile=None):
         self.directory = Path(directory)
         try:
             index = json.loads((self.directory / 'index.json').read_text())
             if index['manifest_hash'] != manifest_hash(index) or len(index['pages']) != store.n_tiles:
                 raise TileIntegrityError('invalid native page index')
+            # Fail closed on the full shortcut validity key (design 7.5), never "best effort".
+            wanted = validity_key(store, params, profile)
+            fields, stale = validity_mismatch(index.get('validity'), wanted)
+            if fields:
+                detail = f' (stale tiles {stale})' if stale else ''
+                raise TileMismatchError(f"shortcut validity key mismatch: {', '.join(fields)}{detail}; "
+                                        'rebuild native pages for this package, profile and parameters')
             if any(index[key] != value for key, value in _identity(store, params).items()):
                 raise TileMismatchError('rebuild native pages for this package and profile')
             self.pages = index['pages']

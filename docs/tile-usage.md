@@ -241,8 +241,10 @@ oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the
 
 ## Not done (gaps against #56/#52, so nothing here may be read as a gate pass)
 
-* **No overlay/shortcuts** (design 7.2-7.5) and no validity keys: the router is a plain heap Dijkstra in Python.
-  It is a correctness reference, not a speed path. No 50 ms/trip claim, no 100,000-trip run.
+* `TileRouter` itself is a plain heap Dijkstra in Python: a correctness reference, not a speed path. The shortcut
+  path is the prepared sidecar of `NativeTileRouter` ([native/tiles.md](../native/tiles.md)), which carries a full
+  validity key (profile, tile hashes, cost model, time key, params) and fails closed on any mismatch; parity tests
+  and gates are in [tile-gates.md](tile-gates.md). No 50 ms/trip claim, no 100,000-trip run.
 * **No memory certification.** The cache bound is a byte count of this process's tile bytes and derived arrays, not
   a cgroup figure. `Ledger`, `CgroupMeter` and `opennav tiles measure` now exist; see [measurement.md](measurement.md)
   for measured G0/G6 numbers. G6 as written is not met yet: the uncapped `memory.peak` is 416 MB on Linux, because
@@ -252,6 +254,9 @@ oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the
   right for one metro and wrong nationally. `--national` replays it per anchor metro and stores no traffic
   elsewhere (see "Streaming builder"). Clusters beyond the configured anchors (for example CBSA polygons) are not
   done, so traffic outside anchors is free flow.
+  P8 on Atlanta (national@1 with a second synthetic metro) is measured in [tile-gates.md](tile-gates.md): the
+  stored columns are unchanged, but independently snapped ETAs move by up to 1.95e-5 relative, because the
+  router snaps with the single global `proj_lat0` (design R5; see the projection latitude note above).
 * No guidance sidecar (names, signs); no alternatives; no multi-hop restrictions (inherited).
 * No `tiles diff`, no package signing, no concurrent-worker sharing (each process has its own cache).
 * `build_tiles_from_parquet` and `build_tiles(graph)` still materialise the whole graph; use `build-streaming` for
