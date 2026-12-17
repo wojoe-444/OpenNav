@@ -1,0 +1,171 @@
+# Measuring memory: Ledger, meters and `opennav tiles measure`
+
+Work-plan step 5 of [national-tiles.md](national-tiles.md) (#56): the tooling behind gates G0, G6 and G9.
+Code: `opennav/measure/` (standard library only), hooks in `opennav/tiles/{store,router,native}.py`.
+Tests: `tests/test_measure.py`. CI: `.github/workflows/measure.yml`.
+
+## What measures what
+
+| Piece | Kind | Qualifies for a gate? |
+|---|---|---|
+| `Ledger` | in-process byte accounting of the design's budget lines (8.4), per process | no: a control loop and a cross-check |
+| `CgroupMeter` | Linux cgroup v2 group with `memory.max`, `memory.swap.max=0`, `cpu.max` 2 CPUs (+ `cpuset` 0-1); reads `memory.peak`, `memory.events`, `memory.stat`, `cpu.stat` | **yes** (when the limits read back as requested) |
+| `JobObjectMeter` | **Windows proxy, not a cgroup.** Job Object with a committed-memory limit and a 2-CPU affinity (or hard rate) cap; reads `PeakJobMemoryUsed`, limit-hit notifications, CPU time | never |
+| `ObserveMeter` (`--meter none`) | no limits; largest child RSS | never |
+
+**Ledger lines** (`opennav/measure/ledger.py`): `runtime` (interpreter + imports, one OS reading after imports, before
+data), `graph` / `cost_model` / `router` (monolith arrays), `skeleton`, `tile_cache` (TileCache: raw tiles + derived
+weights, updated on every load/eviction), `pages` (native weighted pages + prepared LRU, updated at the router's own
+peak points), `overlay` (lower-bound graph; the Rust copy is modelled as equal to the encoded size), `snap_index`
+(snap ranks + spatial blocks), `scratch`, `io_buffers`. Each line states its basis (`os`, `nbytes`, `model`).
+Off by default: components take `ledger=` or use `opennav.measure.activate()`; with neither, nothing changes.
+
+**Ledger vs meter** (design 8.2: within 15 % after warm-up). After its last route each process stays alive and
+the workload asks the meter for a reading (`steady.json` / `steady.ack` in the run directory). Compared:
+
+* Windows: sum of process ledgers vs job commit (`JobMemory`). Both are private commit.
+* Linux: sum of process ledgers (runtime line = `RssAnon`) vs cgroup `memory.stat anon`. **Deviation from 8.2**, which
+  says anon + file_mapped. Measured on the CI runner: per-process RSS counts shared library pages once per process,
+  but a cgroup charges each page at most once, and only if this group faulted it in first. A 3-process run read
+  ledger 335 MB vs anon + file_mapped 111 MB. Our tiles and pages are read into private buffers (anon), so anon is the
+  like-for-like figure. `file_mapped` and `file` are still reported.
+
+The peak-vs-peak comparison is reported too. For the monolith it is meaningless: the peak is a load-time transient.
+
+## Run it
+
+`measure` launches the workload (`python -m opennav.measure.workload`) inside the meter. The launcher itself stays
+outside the group (it imports only the standard library). `--workers N` (N > 1) is batch mode: a numpy-free
+coordinator hands chunks of trips to N worker processes and writes results by trip index (the output hash is
+identical for 1 and 2 workers, tested). Trips use the `opennav batch` input CSV. `--make-trips N` samples them,
+seeded, from the graph or package node coordinates before the meter starts. The JSON report holds: commit (+ dirty
+flag), hashed host id, OS/kernel, CPU, RAM/swap, disk class (Windows `Get-PhysicalDisk`, Linux
+`/sys/block/*/queue/rotational`), limits requested and read back, peak, OOM kills / limit hits, CPU seconds,
+per-route latency, error kinds, the per-process ledger with its split at the peak, and both ledger-vs-meter
+comparisons. Exit status: 0 = every check passed, 1 = a check failed, 2 = usage or setup error.
+
+**Windows** (PowerShell; enforced by a Job Object; proxy evidence only):
+
+```powershell
+$env:PATH = "$HOME\.cargo\bin;$env:PATH"
+cargo build --offline --release --lib --manifest-path native/Cargo.toml --target-dir native/target/measure
+$env:OPENNAV_TILE_LIBRARY = "$PWD\native\target\measure\release\opennav_shortcuts.dll"
+python -m benchmarks.native_tiles_atlanta build  $env:TEMP\atl64 --rows 100 --seed 52     # 64 tiles + trips.csv
+python -m benchmarks.native_tiles_atlanta prepare $env:TEMP\atl64 --pages $env:TEMP\atl64-pages --fine-bounds --snap-index --transit-core
+# G0: monolith load + 100 routes
+opennav tiles measure --engine monolith --graph "$env:APPDATA\opennav\regions\atlanta\graph.pkl" `
+  --trips $env:TEMP\atl64\trips.csv --limit 100 --memory-max 2000000000 --report g0.json
+# G6 proxy: 64 tiles, batch mode, 2 workers, 350 MB limit
+opennav tiles measure --engine native-tiles --package $env:TEMP\atl64 --pages $env:TEMP\atl64-pages `
+  --trips $env:TEMP\atl64\trips.csv --workers 2 --chunk 10 --cache-bytes 32000000 `
+  --memory-max 350000000 --target-peak 350000000 --report g6.json
+```
+
+**Linux** (cgroup v2, kernel >= 5.19 for `memory.peak`). The meter creates a child group, so it needs a delegated
+subtree that the user owns, or root. With root via `sudo`, the workload drops back to `SUDO_UID`. Delegation as in CI:
+
+```bash
+D=/sys/fs/cgroup/opennav-measure
+sudo mkdir -p $D/launcher
+for c in memory cpu cpuset; do echo +$c | sudo tee /sys/fs/cgroup/cgroup.subtree_control; done
+sudo chown -R "$(id -u):$(id -g)" $D
+for c in memory cpu cpuset; do echo +$c > $D/cgroup.subtree_control; done
+echo $$ | sudo tee $D/launcher/cgroup.procs              # this shell moves into the subtree
+sync; echo 3 | sudo tee /proc/sys/vm/drop_caches          # cold: file cache gets charged to the measured group
+opennav tiles measure --meter cgroup --cgroup-parent $D --engine native-tiles --package atl64 --pages atl64-pages \
+  --trips atl64/trips.csv --workers 2 --chunk 10 --cache-bytes 32000000 \
+  --memory-max 350000000 --target-peak 350000000 --report g6.json
+```
+
+Alternative without delegation: `sudo systemd-run --scope -p MemoryMax=350000000 -p MemorySwapMax=0 -p
+AllowedCPUs=0-1 -p CPUQuota=200% python -m opennav.measure --meter cgroup-self ...`. This measures the scope it
+runs in and adds the launcher's few MB, which the report includes. The `Measure` workflow runs the Atlanta
+measurement on `workflow_dispatch` or when a PR gets the `measure-atlanta` label.
+
+### Reading a report
+
+* `gate_evidence` says `pass (qualifying cgroup v2 measurement)` only for a cgroup run in which every check passed.
+  A Job Object run says `proxy evidence only, not a gate pass`.
+* `meter.limit_binding`: `memory.peak` reached the cap and the kernel reclaimed (`memory.events max` grew). The run
+  then fits under the cap, but the peak is the cap, not the demand. Look at `max_sampled_anon` and rerun with a
+  higher cap.
+* Windows: after a limit hit, `PeakJobMemoryUsed` includes the rejected request, so it can exceed the limit.
+  Measured on Windows 11 with a 150 MB limit: one rejected 10 MB request gave a peak of ~160 MB.
+* Windows CPU time per route has 15.6 ms resolution (`process_time`), so its p50 reads 31.25 ms.
+
+## Measured on Atlanta
+
+The two hosts used **different Atlanta builds**. Windows used the local build of 11 Dec 2026 (1,010,903 directed
+edges, 435,503 nodes). The Linux job downloaded Overture afresh (1,014,785 edges, 437,087 nodes). Each host sampled
+its own 100 trips (seed 52, `native_tiles_atlanta` corpus, distinct minutes from 08:15). Compare within a host only.
+
+Hosts:
+* **Windows dev host**: AMD Ryzen 5 7235HS, 8 logical CPUs, 16.8 GB RAM, Windows 11 (10.0.26300), NVMe SSD
+  (Micron). Shared with three other agents during the runs (average CPU use 0.2-0.3 of the 2 allowed), so its wall
+  latencies are pessimistic. Job Object: memory limit + affinity mask 0x3. Commits `5b77fde` / `179f58a` (same
+  Windows code path).
+* **Linux CI**: GitHub-hosted `ubuntu-latest`, 4 vCPU AMD EPYC 7763, 16.8 GB RAM, kernel 7.0.0-1020-azure, 3 GB
+  swapfile present but `memory.swap.max=0` read back, virtual NVMe ("MSFT NVMe Accelerator"; the class is the
+  backing class, not measured throughput). Cgroup: `memory.max` as stated, `cpu.max 200000 100000`, `cpuset 0-1`,
+  page cache dropped before each run. Run 50018207479, commit `e45c9eb`.
+
+### G0: monolithic engine (one process: `Engine` load from `graph.pkl` + 100 routes via `route_summary`)
+
+| | Windows (Job Object, 2 GB limit) | Linux (cgroup, 2 GB limit) |
+|---|---:|---:|
+| routed / trips | 98 / 100 (row 26 unreachable; row 93 no road near) | 99 / 100 (row 92 unreachable) |
+| load | 123.4 s (57.0 s in an earlier run; host contended) | 10.0 s |
+| resident after load + first route, minus post-import baseline | **595 B/edge** (commit), 587 B/edge (working set) | **778 B/edge** (`RssAnon`), 781 B/edge (RSS) |
+| peak | 1,047.0 MB job commit, **reached inside `Engine.load`** (695 MB after the first route) | `memory.peak` **1,235.1 MB** (anon 991 MB + file cache 231 MB); 842 MB anon after warm-up |
+| per-route latency, wall: mean / p50 / p95 / p99 | 2,409 / 2,228 / 3,681 / 6,038 ms | 239 / 232 / 243 / 876 ms |
+| per-route CPU: mean | 624 ms | 238 ms |
+| OOM / limit hits | 0 | 0 (`oom_kill` 0, swap 0) |
+| ledger vs meter after warm-up | -15.6 % (587 vs 696 MB) | -34.9 % (549 vs 842 MB) |
+
+* **590 B/edge reproduced on Windows** (595 / 587). The design's figure came from the same host class. **Not
+  reproduced on Linux**: 778 B/edge anon. The extra ~190 B/edge was not investigated. Glibc heap retention after
+  unpickling (VmHWM 1,058 MB) and the different Overture release are candidates, not findings.
+* The monolith ledger counts numpy arrays only. Python objects (strings, dicts, ban sets), the cKDTree internals
+  (modelled) and per-query CSR scratch are missing, so it fails the 15 % rule on both hosts. That is expected: the
+  monolith is not a ledger-accounted engine.
+* The Windows wall latency is about 3.6x its CPU time (contended host). On Linux wall ≈ CPU.
+
+### G6 proxy: Atlanta as 64 tiles, batch mode, 2 workers (`NativeTileRouter`, prepared pages with transit cores, 32 MB cache per worker)
+
+| | Windows (Job Object), 3 runs, 350 MB limit | Linux (cgroup), 3 runs, 350 MB limit | Linux (cgroup), 1 run, 1 GB limit |
+|---|---:|---:|---:|
+| routed / trips | 98 / 100 each (rows 26, 93) | 99 / 100 each (row 92) | 99 / 100 |
+| peak (meter) | **291.3 / 291.7 / 291.7 MB** job commit | **350.0 MB** `memory.peak` = the cap; reclaim events 327 / 327 / 321 | **416.0 MB** `memory.peak` |
+| of which anon (largest sample) | (commit is private: all of it) | 201.3 / 199.1 / 201.0 MB | 201.1 MB anon + 210.1 MB file cache |
+| OOM kills / limit hits | 0 / 0 | 0 (swap 0) | 0 |
+| ledger vs meter after warm-up | -6.5 / -6.6 / -6.7 % | -6.6 / -5.1 / -5.1 % | -6.6 % |
+| ledger split (sum of 3 processes) | runtime 198 MB (coordinator 12 + 2 × 93), pages 44, snap_index 23, overlay 8 MB | runtime 116 MB (coordinator 8 + 2 × 54), pages 44, snap_index 23, overlay 8 MB | same |
+| route phase wall / per-route p50, p95 | 12.4-16.2 s / 167-225 ms, 573-903 ms | 2.6 s / 33 ms, 152-155 ms | 2.6 s / 32 ms, 152 ms |
+| output identical across runs | yes (SHA-256 equal) | yes, including the 1 GB run | |
+
+**G6 verdict, stated plainly:**
+
+* Windows (proxy, not qualifying): peak 292 MB of job commit, no limit hits, ledger within 7 %. This shows the
+  accounting works; it is not a gate pass.
+* Linux, qualifying meter: with a 350 MB hard cap the batch completes with 0 OOM kills and identical output, and
+  the ledger is within 7 % after warm-up. **But the peak is the cap**: the cgroup reclaimed page cache about 325
+  times per run. With a 1 GB cap the same run peaks at **416 MB**: 201 MB anon plus ~210 MB page cache from reading
+  `pages.bin`, `transit.bin`, snap blocks and Python libraries after the cache drop. So **G6 as written (`memory.peak`
+  <= 350 MB) is not met** by the current code. What is met: completion under an enforced 350 MB cap, `oom_kill == 0`,
+  and ledger within 15 %. The gap is the page-cache bound the design requires (8.3: `posix_fadvise(DONTNEED)` /
+  `MADV_DONTNEED` on eviction, or `pread` into ledger-owned buffers with no readahead accumulation). It is not
+  implemented: tiles and pages are read with ordinary buffered reads. That is the next change before G6 can be
+  claimed, and the owner should decide whether "completes under the cap" is an acceptable reading of G6.
+* Load imbalance seen on Windows: with 22 MB page budgets, one worker read 627 MB of logical pages and the other 172
+  MB on the same 100 trips. Origin-tile ordering of chunks (design 9.2) is not implemented; the coordinator uses
+  input order.
+
+## What this does not do yet
+
+* No `SmapsMeter` (design 8.2 item 3) and no `pgmajfault` reporting.
+* The ledger has no `scratch` entries: native search labels, heaps and Rust allocations are invisible to it. The
+  ~5-7 % gap on G6 is mostly that, plus allocator overhead.
+* Worker processes are spawned (Windows) or forked from a numpy-free coordinator (Linux default), so the
+  interpreter is not shared between workers (runtime line about 54 MB anon per worker on Linux, 93 MB commit on Windows).
+* No disk-throughput measurement: disk class is reported, not speed (G8 needs it).
+* A single 100-trip Atlanta run is not national evidence and says nothing about G7/G9.
