@@ -643,6 +643,10 @@ All gates are measured, reported with the commit, host, kernel, disk class, and 
    G1 hash equal. Introduce `hgv@1` in tests only.
 3. Stable keys + canonical edge ordering in a **tile builder** that consumes the same parquet;
    monolithic reassembly equals `build_graph` output by key (G2 on the fixture first).
+   *Status:* the streaming builder (`opennav/tiles/stream.py`; usage, measurements and the national
+   estimate in [tile-usage.md](tile-usage.md)) writes the package in bounded memory. Its default mode is
+   byte-identical to the in-memory builder on Atlanta. G2's shuffle clause fails for the oracle on real data
+   and holds only in `--order canonical`.
 4. Two-tile fixture (section 10) with a pure-Python tile router (correctness only).
 5. `Ledger` and `CgroupMeter` plus a measurement CLI (`opennav tiles measure`), usable on the
    monolithic engine to produce G0.

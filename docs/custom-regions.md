@@ -220,9 +220,11 @@ Building uses the unchanged #57 builder, so routing accuracy on a custom region 
   area. A 96 square-degree box (GA, AL, SC, TN and NC, release 2026-11-18.0, `--max-area 100`) gave 8,576,119
   segments: 1.63 GB written and 2.99 GB downloaded, in 4 min 11 s. One sample taken during the run showed a
   0.7 GB working set; peak memory was not measured.
-- **Memory:** the build still loads the clipped segments into the monolithic `RoadGraph` before tiling, as
-  #57 does. The area cap is the guard. A national build needs the streaming builder from the design and is out
-  of scope here.
+- **Memory:** a custom-region build still loads the clipped segments into the monolithic `RoadGraph` before
+  tiling, as #57 does, and the area cap is the guard. For larger areas, build the package with
+  `python -m opennav.tiles build-streaming` ([tile-usage.md](tile-usage.md#streaming-builder-bounded-memory-all-cores)).
+  It writes the same package in bounded memory on all cores, byte-identical to #57's on Atlanta, but it is not yet
+  wired into region import or `.opennav` packs.
 - **Reproducibility:** byte-identical only on the same Python/OS, because of `build_host`. Use
   `content_digest` across hosts. The same pyarrow, numpy and cost parameters are assumed; a parameter change
   changes the recipe on purpose.
