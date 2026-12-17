@@ -15,6 +15,8 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 
+from . import access as A
+
 EARTH_R = 6371008.8
 
 # Drivable classes and their integer codes (order = importance, low is bigger).
@@ -82,34 +84,17 @@ def _car_mode(when) -> bool | None:
 
 
 def car_access(rules, frac: float, direction: str) -> tuple[bool, int]:
-    """Evaluate Overture access rules for a private car. Returns (allowed, flags)."""
-    allowed, flags = True, 0
-    for r in rules or []:
-        when = r.get("when") or {}
-        if not _applies(r.get("between"), frac) or not _heading_ok(when, direction):
-            continue
-        cm = _car_mode(when)
-        if cm is False:
-            continue
-        if when.get("vehicle"):
-            continue  # weight/height limits: assume a passenger car passes
-        conditional = bool(when.get("using") or when.get("recognized"))
-        if r["access_type"] == "denied":
-            if when.get("during"):
-                flags |= F_TIMED
-                continue
-            if not conditional:
-                allowed = False
-        else:  # allowed / designated
-            if conditional:
-                using = set(when.get("using") or [])
-                rec = set(when.get("recognized") or [])
-                if using & RESTRICTING_USING or rec & RESTRICTING_RECOGNIZED:
-                    flags |= F_RESTRICTED
-                    allowed = True
-            elif cm is True:
-                allowed = True
-    return allowed, flags
+    """Evaluate Overture access rules for a private car. Returns (allowed, flags).
+
+    This is profile `car@1` of `engine.access` (bit-for-bit today's semantics, pinned by
+    tests/test_access_golden.py)."""
+    return A.evaluate_raw(A.CAR1, rules, frac, direction)
+
+
+def code_mtime() -> float:
+    """Newest modification time of the code that defines a built graph (cache invalidation)."""
+    here = Path(__file__)
+    return max(here.stat().st_mtime, here.with_name("access.py").stat().st_mtime)
 
 
 def _speed_limit_kph(rules, frac: float, direction: str) -> float:
@@ -218,7 +203,81 @@ def _split_line(coords: np.ndarray, cum: np.ndarray, fracs: list[float]) -> list
     return pieces
 
 
-def build_graph(segments_parquet: Path, log=print) -> RoadGraph:
+def build_graph(segments_parquet: Path, log=print, profile: "A.Profile | None" = None) -> RoadGraph:
+    """The monolithic graph for one access profile (default `car@1`, the shipped car graph).
+
+    Directed pieces the profile may not use are dropped; bans are those the profile keeps. Any other
+    profile gives a graph with the same nodes, the same piece enumeration and the same columns, with
+    `meta["access_profile"]` set to its key (car@1 graphs carry no such key, as before)."""
+    profile = profile or A.CAR1
+    b = _build(Path(segments_parquet), (profile,), log)
+    g = b.graph(0)
+    if profile != A.CAR1:
+        g.meta["access_profile"] = profile.key
+    log(f"graph: {g.n_nodes} nodes, {g.n_edges} directed edges, {len(g.signs)} signed transitions, "
+        f"{len(g.banned)} turn restrictions")
+    return g
+
+
+@dataclass
+class _Built:
+    """One build pass in parquet order, keeping every directed piece that ANY of `profiles` allows.
+
+    `allow[k]` / `aflags[k]` are profile k's verdict per kept edge; `banned[k]` its bans (pairs of kept
+    edges both allowed in k). `flags` holds the profile-independent flags (class subtype, tunnel, bridge).
+    Edge order is build order. Used by `build_graph` (one profile) and `engine.union` (several)."""
+    profiles: tuple
+    arrays: dict
+    names: list
+    refs: list
+    seg_ids: list
+    signs: dict
+    banned: list
+    allow: np.ndarray       # (n_profiles, n_edges) bool
+    aflags: np.ndarray      # (n_profiles, n_edges) int32
+    meta: dict
+
+    def graph(self, k: int) -> RoadGraph:
+        """RoadGraph of profile k: the kept edges it allows, in build order, flags = base | its own."""
+        edges = np.nonzero(self.allow[k])[0]
+        a = self.arrays
+        n_all = len(a["src"])
+        whole = len(edges) == n_all
+        remap = None
+        if not whole:
+            remap = np.full(n_all, -1, dtype=np.int64)
+            remap[edges] = np.arange(len(edges))
+        pick = (lambda x: x) if whole else (lambda x: x[edges])
+        goff, geom = a["geom_off"], a["geom"]
+        if whole:
+            off, gsel = goff, geom
+        else:
+            lens = goff[edges + 1] - goff[edges]
+            off = np.zeros(len(edges) + 1, dtype=np.int64)
+            off[1:] = np.cumsum(lens)
+            idx = np.repeat(goff[edges] - off[:-1], lens) + np.arange(off[-1])
+            gsel = geom[idx]
+
+        def rm(pairs):
+            if whole:
+                return dict(pairs) if isinstance(pairs, dict) else set(pairs)
+            if isinstance(pairs, dict):
+                return {(int(remap[f]), int(remap[t])): v for (f, t), v in pairs.items()
+                        if remap[f] >= 0 and remap[t] >= 0}
+            return {(int(remap[f]), int(remap[t])) for f, t in pairs if remap[f] >= 0 and remap[t] >= 0}
+
+        return RoadGraph(
+            node_lat=a["node_lat"], node_lon=a["node_lon"], src=pick(a["src"]), dst=pick(a["dst"]),
+            length_m=pick(a["length_m"]), cls=pick(a["cls"]),
+            flags=(pick(a["flags"]) | pick(self.aflags[k])).astype(np.int32),
+            speed_limit_kph=pick(a["speed_limit_kph"]), name_idx=pick(a["name_idx"]), ref_idx=pick(a["ref_idx"]),
+            seg_idx=pick(a["seg_idx"]), piece_idx=pick(a["piece_idx"]), forward=pick(a["forward"]),
+            geom_off=off, geom=gsel, bearing_start=pick(a["bearing_start"]), bearing_end=pick(a["bearing_end"]),
+            names=self.names, refs=self.refs, seg_ids=self.seg_ids, signs=rm(self.signs), banned=rm(self.banned[k]),
+            meta=dict(self.meta))
+
+
+def _build(segments_parquet: Path, profiles: tuple, log=print) -> _Built:
     cols = ["id", "names", "class", "subclass", "connectors", "road_flags", "access_restrictions",
             "speed_limits", "prohibited_transitions", "routes", "destinations", "geometry"]
     table = pq.read_table(segments_parquet, columns=cols)
@@ -234,6 +293,9 @@ def build_graph(segments_parquet: Path, log=print) -> RoadGraph:
     seg_ids: list[str] = []
 
     E = {k: [] for k in ["src", "dst", "len", "cls", "flags", "spd", "name", "ref", "seg", "piece", "fwd"]}
+    n_p = len(profiles)
+    allow: list[list[bool]] = [[] for _ in profiles]
+    aflag: list[list[int]] = [[] for _ in profiles]
     geoms: list[np.ndarray] = []
     # (seg_idx, connector_id) -> list of (edge, is_incoming)
     seg_conn_edges: dict[tuple[int, str], list[tuple[int, bool]]] = {}
@@ -284,6 +346,7 @@ def build_graph(segments_parquet: Path, log=print) -> RoadGraph:
         ref = "/".join(rr) or None
         n_i = intern(names, name_ix, name)
         r_i = intern(refs, ref_ix, ref)
+        rules = A.compile_rules(r["access_restrictions"])
         for pi, piece in enumerate(pieces):
             a, b = conns[pi]["connector_id"], conns[pi + 1]["connector_id"]
             if a == b:
@@ -308,15 +371,19 @@ def build_graph(segments_parquet: Path, log=print) -> RoadGraph:
                     node_index[v_id] = len(node_ll)
                     node_ll.append((piece[-1, 1], piece[-1, 0]))
             for direction, (u_id, v_id), g in (("forward", (a, b), piece), ("backward", (b, a), piece[::-1])):
-                ok, aflags = car_access(r["access_restrictions"], mid, direction)
-                if not ok:
+                app = A.applicable(rules, mid, direction) if rules else ()
+                verdicts = [A.evaluate(p, app) for p in profiles]
+                if not any(ok for ok, _ in verdicts):
                     continue
+                for k, (ok, af) in enumerate(verdicts):
+                    allow[k].append(ok)
+                    aflag[k].append(af)
                 e = len(E["src"])
                 E["src"].append(node_index[u_id])
                 E["dst"].append(node_index[v_id])
                 E["len"].append(plen)
                 E["cls"].append(CLASS_CODE[c])
-                E["flags"].append(flags | aflags)
+                E["flags"].append(flags)
                 E["spd"].append(_speed_limit_kph(r["speed_limits"], mid, direction))
                 E["name"].append(n_i)
                 E["ref"].append(r_i)
@@ -349,27 +416,27 @@ def build_graph(segments_parquet: Path, log=print) -> RoadGraph:
         for fe in edges_at(seg_i, fc, True):
             for te in edges_at(to_seg, tc, False):
                 signs[(fe, te)] = text
-    banned = set()
+    banned = [set() for _ in profiles]
     for seg_i, pt in pending_ban:
-        seq = pt.get("sequence") or []
-        if len(seq) != 1 or (pt.get("when") or {}).get("during"):
+        b = A.compile_ban(pt)
+        keep = [k for k, p in enumerate(profiles) if A.ban_applies(p, b)]
+        if not keep:
             continue
-        cm = _car_mode(pt.get("when"))
-        if cm is False:
-            continue
-        hop = seq[0]
-        to_seg = seg_lookup.get(hop.get("segment_id"))
+        conn, to_id = b.hops[0]
+        to_seg = seg_lookup.get(to_id)
         if to_seg is None:
             continue
-        heading = (pt.get("when") or {}).get("heading")
-        for fe in edges_at(seg_i, hop.get("connector_id"), True):
+        heading = b.heading
+        fh = b.final_heading
+        for fe in edges_at(seg_i, conn, True):
             if heading and (heading == "forward") != bool(E["fwd"][fe]):
                 continue
-            for te in edges_at(to_seg, hop.get("connector_id"), False):
-                fh = pt.get("final_heading")
+            for te in edges_at(to_seg, conn, False):
                 if fh and (fh == "forward") != bool(E["fwd"][te]):
                     continue
-                banned.add((fe, te))
+                for k in keep:
+                    if allow[k][fe] and allow[k][te]:
+                        banned[k].add((fe, te))
 
     off = np.zeros(len(geoms) + 1, dtype=np.int64)
     off[1:] = np.cumsum([len(g) for g in geoms])
@@ -379,7 +446,7 @@ def build_graph(segments_parquet: Path, log=print) -> RoadGraph:
     lasts = geom[off[1:] - 1]
     pens = geom[off[1:] - 2]
     nl = np.array(node_ll)
-    g = RoadGraph(
+    arrays = dict(
         node_lat=nl[:, 0], node_lon=nl[:, 1],
         src=np.array(E["src"], dtype=np.int32), dst=np.array(E["dst"], dtype=np.int32),
         length_m=np.array(E["len"]), cls=np.array(E["cls"], dtype=np.int8),
@@ -389,13 +456,13 @@ def build_graph(segments_parquet: Path, log=print) -> RoadGraph:
         forward=np.array(E["fwd"], dtype=bool), geom_off=off, geom=geom,
         bearing_start=bearing(starts[:, 0], starts[:, 1], seconds[:, 0], seconds[:, 1]),
         bearing_end=bearing(pens[:, 0], pens[:, 1], lasts[:, 0], lasts[:, 1]),
-        names=names, refs=refs, seg_ids=seg_ids, signs=signs, banned=banned,
-        meta=dict(table.schema.metadata and {k.decode(): v.decode() for k, v in table.schema.metadata.items()
-                                             if k.startswith(b"opennav")} or {}),
     )
-    log(f"graph: {g.n_nodes} nodes, {g.n_edges} directed edges, {len(signs)} signed transitions, "
-        f"{len(banned)} turn restrictions")
-    return g
+    meta = dict(table.schema.metadata and {k.decode(): v.decode() for k, v in table.schema.metadata.items()
+                                           if k.startswith(b"opennav")} or {})
+    n_e = len(E["src"])
+    return _Built(profiles=tuple(profiles), arrays=arrays, names=names, refs=refs, seg_ids=seg_ids, signs=signs,
+                  banned=banned, allow=np.array(allow, dtype=bool).reshape(n_p, n_e),
+                  aflags=np.array(aflag, dtype=np.int32).reshape(n_p, n_e), meta=meta)
 
 
 def _sign_text(labels) -> str | None:

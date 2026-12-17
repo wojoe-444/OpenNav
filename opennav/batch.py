@@ -124,8 +124,8 @@ def prebuilt_engine(points: list):
     from .engine import Engine
     name = region_for(points)  # ValueError when no region covers the points
     graph = region_dir(name) / "graph.pkl"
-    code = Path(__file__).with_name("engine") / "graph.py"
-    if not graph.exists() or graph.stat().st_mtime < code.stat().st_mtime:
+    from .engine.graph import code_mtime
+    if not graph.exists() or graph.stat().st_mtime < code_mtime():
         # Engine.load would rebuild (and possibly download) here; a batch must not.
         raise ProviderError(f"region {name!r} is not prebuilt; run `opennav data build --region {name}` first")
     return Engine.load(name)

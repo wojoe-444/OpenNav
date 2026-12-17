@@ -18,7 +18,7 @@ from pathlib import Path
 
 from ..data import overture
 from ..data.regions import REGIONS, region_dir
-from .graph import RoadGraph, build_graph
+from .graph import RoadGraph, build_graph, code_mtime
 from .profile import CostModel, Params
 from .search import Router
 
@@ -36,7 +36,7 @@ def build_command(name: str) -> str:
 def ensure_region(name: str, log=print, download: bool = False) -> Path:
     """The road graph for a region; returns the graph path.
 
-    A current graph is used as is. A missing or outdated graph (graph.py newer than the pickle)
+    A current graph is used as is. A missing or outdated graph (graph.py or access.py newer than the pickle)
     is rebuilt from the local segments file, which needs no network. Only with `download=True`
     (the explicit `opennav data build` command) are missing segments downloaded from Overture;
     otherwise a `RegionNotBuiltError` names the command to run.
@@ -46,7 +46,7 @@ def ensure_region(name: str, log=print, download: bool = False) -> Path:
     d = region_dir(name)
     graph_path = d / "graph.pkl"
     seg_path = d / "segments.parquet"
-    if graph_path.exists() and graph_path.stat().st_mtime >= Path(__file__).with_name("graph.py").stat().st_mtime:
+    if graph_path.exists() and graph_path.stat().st_mtime >= code_mtime():
         return graph_path
     if not seg_path.exists():
         if not download:
