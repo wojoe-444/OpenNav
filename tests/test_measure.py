@@ -157,6 +157,7 @@ def test_cgroup_meter_report_counts_oom_kills_during_the_run(tmp_path):
     assert rep["comparable_peak_bytes"] == 80_000_000  # anon at the highest sample
     assert rep["at_max_sample"]["file_mapped"] == 5_000_000  # reported, not compared
     assert rep["qualifying"] is True and rep["limit_problems"] == []
+    assert rep["limit_binding"] and rep["limit_reclaim_events"] == 7 and rep["max_sampled_anon"] == 80_000_000
 
 
 # ------------------------------------------------------------------------------------------- evaluation rules

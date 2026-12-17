@@ -210,6 +210,9 @@ def evaluate(meter_rep: dict, work: dict | None, *, target_peak: int | None, tol
         evidence = "pass (qualifying cgroup v2 measurement)"
     else:
         evidence = f"pass on a non-qualifying meter ({meter_rep.get('meter')}): proxy evidence only, not a gate pass"
+    if meter_rep.get("limit_binding"):
+        evidence += ("; the limit was binding (memory.peak = the cap, page cache reclaimed): this shows the run fits "
+                     "under the cap, not its unconstrained peak")
     return {"checks": checks, "all_checks_ok": all_ok, "accounting_reliable": bool(basis and basis["within"]),
             "ledger_vs_meter": lvm, "ledger_vs_meter_steady": steady, "qualifying": qualifying and all_ok,
             "gate_evidence": evidence}
@@ -281,7 +284,9 @@ def summary(rep: dict) -> str:
              f"{w.get('errors')} errors, route wall {w.get('route_wall_s')} s, "
              f"p50 {((w.get('latency_ms') or {}).get('p50'))} ms",
              f"peak: {mb(m.get('peak_bytes'))} [{m.get('peak_source')}], oom_kills {m.get('oom_kills')}, "
-             f"limit hits {m.get('memory_limit_hits')}",
+             f"limit hits {m.get('memory_limit_hits')}"
+             + (f", LIMIT BINDING (reclaim events {m.get('limit_reclaim_events')}, max sampled anon "
+                f"{mb(m.get('max_sampled_anon'))})" if m.get("limit_binding") else ""),
              f"ledger {mb(lvm.get('ledger_bytes'))} vs meter {mb(lvm.get('meter_bytes'))}: "
              f"{lvm.get('relative_difference')} at peak; after warm-up {mb(st.get('ledger_bytes'))} vs "
              f"{mb(st.get('meter_bytes'))}: {st.get('relative_difference')}",

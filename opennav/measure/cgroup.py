@@ -145,6 +145,7 @@ class CgroupMeter:
         self.setup_notes: list[str] = []
         self.samples = 0
         self.max_sample: dict = {}
+        self.max_anon = 0
         self.sync_dir: Path | None = None
         self.steady: dict | None = None
         self._stop = threading.Event()
@@ -236,8 +237,9 @@ class CgroupMeter:
             return
         self.samples += 1
         cur = int(cur)
+        st = _kv(self.path, "memory.stat")
+        self.max_anon = max(self.max_anon, st.get("anon") or 0)
         if cur >= self.max_sample.get("memory_current", -1):
-            st = _kv(self.path, "memory.stat")
             self.max_sample = {"memory_current": cur, "anon": st.get("anon"), "file": st.get("file"),
                                "file_mapped": st.get("file_mapped"), "shmem": st.get("shmem"),
                                "kernel": st.get("kernel"), "t": round(time.monotonic() - self._t0, 3)}
@@ -278,6 +280,9 @@ class CgroupMeter:
         problems = limits_check(after, self.memory_max, self.cpus)
         ms = self.max_sample
         comparable = ms.get("anon")
+        peak = after.get("memory_peak")
+        reclaim = ev_a.get("max", 0) - ev_b.get("max", 0)
+        binding = peak is not None and (peak >= self.memory_max - (1 << 20) or reclaim > 0)
         return {
             "meter": self.kind, "qualifying": not problems, "mode": self.mode, "cgroup": str(self.path),
             "limits_requested": {"memory_max": self.memory_max, "swap_max": 0, "cpus": self.cpus},
@@ -290,7 +295,11 @@ class CgroupMeter:
             "comparable_source": "anon (memory.stat) at the highest sampled memory.current; file_mapped is reported "
                                  "but not compared (shared pages are charged once per group, RSS counts them per "
                                  "process)",
-            "at_max_sample": ms, "steady": self.steady, "samples": self.samples, "sample_hz": round(1 / self.interval, 1),
+            "at_max_sample": ms, "steady": self.steady, "samples": self.samples,
+            "max_sampled_anon": self.max_anon or None, "limit_reclaim_events": reclaim, "limit_binding": binding,
+            "binding_note": ("memory.peak reached the cap and the kernel reclaimed (memory.events max +"
+                             f"{reclaim}): the run fits under the limit, but the peak is the cap, not the "
+                             "unconstrained demand; see max_sampled_anon and an uncapped run") if binding else None, "sample_hz": round(1 / self.interval, 1),
             "oom_kills": oom_kills, "memory_events": ev_a, "memory_events_before": ev_b,
             "swap_current": after.get("memory_swap_current"),
             "cpu_seconds": cpu_s, "avg_cpus": (cpu_s / wall) if cpu_s is not None and wall else None,
