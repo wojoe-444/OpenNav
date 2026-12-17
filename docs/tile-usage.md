@@ -4,7 +4,8 @@ Implements the first executable slice of #57 against the design in [national-til
 (#56). Code: `opennav/tiles/`. Tests: `tests/test_tiles.py`, `tests/test_tiles_cli.py`. The monolithic
 engine (`opennav.engine`, `Engine`, `opennav serve/route/score`) is **unchanged** and is the oracle for
 every parity test. Nothing here is national, fast, or memory-certified; see "Not done" below. The package can be
-built in bounded memory by the streaming builder (below); no package larger than Atlanta has been built yet.
+built in bounded memory by the streaming builder (below). A 25 M-edge multi-state package has been built and measured
+(work-plan step 8): see [multistate-results.md](multistate-results.md).
 
 ## Use
 
@@ -161,7 +162,8 @@ results.
 | Input parquet | 57 MB for 357,000 rows | ~5-6 GB for ~35 M rows (2.83 edges per row) |
 
 A multi-state package of ~15 M edges scales the same way: ~3.4 GB package, ~7 GB peak disk, a few minutes on
-16 cores (estimate).
+16 cores (estimate). **Measured since then** ([multistate-results.md](multistate-results.md)): 24,998,416 edges in
+1,605 s with 4 workers on this laptop, a 6.19 GB package (247 B/edge) and 12.7 GB peak disk.
 
 ## Package layout
 
@@ -253,8 +255,9 @@ oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the
 * No guidance sidecar (names, signs); no alternatives; no multi-hop restrictions (inherited).
 * No `tiles diff`, no package signing, no concurrent-worker sharing (each process has its own cache).
 * `build_tiles_from_parquet` and `build_tiles(graph)` still materialise the whole graph; use `build-streaming` for
-  anything larger than a metro. Nothing larger than Atlanta has been built yet: the multi-state and national
-  runs (work-plan steps 8 and 9) are not done, and the national figures above are estimates.
+  anything larger than a metro. The multi-state run (work-plan step 8) is in
+  [multistate-results.md](multistate-results.md). The national run (step 9) is not done, so the national figures
+  above are estimates.
 * The streaming builder keeps the oracle's semantics, including its quirks: `vehicle`-conditioned bans
   apply to cars, `during` and multi-hop bans are dropped, and u-turns use the car out-degree. It calls
   `engine.access` (`car@1` for edges and bans, `hgv@1` for x-edges), exactly as `build_graph` and

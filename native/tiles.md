@@ -118,6 +118,18 @@ against the page budget; query scratch includes one f64 per ghost plus temporary
 reverse-search arrays for the augmented graph and one target tile. No resident full
 road network or precomputed minute matrix. Existing sidecars benefit without rebuilding.
 
+**Larger packages.** These defaults suit a metro (BOUND_LIMITS in `native_pages.py`). A multi-state package has
+far more ghosts (635,347 at 1,667 tiles), so the bound graph is skipped by default. To keep it, pass a coarser
+cell and higher limits:
+`prepare_pages(..., bounds_cell_deg=0.05, bounds_limits=dict(max_tiles=100_000, max_ghosts=5_000_000,
+max_groups=300_000, max_arcs=30_000_000))`. A coarser cell only loosens the bound: it stays a valid lower bound,
+and routes stay exact (tested). The returned stats report `bound_groups`, `bound_arcs` and `bounds_skipped`
+(with the reason). `prepare_bounds(store, pages, cell_deg=...)` recomputes only `bounds.bin` of an existing
+sidecar. It rewrites the index, so run it offline with no router open. `prepare_pages(..., workers=N)` and
+`prepare_bounds(..., workers=N)` spread the per-tile work (pages, snap blocks, bound groups and arcs, transit
+cores) over N spawned processes. Results are written in tile order, so the sidecar is byte-identical to
+`workers=1` (tested). Measurements at that scale are in [docs/multistate-results.md](../docs/multistate-results.md).
+
 ### Optional spatial snap blocks
 
 Use `prepare_pages(store, directory, fine_bounds=True, snap_index=True)` for repeated

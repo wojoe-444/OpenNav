@@ -268,46 +268,6 @@ impl BoundsGraph {
         }
         Some(self.lookup[base + ghost] as usize)
     }
-
-    #[inline]
-    fn remaining_of(&self, tile: usize, ghost: usize, group_dist: &[f64]) -> Option<f64> {
-        let grp = self.group_of(tile, ghost)?;
-        Some(group_dist[grp])
-    }
-
-    fn solve(&self, seeds: &[(usize, f64)], group_dist: &mut Vec<f64>) {
-        group_dist.clear();
-        group_dist.resize(self.n_groups, f64::INFINITY);
-        let mut heap = BinaryHeap::with_capacity(seeds.len().max(64));
-        for &(grp, d) in seeds {
-            if d < group_dist[grp] {
-                group_dist[grp] = d;
-                heap.push(Item {
-                    cost: d,
-                    node: grp as u32,
-                });
-            }
-        }
-        while let Some(Item { cost, node }) = heap.pop() {
-            let u = node as usize;
-            if cost > group_dist[u] {
-                continue;
-            }
-            let start = self.indptr[u] as usize;
-            let end = self.indptr[u + 1] as usize;
-            for a in start..end {
-                let v = self.indices[a] as usize;
-                let nd = cost + self.data[a];
-                if nd < group_dist[v] {
-                    group_dist[v] = nd;
-                    heap.push(Item {
-                        cost: nd,
-                        node: v as u32,
-                    });
-                }
-            }
-        }
-    }
 }
 
 #[no_mangle]
@@ -1421,7 +1381,13 @@ pub struct QueryV2 {
     goal_tiles: Vec<GoalTile>,
     goal_index: Vec<u32>, // per tile: index in goal_tiles or NONE
     start_tiles: Vec<StartTile>,
+    // Lazy reverse Dijkstra over the bound graph (seeded by `solve_bounds`, advanced by `remaining_bound`):
+    // a group is settled only when the search asks for it, so the work is a disk around the target whose
+    // radius is about the route cost, not the whole package.
     group_dist: Vec<f64>,
+    group_done: Vec<bool>,
+    group_heap: BinaryHeap<Item>,
+    tile_heap: BinaryHeap<Item>, // (tile minimum, tile), lazily deleted
     bounds: Option<*const BoundsGraph>,
     offset: f64,
     limit: u32,
@@ -1453,6 +1419,9 @@ impl QueryV2 {
             goal_index: vec![NONE; n_tiles],
             start_tiles: Vec::new(),
             group_dist: Vec::new(),
+            group_done: Vec::new(),
+            group_heap: BinaryHeap::new(),
+            tile_heap: BinaryHeap::new(),
             bounds,
             offset: targets.iter().map(|e| e.seconds).fold(0.0, f64::max) + 1.0,
             limit,
@@ -1592,22 +1561,63 @@ impl QueryV2 {
                 }
             }
         }
-        bg.solve(&seeds, &mut self.group_dist);
+        self.group_dist.clear();
+        self.group_dist.resize(bg.n_groups, f64::INFINITY);
+        self.group_done.clear();
+        self.group_done.resize(bg.n_groups, false);
+        self.group_heap.clear();
+        for (grp, d) in seeds {
+            if d < self.group_dist[grp] {
+                self.group_dist[grp] = d;
+                self.group_heap.push(Item { cost: d, node: grp as u32 });
+            }
+        }
         for (t, w) in self.work.iter_mut().enumerate() {
             w.orig_edges = bg.sizes[t][0] as usize;
         }
         Ok(())
     }
 
+    /// Lower bound on the remaining cost from a ghost to the target: the group's exact reverse distance,
+    /// settling groups on demand. Once a complete route is known, groups at or beyond its cost are not
+    /// settled: the heap minimum (a valid lower bound for every unsettled group, and >= best) is returned.
     #[inline]
-    unsafe fn remaining_bound(&self, tile: usize, ghost_slot: u32) -> Result<f64, i32> {
+    unsafe fn remaining_bound(&mut self, tile: usize, ghost_slot: u32) -> Result<f64, i32> {
         let Some(bg_ptr) = self.bounds else {
             return Ok(0.0);
         };
         let bg = &*bg_ptr;
         let orig_edges = bg.sizes[tile][0] as usize;
         let ghost = (ghost_slot as usize).checked_sub(orig_edges).ok_or(INVALID)?;
-        bg.remaining_of(tile, ghost, &self.group_dist).ok_or(INVALID)
+        let grp = bg.group_of(tile, ghost).ok_or(INVALID)?;
+        if self.group_done[grp] {
+            return Ok(self.group_dist[grp]);
+        }
+        loop {
+            let Some(&Item { cost, node }) = self.group_heap.peek() else {
+                return Ok(self.group_dist[grp]); // never reached: infinite
+            };
+            if cost >= self.best {
+                return Ok(cost);
+            }
+            self.group_heap.pop();
+            let u = node as usize;
+            if self.group_done[u] || cost > self.group_dist[u] {
+                continue;
+            }
+            self.group_done[u] = true;
+            for a in bg.indptr[u] as usize..bg.indptr[u + 1] as usize {
+                let v = bg.indices[a] as usize;
+                let nd = cost + bg.data[a];
+                if !self.group_done[v] && nd < self.group_dist[v] {
+                    self.group_dist[v] = nd;
+                    self.group_heap.push(Item { cost: nd, node: v as u32 });
+                }
+            }
+            if u == grp {
+                return Ok(cost);
+            }
+        }
     }
 
     unsafe fn arrive_at_ghost(
@@ -1682,8 +1692,13 @@ impl QueryV2 {
             is_ghost: true,
             core_node: NONE,
         });
-        work.minimum = Some(work.minimum.unwrap_or(f64::INFINITY).min(bound));
+        let minimum = work.minimum.unwrap_or(f64::INFINITY).min(bound);
+        let changed = work.minimum != Some(minimum);
+        work.minimum = Some(minimum);
         work.queue.push(Item { cost, node });
+        if changed {
+            self.tile_heap.push(Item { cost: minimum, node: target_tile });
+        }
         Ok(())
     }
 
@@ -1862,19 +1877,19 @@ impl QueryV2 {
         Ok(())
     }
 
-    fn next(&self) -> Option<u32> {
-        self.work
-            .iter()
-            .enumerate()
-            .filter_map(|(tile, work)| {
-                let cost = work.minimum?;
-                (cost < self.best).then_some(Item {
-                    cost,
-                    node: tile as u32,
-                })
-            })
-            .max()
-            .map(|item| item.node)
+    /// The tile with the smallest queued minimum (ties: smallest tile id), if below the best route.
+    /// A heap with lazy deletion: an entry is current only while it equals its tile's `minimum`, so this
+    /// does not scan every tile per sweep (that was O(tiles) per sweep: ~20 M steps per long trip nationally).
+    fn next(&mut self) -> Option<u32> {
+        while let Some(&Item { cost, node }) = self.tile_heap.peek() {
+            let current = self.work[node as usize].minimum.is_some_and(|m| m.to_bits() == cost.to_bits());
+            if !current {
+                self.tile_heap.pop();
+                continue;
+            }
+            return (cost < self.best).then_some(node);
+        }
+        None
     }
 
     unsafe fn sweep_core(&mut self, page: &CorePage, alpha: f64, beta: f64) -> Result<(), i32> {

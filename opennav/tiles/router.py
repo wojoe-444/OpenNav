@@ -111,7 +111,8 @@ class TileRouter:
         hi = np.c_[ext[:, 1] * k[0], ext[:, 3] * k[1]]
         gap = np.maximum(np.maximum(lo - q, q - hi), 0.0)
         tdist = np.hypot(gap[:, 0], gap[:, 1])
-        order = [int(t) for t in np.argsort(tdist, kind="stable") if np.isfinite(tdist[t]) and tdist[t] <= self.r_max_m]
+        order = np.argsort(tdist, kind="stable")
+        order = order[np.isfinite(tdist[order]) & (tdist[order] <= self.r_max_m)].tolist()
         best_d = math.inf
         cands = []  # (distance, edge_key, piece_key, tile, local, p)
         for t in order:
