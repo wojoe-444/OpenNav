@@ -92,6 +92,8 @@ is the one frozen (SHA-256 `9920b7a2…`).
 
 `tests/test_access.py` compares car@1 with a verbatim copy of the old `car_access` on the whole corpus. It
 also tests hgv@1, bans, profile hashing, the union layout and package, and P7 on a 207-edge truck town.
+P7 here runs on the monolithic union package. Tile-level P7 needs per-profile arcs, bans and node context
+from the tile builder.
 
 ## Measured results (G1)
 
@@ -132,4 +134,24 @@ only the flags that differ from car, and the build positions of the 2,556 group-
 The Atlanta builds peaked at about 2.4-2.5 GB working set, the same for car-only and union, because the whole
 parquet is read as Python objects.
 
-P7 on Atlanta (1,000 pairs per profile) is reported separately when it finishes.
+## Measured results (P7, Atlanta)
+
+The 1,000 origin/destination pairs were random graph nodes (seed 56007), each jittered by up to 0.0004 degrees.
+Even-numbered pairs ran in free flow and odd-numbered pairs with traffic at Tue 08:00 local. The search used
+`Router.search` with `alternatives=0`, and each run was a separate process. Car and hgv were both routed from
+the same union package (`view("car@1")`, `view("hgv@1")`). Each was compared with its own monolithic oracle:
+for car, the `graph.pkl` built by the **base code at `c212efd`**; for hgv, `build_graph(parquet,
+profile=HGV1)`. A result is identical when the edge-key path, routing cost and ETA are exactly equal, or when
+both runs fail with the same error.
+
+| Profile | Pairs | Identical to its oracle | Routed | No route (identical in both) | Worst cost difference |
+|---|---:|---:|---:|---:|---:|
+| car@1 | 1,000 | **1,000** | 980 | 20 (18 disconnected, 2 no non-highway road within 64 vertices) | 0.0 s |
+| hgv@1 | 1,000 | **1,000** | 945 | 55 (53 disconnected, the same 2 snap failures) | 0.0 s |
+
+The two profiles really differ on this data. Of the 945 pairs both routed, 489 take a different path. The
+median hgv/car ETA ratio on those pairs is 1.085, because hgv@1 uses car speeds and only the route changes.
+Another 35 pairs route for car and not for hgv, and none the other way.
+
+Each run took 12-13 minutes for 1,000 searches, with a peak working set of about 1.0-1.3 GB. This is the
+monolithic O(graph) search; P7 checks correctness, not speed.
