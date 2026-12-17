@@ -88,52 +88,61 @@ def origin_tile(trip: tuple, boundaries: list[int] | None) -> int | None:
     return bisect.bisect_right(boundaries, morton_code(*trip[2]))
 
 
-def make_chunks(trips: list, chunk: int, schedule: str) -> list[list]:
-    """Cut trips into chunks. "origin": sorted by the Morton code of the origin point, which orders them by
-    origin tile (tiles are contiguous Morton ranges) and by position inside a tile; ties and unparsable rows
-    keep input order (unparsable rows last). "input": input order. Trip indices are fixed before dispatch,
-    so results do not depend on the order (they are written back by index)."""
+def order_trips(trips: list, schedule: str) -> list:
+    """The dispatch order. "origin": by the Morton code of the origin point, which orders trips by origin tile
+    (tiles are contiguous Morton ranges) and by position inside a tile; ties keep input order and unparsable
+    rows go last. "input": input order. Trip indices are fixed before dispatch and results are written back by
+    index, so the order never changes the output."""
     if schedule == "origin":
-        order = sorted(trips, key=lambda t: (0, morton_code(*t[2]), t[0]) if t[2] is not None else (1, 0, t[0]))
-    elif schedule == "input":
-        order = list(trips)
-    else:
-        raise ValueError("schedule must be 'origin' or 'input'")
-    return [order[s:s + chunk] for s in range(0, len(order), chunk)]
+        return sorted(trips, key=lambda t: (0, morton_code(*t[2]), t[0]) if t[2] is not None else (1, 0, t[0]))
+    if schedule == "input":
+        return list(trips)
+    raise ValueError("schedule must be 'origin' or 'input'")
 
 
 class ChunkScheduler:
-    """Dynamic hand-out of chunks to workers (design 9.2). With `affinity`, worker w owns a contiguous run of
-    the (origin-sorted) chunks, so the workers' origin tiles are mostly disjoint; a worker that runs out
-    steals from the far end of the run with the most chunks left. Without it, all workers take the next chunk
-    of one shared list (input-order behaviour before 9.2)."""
+    """Dynamic hand-out of work to workers (design 9.2), one piece in flight per worker.
 
-    def __init__(self, chunks: list, workers: int, affinity: bool):
+    affinity=True ("origin"): worker w owns a contiguous run of the origin-sorted trips, so the workers' origin
+    tiles are mostly disjoint. Pieces are guided: at most `chunk` trips and at most half of what is left in the
+    run, so a run ends in small pieces. A worker whose run is empty steals half (at most `chunk`) of the
+    largest remaining run, from its far end. Cost per trip varies a lot (a trip that pages in many tiles costs
+    10x the median), so fixed-size final pieces would leave one worker running alone at the end.
+    affinity=False ("input"): one shared list in input order, fixed pieces of `chunk` trips (the behaviour
+    before 9.2)."""
+
+    def __init__(self, order: list, chunk: int, workers: int, affinity: bool):
+        self.chunk = max(1, int(chunk))
         self.affinity = affinity
+        n = len(order)
         if affinity:
-            n = len(chunks)
-            self.owned = [deque(range(w * n // workers, (w + 1) * n // workers)) for w in range(workers)]
+            self.owned = [deque(order[w * n // workers:(w + 1) * n // workers]) for w in range(workers)]
         else:
-            self.owned = [deque(range(len(chunks)))]
-        self.chunks = chunks
-        self.log = {w: {"chunks": 0, "stolen": 0, "trips": 0} for w in range(workers)}
+            self.owned = [deque(order)]
+        self.log = {w: {"pieces": 0, "stolen": 0, "trips": 0, "stolen_trips": 0, "cpu_ms": 0.0}
+                    for w in range(workers)}
+
+    def _size(self, left: int) -> int:
+        return min(self.chunk, max(1, -(-left // 2))) if self.affinity else min(self.chunk, left)
 
     def next(self, w: int):
         own = self.owned[w] if self.affinity else self.owned[0]
-        stolen = False
         if own:
-            ci = own.popleft()
+            piece = [own.popleft() for _ in range(self._size(len(own)))]
+            stolen = False
         else:
             victim = max(self.owned, key=len)
             if not victim:
                 return None
-            ci = victim.pop()
+            piece = [victim.pop() for _ in range(self._size(len(victim)))][::-1]
             stolen = True
         rec = self.log[w]
-        rec["chunks"] += 1
-        rec["stolen"] += stolen
-        rec["trips"] += len(self.chunks[ci])
-        return self.chunks[ci]
+        rec["pieces"] += 1
+        rec["trips"] += len(piece)
+        if stolen:
+            rec["stolen"] += 1
+            rec["stolen_trips"] += len(piece)
+        return piece
 
 
 def _departure(text: str) -> datetime:
@@ -375,7 +384,7 @@ def run(spec: dict) -> dict:
         t_route = time.perf_counter()
         chunk = max(1, int(spec.get("chunk", 500)))
         mode = spec.get("schedule") or "origin"
-        sched = ChunkScheduler(make_chunks(trips, chunk, mode), workers, affinity=mode == "origin")
+        sched = ChunkScheduler(order_trips(trips, mode), chunk, workers, affinity=mode == "origin")
         given: dict[int, list] = {w: [] for w in range(workers)}
 
         def hand_out(w):
@@ -391,6 +400,7 @@ def run(spec: dict) -> dict:
             if msg[0] == "chunk":
                 for r in msg[2]:
                     results[r[0]] = r
+                sched.log[msg[1]]["cpu_ms"] += sum(r[5] for r in msg[2])
                 hand_out(msg[1])
             elif msg[0] == "done":
                 done += 1
@@ -402,8 +412,9 @@ def run(spec: dict) -> dict:
         route_wall = time.perf_counter() - t_route
         bounds = package_boundaries(spec.get("package"))
         tiles_of = {w: {origin_tile(trips[i], bounds) for i in idx} - {None} for w, idx in given.items()}
-        schedule = {"mode": mode, "chunk": chunk, "chunks": len(sched.chunks),
-                    "workers": {str(w): {**sched.log[w], "origin_tiles": len(tiles_of[w])} for w in range(workers)},
+        schedule = {"mode": mode, "chunk": chunk,
+                    "workers": {str(w): {**sched.log[w], "cpu_ms": round(sched.log[w]["cpu_ms"], 1),
+                                         "origin_tiles": len(tiles_of[w])} for w in range(workers)},
                     "origin_tiles_shared": len(set.intersection(*tiles_of.values())) if bounds and workers else None}
         if not fatal:
             steady = steady_handshake(spec, ledger.total + sum(r["total"] for r in worker_reports), workers + 1)

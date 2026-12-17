@@ -8,7 +8,7 @@ import sys
 import numpy as np
 import pytest
 
-from opennav.measure.workload import ChunkScheduler, make_chunks, morton_code, origin_tile
+from opennav.measure.workload import ChunkScheduler, morton_code, order_trips, origin_tile
 from opennav.tiles import fileio
 from opennav.tiles.keys import morton
 
@@ -70,10 +70,9 @@ def _trips(n, seed=1):
     return out
 
 
-def test_origin_chunks_are_sorted_by_origin_tile_with_bad_rows_last():
+def test_origin_order_is_by_origin_tile_with_bad_rows_last():
     trips = _trips(50)
-    chunks = make_chunks(trips, 7, "origin")
-    flat = [t for c in chunks for t in c]
+    flat = order_trips(trips, "origin")
     assert sorted(t[0] for t in flat) == list(range(50)) and flat[-1][1] == "bad"
     codes = [morton_code(*t[2]) for t in flat[:-1]]
     assert codes == sorted(codes)
@@ -81,13 +80,13 @@ def test_origin_chunks_are_sorted_by_origin_tile_with_bad_rows_last():
     tiles = [origin_tile(t, bounds) for t in flat[:-1]]
     assert tiles == sorted(tiles)
     assert origin_tile(flat[-1], bounds) is None
-    assert [t[0] for c in make_chunks(trips, 7, "input") for t in c] == list(range(50))
+    assert [t[0] for t in order_trips(trips, "input")] == list(range(50))
 
 
 @pytest.mark.parametrize("workers", [1, 2, 3])
-def test_scheduler_hands_out_every_chunk_once_and_steals_from_the_far_end(workers):
-    chunks = make_chunks(_trips(100), 10, "origin")
-    s = ChunkScheduler(chunks, workers, affinity=True)
+def test_scheduler_hands_out_every_trip_once_in_guided_pieces(workers):
+    order = order_trips(_trips(100), "origin")
+    s = ChunkScheduler(order, 10, workers, affinity=True)
     seen = []
     # worker 0 is fast: it asks five times as often as the others
     while True:
@@ -95,17 +94,26 @@ def test_scheduler_hands_out_every_chunk_once_and_steals_from_the_far_end(worker
         got = [g for g in got if g is not None]
         if not got:
             break
-        seen.extend(id(g) for g in got)
-    assert sorted(seen) == sorted(id(c) for c in chunks)
+        for g in got:
+            assert 1 <= len(g) <= 10
+            assert [order.index(t) for t in g] == sorted(order.index(t) for t in g)  # pieces stay contiguous
+            seen.extend(t[0] for t in g)
+    assert sorted(seen) == list(range(100))
     log = s.log
-    assert sum(r["chunks"] for r in log.values()) == len(chunks)
     assert sum(r["trips"] for r in log.values()) == 100
     if workers > 1:
-        assert log[0]["stolen"] > 0 and log[0]["chunks"] > len(chunks) // workers
+        assert log[0]["stolen"] > 0 and log[0]["trips"] > 100 // workers
 
 
-def test_shared_scheduler_is_input_order():
-    chunks = make_chunks(_trips(30), 10, "input")
-    s = ChunkScheduler(chunks, 2, affinity=False)
-    assert s.next(1) is chunks[0] and s.next(0) is chunks[1] and s.next(1) is chunks[2] and s.next(0) is None
-    assert s.log[1]["stolen"] == 0
+def test_guided_pieces_shrink_at_the_end_of_a_run():
+    s = ChunkScheduler(order_trips(_trips(50), "origin"), 10, 1, affinity=True)
+    sizes = []
+    while (p := s.next(0)) is not None:
+        sizes.append(len(p))
+    assert sizes == [10, 10, 10, 10, 5, 3, 1, 1]
+
+
+def test_shared_scheduler_is_input_order_in_fixed_pieces():
+    s = ChunkScheduler(order_trips(_trips(30), "input"), 10, 2, affinity=False)
+    assert [t[0] for t in s.next(1)] == list(range(10)) and [t[0] for t in s.next(0)] == list(range(10, 20))
+    assert len(s.next(1)) == 10 and s.next(0) is None and s.log[1]["stolen"] == 0
