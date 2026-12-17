@@ -289,6 +289,48 @@ def test_anchored_traffic_reproduces_a_metro_inside_a_larger_package(tmp_path):
     assert any(tg[k] != v for k, v in ta.items())
 
 
+def test_anchor_masks_match_the_row_rule_and_allow_62_anchors(tmp_path):
+    """The vectorised per-batch anchor mask equals `_anchor_mask` row by row (touching edges included), and the
+    uint64 mask carries up to 62 anchors: metro A as the last of 62 anchors keeps its traffic columns bit for bit."""
+    from opennav.tiles.stream import MAX_ANCHORS, _anchor_mask, _anchor_masks
+    rng = random.Random(3)
+    anchors = [(f"m{i}", (w, s, w + rng.choice([0.5, 1.0]), s + 0.5))
+               for i, (w, s) in enumerate((rng.uniform(-5, 4), rng.uniform(-5, 4)) for _ in range(MAX_ANCHORS))]
+    boxes = [None]
+    for _ in range(400):
+        x0, y0 = rng.uniform(-6, 6), rng.uniform(-6, 6)
+        boxes.append({"xmin": x0, "xmax": x0 + rng.choice([0.0, 0.01, 0.7]), "ymin": y0,
+                      "ymax": y0 + rng.choice([0.0, 0.01, 0.7])})
+    w, s_, e, n = anchors[-1][1]
+    boxes.append({"xmin": e, "xmax": e + 1, "ymin": n, "ymax": n + 1})          # touches the last anchor's corner
+    got = _anchor_masks(boxes, anchors)
+    assert got[0] is None and got[-1] >> MAX_ANCHORS & 1 == 1
+    assert got[1:] == [_anchor_mask(b, None, anchors) for b in boxes[1:]]
+    assert any(m.bit_length() > 32 for m in got[1:])
+    assert _anchor_masks(boxes, []) == [1] * len(boxes)
+
+    rng = random.Random(12)
+    a_rows = rich_rows(rng, n=60, lon0=-0.02, lat0=33.0, prefix="a", conn_prefix="ca")
+    b_rows = rich_rows(rng, n=120, lon0=-1.0, lat0=35.0, prefix="b", conn_prefix="cb")
+    pa_ = write_parquet(a_rows, tmp_path / "a.parquet")
+    pab = write_parquet(a_rows + b_rows, tmp_path / "ab.parquet")
+    box_a = ("metro-a", (-0.03, 32.99, 0.03, 33.03))
+    alone = tmp_path / "alone"
+    build_tiles_streaming(pa_, alone, params=Params(), national=True, anchors=[box_a], tile_target_edges=15,
+                          workers=1, log=Q)
+    far = [(f"far{i}", (100.0 + i, 10.0, 100.5 + i, 10.5)) for i in range(MAX_ANCHORS - 2)]
+    many = tmp_path / "many"
+    m = build_tiles_streaming(pab, many, params=Params(), national=True,
+                              anchors=far + [("metro-b", (-1.05, 34.95, -0.95, 35.05)), box_a],
+                              tile_target_edges=15, workers=1, tuning=TINY, log=Q)
+    assert [d["name"] for d in m["traffic_domains"]][-1] == "metro-a" and len(m["traffic_domains"]) == MAX_ANCHORS
+    ta, tm = _traffic_by_key(alone), _traffic_by_key(many)
+    assert ta and all(tm[k] == v for k, v in ta.items())
+    assert any(v != (0.0, 0.0, 0.0) for k, v in tm.items() if k not in ta)    # metro B (bit 61) has traffic too
+    with pytest.raises(ValueError, match="at most 62"):
+        build_tiles_streaming(pab, tmp_path / "x", national=True, anchors=far + [box_a] * 3, log=Q)
+
+
 def test_bad_options_are_refused(tmp_path):
     pqt = write_parquet(fixture_rows(), tmp_path / "s.parquet")
     with pytest.raises(ValueError):
@@ -311,3 +353,12 @@ def test_cli_build_streaming_then_verify(tmp_path, capsys):
     assert tiles_main(["build-streaming", str(pqt), str(nat), "--tile-edges", "10", "--workers", "1", "--national",
                        "--anchor", "fx=-1,32,1,34"]) == 0
     assert json.loads((nat / "manifest.json").read_text())["builder"]["preset"] == "national@1"
+    af = tmp_path / "anchors.txt"
+    af.write_text("# comment\n\nfy=-1,32,0,34  # west half\nfz=0,32,1,34\n", encoding="utf-8")
+    nat2 = tmp_path / "nat2"
+    assert tiles_main(["build-streaming", str(pqt), str(nat2), "--tile-edges", "10", "--workers", "1", "--national",
+                       "--anchor", "fx=-1,32,1,34", "--anchors-file", str(af)]) == 0
+    doms = json.loads((nat2 / "manifest.json").read_text())["traffic_domains"]
+    assert [d["name"] for d in doms] == ["fx", "fy", "fz"]
+    from opennav.tiles.__main__ import read_anchors
+    assert len(read_anchors(Path(__file__).parents[1] / "benchmarks" / "national" / "us-anchors.txt")) == 50

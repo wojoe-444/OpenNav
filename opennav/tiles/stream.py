@@ -68,6 +68,7 @@ PIECE_BITS = 20                     # ord = row << 21 | piece << 1 | (end or dir
 ROW_SHIFT = PIECE_BITS + 1
 MAJOR_MAX_CLS = G.TERTIARY          # profile.MAJOR == {motorway .. tertiary}
 CELL_OFF = 1 << 23                  # packed urban cell key: domain << 48 | (gx + off) << 24 | (gy + off)
+MAX_ANCHORS = 62                    # anchor-mask bits 1..62 of a uint64 (bit 0 = domain 0, everything)
 U64 = np.uint64
 
 
@@ -248,6 +249,24 @@ def _anchor_mask(bb, geometry, anchors) -> int:
     return m
 
 
+def _anchor_masks(bboxes, anchors) -> list:
+    """`_anchor_mask` of every row whose `bbox` is present, vectorised over rows and anchors (same float
+    comparisons on the same Python floats); None where `bbox` is missing (the caller falls back to the row's
+    geometry). Without anchors, every row's mask is 1."""
+    n = len(bboxes)
+    if not anchors:
+        return [1] * n
+    nan = float("nan")
+    xy = np.array([(b["xmin"], b["xmax"], b["ymin"], b["ymax"]) if b is not None else (nan, nan, nan, nan)
+                   for b in bboxes], dtype=np.float64).reshape(n, 4)
+    a = np.array([b for _n, b in anchors], dtype=np.float64)          # (A, 4) west, south, east, north
+    hit = ((xy[:, 0:1] <= a[None, :, 2]) & (xy[:, 1:2] >= a[None, :, 0])
+           & (xy[:, 2:3] <= a[None, :, 3]) & (xy[:, 3:4] >= a[None, :, 1]))
+    bits = np.left_shift(np.uint64(1), np.arange(1, len(anchors) + 1, dtype=np.uint64))
+    m = (np.bitwise_or.reduce(np.where(hit, bits[None, :], np.uint64(0)), axis=1) | np.uint64(1)).tolist()
+    return [m[i] if bboxes[i] is not None else None for i in range(n)]
+
+
 def _hs(s: str) -> int:
     """`keys.h64` of an already-joined string (same bytes, same digest)."""
     v = int.from_bytes(hashlib.blake2b(s.encode(), digest_size=8).digest(), "little")
@@ -332,6 +351,7 @@ def _map_batch(job) -> dict:
         return v
 
     ids, at_all, cstart = cb_["conn_ids"], cb_["conn_at"], cb_["conn_start"]
+    am_rows = _anchor_masks(cb_["bbox"], o.anchors)
     for i in range(cb_["n"]):
         row = row_base + i
         bans_r = cb_["prohibited_transitions"][i]
@@ -354,7 +374,9 @@ def _map_batch(job) -> dict:
         if hi - lo > (1 << PIECE_BITS) - 1:
             raise ValueError(f"segment {cb_['id'][i]} has too many connectors")
         sid = cb_["id"][i]
-        am = _anchor_mask(cb_["bbox"][i], geometry, o.anchors)
+        am = am_rows[i]
+        if am is None:
+            am = _anchor_mask(None, geometry, o.anchors)
         segh = _hs("seg\x1f" + sid)
         sub = cb_["subclass"][i]
         base_flags = 0
@@ -478,7 +500,7 @@ def _map_batch(job) -> dict:
         "e_segh": np.array(E["segh"], dtype=U64), "e_ident": np.array(E["ident"], dtype=U64),
         "e_named": np.array(E["named"], dtype=np.uint8), "e_cls": np.array(E["cls"], dtype=np.int8),
         "e_flags": np.array(E["flags"], dtype=np.int32), "e_length": np.array(E["length"], dtype=np.float64),
-        "e_spd": np.array(E["spd"], dtype=np.float64), "e_am": np.array(E["am"], dtype=np.uint32),
+        "e_spd": np.array(E["spd"], dtype=np.float64), "e_am": np.array(E["am"], dtype=np.uint64),
         "e_vr": np.array(E["vr"], dtype=np.int32), "e_goff": goff,
         "e_geom": np.concatenate(geoms) if geoms else np.zeros((0, 2)),
     }
@@ -499,7 +521,7 @@ def _map_batch(job) -> dict:
     n_cols = {"ca": ca, "cb": np.array(N["cb"], dtype=U64), "oe": np.array(N["oe"], dtype=U64),
               "lat": np.array(N["lat"], dtype=np.float64), "lon": np.array(N["lon"], dtype=np.float64),
               "car": np.array(N["car"], dtype=np.uint8), "out": np.array(N["out"], dtype=np.uint8),
-              "seg": np.array(N["seg"], dtype=f"S{seg_w}"), "am": np.array(N["am"], dtype=np.uint32)}
+              "seg": np.array(N["seg"], dtype=f"S{seg_w}"), "am": np.array(N["am"], dtype=np.uint64)}
     order, off = _bucket_sort((ca % U64(H)).astype(np.int64), H)
     for k, v in n_cols.items():
         cols["n_" + k] = v[order]
@@ -553,7 +575,7 @@ def _node_reduce(job) -> dict:
                 parts.append({k: s.get("n_" + k, lo, hi) for k in _N_NAMES})
     empty = {"ca": np.zeros(0, U64), "cb": np.zeros(0, U64), "oe": np.zeros(0, U64), "lat": np.zeros(0),
              "lon": np.zeros(0), "car": np.zeros(0, np.uint8), "out": np.zeros(0, np.uint8),
-             "seg": np.zeros(0, "S1"), "am": np.zeros(0, np.uint32)}
+             "seg": np.zeros(0, "S1"), "am": np.zeros(0, np.uint64)}
     d = _concat(parts, _N_NAMES, empty)
     del parts
     ca, cb, oe = d["ca"], d["cb"], d["oe"]
@@ -588,7 +610,7 @@ def _node_reduce(job) -> dict:
     cols["lat_d0"] = np.sort(lat)
     if o.traffic == "anchored":
         for dom in range(1, o.n_domains):
-            m = np.flatnonzero((d["am"] >> np.uint32(dom)) & np.uint32(1))
+            m = np.flatnonzero((d["am"] >> np.uint64(dom)) & np.uint64(1))
             o3, st3 = _first_per_group(_end_sort_cols(o, oe[m], d["seg"][m]), ca[m], cb[m])
             cols[f"lat_d{dom}"] = np.sort(d["lat"][m][o3[st3]])
     _write(work / "nodes" / f"h{h:04d}.sp", cols)
@@ -832,7 +854,7 @@ def _edge_route(job) -> dict:
             if dom == 0:
                 sel = major
             else:
-                sel = major[((e["am"][major] >> np.uint32(dom)) & np.uint32(1)).astype(bool)]
+                sel = major[((e["am"][major] >> np.uint64(dom)) & np.uint64(1)).astype(bool)]
             if not len(sel):
                 continue
             kx = 111320.0 * math.cos(math.radians(lat0))
@@ -1139,7 +1161,7 @@ def _empty_own(heavy: bool) -> dict:
          "rkey": np.zeros(0, U64), "segh": np.zeros(0, U64), "ident": np.zeros(0, U64),
          "named": np.zeros(0, np.uint8), "cls": np.zeros(0, np.int8), "flags": np.zeros(0, np.int32),
          "length": np.zeros(0), "spd": np.zeros(0), "bs": np.zeros(0), "be": np.zeros(0),
-         "am": np.zeros(0, np.uint32), "vr": np.zeros(0, np.int32), "src_nkey": np.zeros(0, U64),
+         "am": np.zeros(0, np.uint64), "vr": np.zeros(0, np.int32), "src_nkey": np.zeros(0, U64),
          "dst_nkey": np.zeros(0, U64), "dst_tile": np.zeros(0, np.int64), "fwd": np.zeros(0, np.uint8)}
     if heavy:
         d["geom"] = np.zeros((0, 2))
@@ -1222,7 +1244,7 @@ def _traffic(geom, goff, am, ctx, urban_ck, urban_sm):
     else:
         dom = np.zeros(E, dtype=np.int64)
         for d in range(ctx["n_domains"] - 1, 0, -1):     # lowest anchor bit wins
-            dom[((am >> np.uint32(d)) & np.uint32(1)).astype(bool)] = d
+            dom[((am >> np.uint64(d)) & np.uint64(1)).astype(bool)] = d
         groups = [(d, np.flatnonzero(dom == d)) for d in range(1, ctx["n_domains"])]
     cell, ky, gamma = ctx["urban_radius_m"], 110540.0, ctx["urban_gamma"]
     for d, sel in groups:
@@ -1459,8 +1481,8 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
     anchors = list(anchors or [])
     if traffic == "anchored" and not anchors:
         raise ValueError("traffic='anchored' needs at least one anchor (name, (west, south, east, north))")
-    if len(anchors) > 30:
-        raise ValueError("at most 30 anchors")
+    if len(anchors) > MAX_ANCHORS:
+        raise ValueError(f"at most {MAX_ANCHORS} anchors")
     params = params or Params.load()
     files = _inputs(segments_parquet)
     out_dir = Path(out_dir)
