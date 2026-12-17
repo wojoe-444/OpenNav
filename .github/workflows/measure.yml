@@ -1,0 +1,138 @@
+name: Measure
+
+# Memory measurement under a real Linux cgroup v2 (docs/measurement.md, design #56 section 8).
+#
+# cgroup:  every PR / default-branch push. Synthetic data only, offline. Delegates a cgroup subtree to the
+#          runner user, then runs tests/test_measure.py with OPENNAV_CGROUP_TEST=1 so the CgroupMeter creates
+#          real groups (memory.max, memory.swap.max=0, 2 CPUs), kills an over-limit canary, and measures a
+#          2-worker tile batch.
+# atlanta: manual (workflow_dispatch) or a PR labelled `measure-atlanta`. Downloads Atlanta from Overture
+#          (~450 MB), builds the graph, a 64-tile package and prepared pages, then measures G0 (monolith load +
+#          100 routes) and the G6 proxy (64 tiles, 2 workers, 350 MB limit) with the qualifying cgroup meter
+#          after dropping the page cache. Reports are uploaded as artifacts.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: measure-${{ github.workflow }}-${{ github.ref }}-${{ github.event.label.name || 'all' }}
+  cancel-in-progress: true
+
+jobs:
+  cgroup:
+    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'pull_request' && github.event.action != 'labeled') ||
+      (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)
+    timeout-minutes: 20
+    env:
+      OPENNAV_NATIVE: "off"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e ".[dev]"
+      - name: Show cgroup v2, kernel and swap
+        run: |
+          uname -r; stat -fc %T /sys/fs/cgroup; cat /sys/fs/cgroup/cgroup.subtree_control; swapon --show || true
+      - name: Delegate a cgroup subtree to the runner user, then run the meter tests inside it
+        run: |
+          set -eux
+          D=/sys/fs/cgroup/opennav-ci
+          sudo mkdir -p $D/launcher
+          for c in memory cpu cpuset; do echo "+$c" | sudo tee /sys/fs/cgroup/cgroup.subtree_control || true; done
+          sudo chown -R "$(id -u):$(id -g)" $D
+          for c in memory cpu cpuset; do echo "+$c" > $D/cgroup.subtree_control || true; done
+          cat $D/cgroup.subtree_control
+          # this shell (and everything it starts) moves into the delegated subtree; moving a process between
+          # groups needs write access to their common ancestor, which the runner user now owns
+          echo $$ | sudo tee $D/launcher/cgroup.procs
+          cat /proc/self/cgroup
+          OPENNAV_CGROUP_TEST=1 OPENNAV_CGROUP_PARENT=$D \
+            python -m pytest -v -s tests/test_measure.py
+          python -m opennav tiles measure --help > /dev/null
+
+  atlanta:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.label.name == 'measure-atlanta')
+    timeout-minutes: 120
+    env:
+      OPENNAV_NATIVE: "off"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Paths under the runner's temp directory
+        run: |
+          echo "OPENNAV_DATA_DIR=$RUNNER_TEMP/opennav-data" >> "$GITHUB_ENV"
+          echo "W=$RUNNER_TEMP/measure" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install -e ".[dev]" psutil
+      - name: Build the native tile library
+        run: cargo build --release --lib --manifest-path native/Cargo.toml
+      - name: Download and build Atlanta (network; the only step that uses it)
+        run: python -m opennav data build --region atlanta
+      - name: Cut 64 tiles, write 100 seeded Atlanta trips, prepare pages
+        run: |
+          set -eux
+          mkdir -p $W
+          python -m benchmarks.native_tiles_atlanta build $W/atl64 --rows 100 --seed 52
+          python -m benchmarks.native_tiles_atlanta prepare $W/atl64 --pages $W/atl64-pages --fine-bounds --snap-index --transit-core
+          du -sh $OPENNAV_DATA_DIR/regions/atlanta $W/atl64 $W/atl64-pages
+      - name: Measure G0 and the G6 proxy in cgroups (page cache dropped before each run)
+        run: |
+          set -x
+          D=/sys/fs/cgroup/opennav-ci
+          sudo mkdir -p $D/launcher
+          for c in memory cpu cpuset; do echo "+$c" | sudo tee /sys/fs/cgroup/cgroup.subtree_control || true; done
+          sudo chown -R "$(id -u):$(id -g)" $D
+          for c in memory cpu cpuset; do echo "+$c" > $D/cgroup.subtree_control || true; done
+          cat $D/cgroup.subtree_control
+          echo $$ | sudo tee $D/launcher/cgroup.procs
+          G=$OPENNAV_DATA_DIR/regions/atlanta/graph.pkl
+          status=0
+          sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+          python -m opennav tiles measure --meter cgroup --cgroup-parent $D --engine monolith --graph $G \
+            --trips $W/atl64/trips.csv --limit 100 --memory-max 2000000000 --output $W/g0.csv \
+            --report $W/g0-linux.json --note "G0 on GitHub-hosted ubuntu-latest" \
+            || echo "G0: some checks failed (the monolith ledger counts numpy arrays only); see g0-linux.json"
+          for i in 1 2 3; do
+            sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+            python -m opennav tiles measure --meter cgroup --cgroup-parent $D --engine native-tiles \
+              --package $W/atl64 --pages $W/atl64-pages --trips $W/atl64/trips.csv --workers 2 --chunk 10 \
+              --cache-bytes 32000000 --memory-max 350000000 --target-peak 350000000 --output $W/g6-$i.csv \
+              --report $W/g6-linux-$i.json --note "G6 proxy run $i on GitHub-hosted ubuntu-latest" || status=1
+          done
+          # the 350 MB cap makes page cache reclaim at the limit; this run shows the unconstrained demand
+          sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+          python -m opennav tiles measure --meter cgroup --cgroup-parent $D --engine native-tiles \
+            --package $W/atl64 --pages $W/atl64-pages --trips $W/atl64/trips.csv --workers 2 --chunk 10 \
+            --cache-bytes 32000000 --memory-max 1000000000 --target-peak 350000000 --output $W/g6-uncapped.csv \
+            --report $W/g6-linux-uncapped.json --note "G6 uncapped (1 GB limit) on GitHub-hosted ubuntu-latest" \
+            || echo "uncapped G6: checks failed; see g6-linux-uncapped.json"
+          sha256sum $W/g6-*.csv $W/g0.csv
+          exit $status
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: measure-atlanta
+          path: |
+            ${{ runner.temp }}/measure/*.json
+            ${{ runner.temp }}/measure/*.csv

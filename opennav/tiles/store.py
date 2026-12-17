@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..measure.ledger import active_ledger
 from .build import MANIFEST, manifest_hash
 from .format import SCHEMA_VERSION, decode_tile
 from .keys import TileIntegrityError, TileMismatchError, morton, sha256_bytes
@@ -90,9 +91,10 @@ class TileCache:
     exceeds it for that moment and counts an `over_budget` event instead of failing the query.
     Eviction is purely a memory policy: results never depend on what the cache holds."""
 
-    def __init__(self, store: TileStore, max_bytes: int = 150_000_000):
+    def __init__(self, store: TileStore, max_bytes: int = 150_000_000, ledger=None):
         self.store = store
         self.max_bytes = int(max_bytes)
+        self.ledger = ledger if ledger is not None else active_ledger()  # opennav.measure.Ledger or None
         self._d: OrderedDict[int, object] = OrderedDict()
         self._pins: dict[int, int] = {}
         self.bytes = 0
@@ -106,15 +108,19 @@ class TileCache:
             victim = next((k for k in self._d if not self._pins.get(k)), None)
             if victim is None:
                 self.stats["over_budget"] += 1
-                return
+                break
             tile = self._d.pop(victim)
             self.bytes -= tile.nbytes
             self.stats["evictions"] += 1
+        if self.ledger is not None:
+            self.ledger.set("tile_cache", id(self), self.bytes)
 
     def resize(self) -> None:
         """Recount after tiles grew (derived arrays) and evict if over the cap."""
         self.bytes = sum(t.nbytes for t in self._d.values())
         self.stats["peak_bytes"] = max(self.stats["peak_bytes"], self.bytes)
+        if self.ledger is not None:
+            self.ledger.set("tile_cache", id(self), self.bytes)
         self._evict()
 
     @contextmanager
@@ -129,6 +135,8 @@ class TileCache:
             self.stats["bytes_read"] += self.store.tiles[tile_id]["bytes"]
             self._d[tile_id] = tile
             self.bytes += tile.nbytes
+            if self.ledger is not None:  # before eviction: both tiles are briefly resident
+                self.ledger.set("tile_cache", id(self), self.bytes)
         self._pins[tile_id] = self._pins.get(tile_id, 0) + 1
         self.stats["peak_bytes"] = max(self.stats["peak_bytes"], self.bytes)
         self._evict()

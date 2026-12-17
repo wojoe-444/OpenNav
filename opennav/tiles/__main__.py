@@ -1,6 +1,6 @@
 """python -m opennav.tiles build SEGMENTS.parquet OUT_DIR [--tile-edges N]
                        | build-streaming SEGMENTS OUT_DIR [--workers N] [--memory-mb MB] [--national ...]
-                       | verify PKG_DIR"""
+                       | verify PKG_DIR | measure ..."""
 from __future__ import annotations
 
 import argparse
@@ -21,8 +21,13 @@ def _anchor(s: str):
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["measure"]:
+        from ..measure.cli import main as measure_main
+        return measure_main(argv[1:])
     ap = argparse.ArgumentParser(prog="python -m opennav.tiles")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("measure", help="run routes under a memory meter and write a report (docs/measurement.md)")
     b = sub.add_parser("build", help="build a tile package from a local segments parquet (no network)")
     b.add_argument("parquet")
     b.add_argument("out")

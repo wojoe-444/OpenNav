@@ -127,7 +127,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 async function launch(exe) {
   const profile = mkdtempSync(path.join(os.tmpdir(), 'opennav-offline-'))
   const proc = spawn(exe, [
-    '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    '--headless=new', '--no-first-run', '--no-default-browser-check',
+    // No GPU on CI runners: render WebGL2 in software. Chrome 137+ only falls back to
+    // SwiftShader when it is explicitly allowed, so MapLibre would otherwise fail with
+    // "WebGL2 is required".
+    '--use-angle=swiftshader', '--enable-unsafe-swiftshader',
     '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-features=Translate,OptimizationHints,MediaRouter',
     // Belt and braces: even if the app asked for a remote host, it could not resolve.
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',

@@ -1,0 +1,317 @@
+"""Linux cgroup v2: read the group a process runs in, and run a workload in a limited group (`CgroupMeter`).
+
+The snapshot helpers are shared with `benchmarks/batch_benchmark.py` (#54), which imports them from here.
+Every value that cannot be read is None and is reported as unmeasured, never guessed.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+
+def _read(path) -> str | None:
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _cgroup_dir() -> Path | None:
+    """The cgroup v2 directory this process runs in, or None."""
+    line = _read("/proc/self/cgroup")
+    if not line or not (CGROUP_ROOT / "cgroup.controllers").exists():
+        return None
+    for entry in line.splitlines():
+        if entry.startswith("0::"):
+            return CGROUP_ROOT / entry[3:].lstrip("/")
+    return None
+
+
+def _cpu_limit(cpu_max: str | None) -> float | None:
+    if not cpu_max:
+        return None
+    quota, _, period = cpu_max.partition(" ")
+    if quota == "max" or not period.strip().isdigit() or not quota.isdigit() or int(period) == 0:
+        return None
+    return int(quota) / int(period)
+
+
+def _cpuset_count(text: str | None) -> int | None:
+    """Number of CPUs in a cpuset list such as '0-1,4'; None when unreadable or empty."""
+    if not text:
+        return None
+    total = 0
+    try:
+        for part in text.split(","):
+            lo, _, hi = part.partition("-")
+            total += int(hi or lo) - int(lo) + 1
+    except ValueError:
+        return None
+    return total or None
+
+
+def _cpuset_first(text: str | None, n: int) -> str | None:
+    """The first `n` CPUs of a cpuset list, as a cpuset list ('0-1')."""
+    if not text:
+        return None
+    cpus: list[int] = []
+    try:
+        for part in text.split(","):
+            lo, _, hi = part.partition("-")
+            cpus.extend(range(int(lo), int(hi or lo) + 1))
+    except ValueError:
+        return None
+    return ",".join(str(c) for c in cpus[:n]) if len(cpus) >= n else None
+
+
+def _kv(cg: Path, name: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for line in (_read(cg / name) or "").splitlines():
+        k, _, val = line.partition(" ")
+        if val.strip().isdigit():
+            out[k] = int(val)
+    return out
+
+
+def cgroup_snapshot(cg: Path | None = None) -> dict:
+    """Limits and counters of a cgroup (default: the one we run in); missing values are None."""
+    cg = cg or _cgroup_dir()
+    if cg is None:
+        return {"available": False}
+
+    def num(name: str) -> int | None:
+        t = _read(cg / name)
+        return int(t) if t and t.isdigit() else None
+
+    cpu_stat = _kv(cg, "cpu.stat")
+    return {"available": True, "path": str(cg), "memory_max": _read(cg / "memory.max"),
+            "memory_swap_max": _read(cg / "memory.swap.max"), "cpu_max": _read(cg / "cpu.max"),
+            "cpuset_cpus": _read(cg / "cpuset.cpus.effective"),
+            "memory_peak": num("memory.peak"), "memory_current": num("memory.current"),
+            "memory_swap_current": num("memory.swap.current"),
+            "cpu_usage_usec": cpu_stat.get("usage_usec"), "cpu_throttled": cpu_stat.get("nr_throttled"),
+            "events": _kv(cg, "memory.events")}
+
+
+def limits_check(snap: dict, memory_max: int, cpus: int) -> list[str]:
+    """Problems with the limits read back from a cgroup snapshot (empty = the requested limits hold)."""
+    notes = []
+    mem = snap.get("memory_max")
+    if not (mem and mem.isdigit() and int(mem) <= memory_max):
+        notes.append(f"memory.max is {mem!r}, need a byte count <= {memory_max}")
+    if snap.get("memory_swap_max") != "0":
+        notes.append(f"memory.swap.max is {snap.get('memory_swap_max')!r}, need '0'")
+    quota, pinned = _cpu_limit(snap.get("cpu_max")), _cpuset_count(snap.get("cpuset_cpus"))
+    if not ((quota is not None and quota <= cpus) or (pinned is not None and pinned <= cpus)):
+        notes.append(f"cpu.max {snap.get('cpu_max')!r} / cpuset.cpus.effective {snap.get('cpuset_cpus')!r}: "
+                     f"need a quota or pin of <= {cpus} CPUs")
+    if snap.get("memory_peak") is None:
+        notes.append("memory.peak unreadable (needs Linux >= 5.19)")
+    return notes
+
+
+def cgroup_available() -> bool:
+    return (CGROUP_ROOT / "cgroup.controllers").exists()
+
+
+class CgroupMeter:
+    """Run a command in a cgroup v2 group with memory.max, memory.swap.max=0 and a CPU limit; sample it.
+
+    mode "create": make a fresh child group under `parent` (needs write access to it and to the source and
+    destination `cgroup.procs`: in practice root, or a delegated subtree). The workload joins it before exec
+    (`preexec_fn`), so every byte it and its children charge is in the group, including file cache it reads
+    for the first time. When run as root via sudo the workload drops back to SUDO_UID/SUDO_GID.
+    mode "self": measure the group this process already runs in (e.g. `systemd-run --scope -p MemoryMax=...`);
+    the launcher's own few MB are then included.
+    """
+
+    kind = "linux-cgroup-v2"
+    qualifying = True
+
+    def __init__(self, memory_max: int, cpus: int = 2, *, mode: str = "create", parent: Path | None = None,
+                 sample_hz: float = 10.0, drop_privileges: bool = True):
+        if mode not in ("create", "self"):
+            raise ValueError("mode must be 'create' or 'self'")
+        self.memory_max, self.cpus, self.mode = int(memory_max), int(cpus), mode
+        self.parent = Path(parent) if parent else CGROUP_ROOT
+        self.interval = 1.0 / sample_hz
+        self.drop_privileges = drop_privileges
+        self.path: Path | None = None
+        self.setup_notes: list[str] = []
+        self.samples = 0
+        self.max_sample: dict = {}
+        self.max_anon = 0
+        self.sync_dir: Path | None = None
+        self.steady: dict | None = None
+        self._stop = threading.Event()
+
+    # ------------------------------------------------------------ setup
+    def _write(self, name: str, value: str, required: bool = True) -> bool:
+        try:
+            (self.path / name).write_text(value)
+            return True
+        except OSError as e:
+            if required:
+                raise RuntimeError(f"cannot write {value!r} to {self.path / name}: {e}") from None
+            self.setup_notes.append(f"could not write {name}={value!r}: {e.strerror}")
+            return False
+
+    def setup(self) -> Path:
+        if not cgroup_available():
+            raise RuntimeError("cgroup v2 is not mounted at /sys/fs/cgroup (not Linux, or cgroup v1)")
+        if self.mode == "self":
+            self.path = _cgroup_dir()
+            if self.path is None:
+                raise RuntimeError("cannot find this process's cgroup v2 directory")
+            return self.path
+        want = {"memory", "cpu", "cpuset"}
+        have = set((_read(self.parent / "cgroup.subtree_control") or "").split())
+        avail = set((_read(self.parent / "cgroup.controllers") or "").split())
+        for c in sorted((want & avail) - have):
+            try:
+                (self.parent / "cgroup.subtree_control").write_text(f"+{c}")
+            except OSError as e:
+                self.setup_notes.append(f"could not enable +{c} in {self.parent}: {e.strerror}")
+        self.path = self.parent / f"opennav-measure-{os.getpid()}-{int(time.time())}"
+        self.path.mkdir()
+        self._write("memory.max", str(self.memory_max))
+        self._write("memory.swap.max", "0")
+        self._write("cpu.max", f"{self.cpus * 100000} 100000", required=False)
+        if (self.path / "cpuset.cpus").exists():
+            first = _cpuset_first(_read(self.parent / "cpuset.cpus.effective"), self.cpus)
+            if first:
+                self._write("cpuset.cpus", first, required=False)
+        return self.path
+
+    def _drop_ids(self):
+        uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+        if self.mode == "create" and self.drop_privileges and os.geteuid() == 0 and uid and gid:
+            return int(uid), int(gid)
+        return None
+
+    def prepare_dir(self, path: Path) -> None:
+        """Make a launcher-created directory usable by the workload after it drops privileges."""
+        ids = self._drop_ids()
+        if ids:
+            os.chown(path, *ids)
+
+    def _preexec(self):
+        procs = str(self.path / "cgroup.procs")
+        ids = self._drop_ids()
+
+        def join():
+            with open(procs, "w") as f:
+                f.write("0")
+            if ids:
+                os.setgroups([])
+                os.setgid(ids[1])
+                os.setuid(ids[0])
+        return join
+
+    # ------------------------------------------------------------ run
+    def _sample_loop(self):
+        while not self._stop.wait(self.interval):
+            self._sample()
+
+    def _check_steady(self):
+        if self.sync_dir is None or self.steady is not None or not (self.sync_dir / "steady.json").exists():
+            return
+        cur = _read(self.path / "memory.current")
+        st = _kv(self.path, "memory.stat")
+        self.steady = {"memory_current": int(cur) if cur and cur.isdigit() else None, "anon": st.get("anon"),
+                       "file": st.get("file"), "file_mapped": st.get("file_mapped"),
+                       "comparable_bytes": st.get("anon"),
+                       "comparable_source": "anon (memory.stat) after warm-up",
+                       "t": round(time.monotonic() - self._t0, 3)}
+        (self.sync_dir / "steady.ack").write_text("1")
+
+    def _sample(self):
+        self._check_steady()
+        cur = _read(self.path / "memory.current")
+        if not cur or not cur.isdigit():
+            return
+        self.samples += 1
+        cur = int(cur)
+        st = _kv(self.path, "memory.stat")
+        self.max_anon = max(self.max_anon, st.get("anon") or 0)
+        if cur >= self.max_sample.get("memory_current", -1):
+            self.max_sample = {"memory_current": cur, "anon": st.get("anon"), "file": st.get("file"),
+                               "file_mapped": st.get("file_mapped"), "shmem": st.get("shmem"),
+                               "kernel": st.get("kernel"), "t": round(time.monotonic() - self._t0, 3)}
+
+    def run(self, argv: list[str], *, env=None, cwd=None, stdout=None, stderr=None, timeout=None,
+            sync_dir: Path | None = None) -> dict:
+        if self.path is None:
+            self.setup()
+        self.sync_dir = Path(sync_dir) if sync_dir else None
+        before = cgroup_snapshot(self.path)
+        self._t0 = time.monotonic()
+        kw = {"preexec_fn": self._preexec()} if self.mode == "create" else {}
+        proc = subprocess.Popen(argv, env=env, cwd=cwd, stdout=stdout, stderr=stderr, **kw)
+        sampler = threading.Thread(target=self._sample_loop, daemon=True)
+        sampler.start()
+        timed_out = False
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            if self.mode == "create":
+                self._write("cgroup.kill", "1", required=False)
+            proc.kill()
+            rc = proc.wait()
+        wall = time.monotonic() - self._t0
+        self._stop.set()
+        sampler.join()
+        self._sample()
+        after = cgroup_snapshot(self.path)
+        return self._report(before, after, rc, wall, timed_out)
+
+    def _report(self, before, after, rc, wall, timed_out) -> dict:
+        ev_b, ev_a = before.get("events", {}), after.get("events", {})
+        oom_kills = (ev_a.get("oom_kill", 0) - ev_b.get("oom_kill", 0)
+                     + ev_a.get("oom_group_kill", 0) - ev_b.get("oom_group_kill", 0))
+        u0, u1 = before.get("cpu_usage_usec"), after.get("cpu_usage_usec")
+        cpu_s = (u1 - u0) / 1e6 if u0 is not None and u1 is not None else None
+        problems = limits_check(after, self.memory_max, self.cpus)
+        ms = self.max_sample
+        comparable = ms.get("anon")
+        peak = after.get("memory_peak")
+        reclaim = ev_a.get("max", 0) - ev_b.get("max", 0)
+        binding = peak is not None and (peak >= self.memory_max - (1 << 20) or reclaim > 0)
+        return {
+            "meter": self.kind, "qualifying": not problems, "mode": self.mode, "cgroup": str(self.path),
+            "limits_requested": {"memory_max": self.memory_max, "swap_max": 0, "cpus": self.cpus},
+            "limits_read_back": {k: after.get(k) for k in ("memory_max", "memory_swap_max", "cpu_max",
+                                                            "cpuset_cpus")},
+            "limit_problems": problems, "setup_notes": self.setup_notes,
+            "returncode": rc, "timed_out": timed_out, "wall_s": round(wall, 3),
+            "peak_bytes": after.get("memory_peak"), "peak_source": "memory.peak (whole group, incl. file cache)",
+            "comparable_peak_bytes": comparable,
+            "comparable_source": "anon (memory.stat) at the highest sampled memory.current; file_mapped is reported "
+                                 "but not compared (shared pages are charged once per group, RSS counts them per "
+                                 "process)",
+            "at_max_sample": ms, "steady": self.steady, "samples": self.samples,
+            "max_sampled_anon": self.max_anon or None, "limit_reclaim_events": reclaim, "limit_binding": binding,
+            "binding_note": ("memory.peak reached the cap and the kernel reclaimed (memory.events max +"
+                             f"{reclaim}): the run fits under the limit, but the peak is the cap, not the "
+                             "unconstrained demand; see max_sampled_anon and an uncapped run") if binding else None, "sample_hz": round(1 / self.interval, 1),
+            "oom_kills": oom_kills, "memory_events": ev_a, "memory_events_before": ev_b,
+            "swap_current": after.get("memory_swap_current"),
+            "cpu_seconds": cpu_s, "avg_cpus": (cpu_s / wall) if cpu_s is not None and wall else None,
+            "cpu_throttled_periods": (after["cpu_throttled"] - before["cpu_throttled"])
+            if after.get("cpu_throttled") is not None and before.get("cpu_throttled") is not None else None,
+        }
+
+    def cleanup(self) -> None:
+        if self.mode == "create" and self.path is not None:
+            for _ in range(50):
+                try:
+                    self.path.rmdir()
+                    return
+                except OSError:
+                    time.sleep(0.1)
