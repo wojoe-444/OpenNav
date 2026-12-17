@@ -25,6 +25,7 @@ import json
 import math
 import os
 import random
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from time import perf_counter, process_time
@@ -239,7 +240,14 @@ def corpus(args):
 
     while any(len(b) < n_per for b in buckets.values()):
         (origin,) = _points(rng, graph, bbox, 1)
-        dist = math.exp(rng.uniform(math.log(150), math.log(40_000)))
+        # log-uniform trip length; once the shortest or longest stratum is full, stop sampling lengths that
+        # mostly land there (a sampling aid only: every kept pair's stratum is its measured crossing count)
+        lo = 150 if len(buckets["0"]) < n_per else 800
+        hi = 40_000 if len(buckets["3+"]) < n_per else 9_000
+        dist = math.exp(rng.uniform(math.log(lo), math.log(hi)))
+        if gen["candidates"] % 500 == 0 and gen["candidates"] != gen.get("_shown"):
+            gen["_shown"] = gen["candidates"]
+            print("corpus:", gen, {k: len(v) for k, v in buckets.items()}, file=sys.stderr, flush=True)
         destination = offset_point(*origin, dist, rng.uniform(0, 2 * math.pi))
         if not (bbox[1] <= destination[0] <= bbox[3] and bbox[0] <= destination[1] <= bbox[2]):
             continue
@@ -304,6 +312,7 @@ def corpus(args):
             if near_cut(st, *p, 10.0):
                 pts.append(p)
         p4_near[str(cut)] = dict(points=pts, tries=tries)
+    gen.pop("_shown", None)
     doc = dict(seed=args.seed, generation=gen, near_cut_tries=near_tries, p2=p2, g4=g4, p3=p3, p3_items=p3_items,
                p4_random=p4_random, p4_near=p4_near, seconds=perf_counter() - t0)
     (out / "corpus.json").write_text(json.dumps(doc))
@@ -603,14 +612,17 @@ def p8(args):
             write_snap_order(both, root)
         if not (work / f"{name}-pages" / "index.json").exists():
             prepare_pages(TileStore(root), work / f"{name}-pages", fine_bounds=True, snap_index=True, transit_core=True)
-    del both, syn
-    # 1) stored columns of every Atlanta edge, by key
+    del both, syn, atl
+    # 1) stored columns of every Atlanta edge, by key, bit for bit
     ref = _columns_by_key(TileStore(Path(args.root) / "t64"))
     for name, root in pkgs.items():
         got = _columns_by_key(TileStore(root))
-        diffs = {c: int(sum(1 for k, v in ref[c].items() if got[c].get(k, np.float64(np.nan)).tobytes() != v.tobytes()))
-                 for c in ref}
-        rep[f"columns-{name}"] = dict(atlanta_edges=len(ref["urban"]), differing=diffs,
+        pos = np.searchsorted(got["key"], ref["key"])
+        found = (pos < len(got["key"])) & (got["key"][np.minimum(pos, len(got["key"]) - 1)] == ref["key"])
+        pos = np.minimum(pos, len(got["key"]) - 1)
+        diffs = {c: int((~found | (got[c][pos].view(np.int64) != ref[c].view(np.int64))).sum())
+                 for c in ("urban", "inbound", "dist_core_km")}
+        rep[f"columns-{name}"] = dict(atlanta_edges=len(ref["key"]), missing=int((~found).sum()), differing=diffs,
                                       proj_lat0=TileStore(root).proj_lat0)
     rep["proj_lat0_atlanta_alone"] = TileStore(Path(args.root) / "t64").proj_lat0
     # 2) ETAs: P2 pairs, independently snapped in each package, and on Atlanta-alone snaps translated by key
@@ -657,13 +669,17 @@ def p8(args):
 
 
 def _columns_by_key(store):
-    out = {c: {} for c in ("urban", "inbound", "dist_core_km")}
+    """Stored traffic columns of every edge, as arrays sorted by edge key."""
+    import numpy as np
+    parts = {c: [] for c in ("key", "urban", "inbound", "dist_core_km")}
     for t in range(store.n_tiles):
-        tile = store.load(t)
-        for c in out:
-            for k, v in zip(tile.c["edge_key"].tolist(), tile.c[c]):
-                out[c][k] = v
-    return out
+        c = store.load(t).c
+        parts["key"].append(np.array(c["edge_key"]))
+        for name in ("urban", "inbound", "dist_core_km"):
+            parts[name].append(np.array(c[name], dtype=np.float64))
+    out = {k: np.concatenate(v) for k, v in parts.items()}
+    order = np.argsort(out["key"], kind="stable")
+    return {k: v[order] for k, v in out.items()}
 
 
 def _eta(router, t, snaps=None, where=None):
