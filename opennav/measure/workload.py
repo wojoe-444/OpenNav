@@ -191,7 +191,29 @@ def _route_trips(eng, trips, ledger: Ledger) -> list[tuple]:
 
 
 # ---------------------------------------------------------------------------- worker processes
-def _worker(wid: int, spec: dict, tasks, results) -> None:
+def steady_handshake(spec: dict, ledger_total: int, processes: int, timeout: float = 10.0) -> dict | None:
+    """After warm-up, with every process still alive, ask the meter to read the group now (design 8.2 compares
+    ledger and meter *after warm-up*, not at a load-time transient). Writes `steady.json` into the spec's
+    sync directory and waits for the meter's `steady.ack`. Returns what was compared, or None without a meter."""
+    d = spec.get("sync_dir")
+    if not d:
+        return None
+    rec = {"ledger_total": int(ledger_total), "processes": processes}
+    tmp = Path(d) / "steady.tmp"
+    tmp.write_text(json.dumps(rec))
+    os.replace(tmp, Path(d) / "steady.json")
+    ack = Path(d) / "steady.ack"
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if ack.exists():
+            rec["acked"] = True
+            return rec
+        time.sleep(0.02)
+    rec["acked"] = False
+    return rec
+
+
+def _worker(wid: int, spec: dict, tasks, results, quit_event=None) -> None:
     ledger = activate(Ledger(f"worker-{wid}"))
     t0 = time.perf_counter()
     try:
@@ -213,6 +235,8 @@ def _worker(wid: int, spec: dict, tasks, results) -> None:
         ledger.set("io_buffers", "chunk", 0)
         results.put(("chunk", wid, res))
     results.put(("done", wid, ledger.report(), _end_stage(eng), process_memory(), time.perf_counter() - t0))
+    if quit_event is not None:  # stay resident until the coordinator's steady-state reading is taken
+        quit_event.wait(60)
 
 
 def run(spec: dict) -> dict:
@@ -225,6 +249,7 @@ def run(spec: dict) -> dict:
     results: list = [None] * len(trips)
     worker_reports, stats, loads, fatal = [], [], [], []
     info = {}
+    steady = None
     if workers <= 1:
         ledger.owner = "worker-0 (in coordinator)"
         eng = make_engine(spec, ledger)
@@ -235,11 +260,14 @@ def run(spec: dict) -> dict:
             results[r[0]] = r
         route_wall = time.perf_counter() - t_route
         stats.append(_end_stage(eng))
+        ledger.sample()
+        steady = steady_handshake(spec, ledger.total, 1)
     else:
         import multiprocessing as mp
         ctx = mp.get_context(spec.get("start_method") or None)
-        tasks, resq = ctx.Queue(), ctx.Queue()
-        procs = [ctx.Process(target=_worker, args=(w, spec, tasks, resq), daemon=True) for w in range(workers)]
+        tasks, resq, quit_event = ctx.Queue(), ctx.Queue(), ctx.Event()
+        procs = [ctx.Process(target=_worker, args=(w, spec, tasks, resq, quit_event), daemon=True)
+                 for w in range(workers)]
         for p in procs:
             p.start()
         ready = 0
@@ -272,6 +300,9 @@ def run(spec: dict) -> dict:
                 done += 1
                 fatal.append(msg[2])
         route_wall = time.perf_counter() - t_route
+        if not fatal:
+            steady = steady_handshake(spec, ledger.total + sum(r["total"] for r in worker_reports), workers + 1)
+        quit_event.set()
         for p in procs:
             p.join(30)
     # ---- output, in input order
@@ -319,7 +350,7 @@ def run(spec: dict) -> dict:
         "latency_ms": {"mean": round(sum(lat) / len(lat), 3) if lat else None, "p50": pct(lat, 0.5),
                        "p95": pct(lat, 0.95), "p99": pct(lat, 0.99), "max": lat[-1] if lat else None},
         "cpu_ms_per_route": {"mean": round(sum(cpu) / len(cpu), 3) if cpu else None, "p50": pct(cpu, 0.5)},
-        "output_sha256": h.hexdigest(), "ledger": merge_reports(reports), "router_stats": stats,
+        "output_sha256": h.hexdigest(), "ledger": merge_reports(reports), "steady": steady, "router_stats": stats,
         "coordinator_process_memory": process_memory(),
     }
 

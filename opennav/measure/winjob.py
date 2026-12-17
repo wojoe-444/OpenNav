@@ -132,6 +132,8 @@ class JobObjectMeter:
         self.max_process_peak_ws = 0
         self.affinity = None
         self.cpu_rate = None
+        self.sync_dir = None
+        self.steady = None
         self._stop = threading.Event()
 
     def setup(self):
@@ -179,8 +181,22 @@ class JobObjectMeter:
             return int(m.JobMemory)
         return None
 
+    def _check_steady(self):
+        if self.sync_dir is None or self.steady is not None or not (self.sync_dir / "steady.json").exists():
+            return
+        from .ledger import process_memory
+        jm = self._job_memory()
+        pids = self._pids()
+        commit = sum(process_memory(p).get("PrivateUsage", 0) for p in pids)
+        self.steady = {"job_memory": jm, "sum_private_usage": commit, "processes": len(pids),
+                       "comparable_bytes": jm if jm is not None else commit,
+                       "comparable_source": "job commit (JobMemory) after warm-up",
+                       "t": round(time.monotonic() - self._t0, 3)}
+        (self.sync_dir / "steady.ack").write_text("1")
+
     def _sample(self):
         from .ledger import process_memory
+        self._check_steady()
         self.samples += 1
         ws = commit = 0
         for pid in self._pids():
@@ -198,10 +214,13 @@ class JobObjectMeter:
             self._sample()
 
     # ------------------------------------------------------------ run
-    def run(self, argv: list[str], *, env=None, cwd=None, stdout=None, stderr=None, timeout=None) -> dict:
+    def run(self, argv: list[str], *, env=None, cwd=None, stdout=None, stderr=None, timeout=None,
+            sync_dir=None) -> dict:
+        from pathlib import Path
         if self.job is None:
             self.setup()
-        t0 = time.monotonic()
+        self.sync_dir = Path(sync_dir) if sync_dir else None
+        t0 = self._t0 = time.monotonic()
         proc = subprocess.Popen(argv, env=env, cwd=cwd, stdout=stdout, stderr=stderr, creationflags=CREATE_SUSPENDED)
         handle = wt.HANDLE(int(proc._handle))
         if not self.k32.AssignProcessToJobObject(self.job, handle):
@@ -250,7 +269,7 @@ class JobObjectMeter:
             "comparable_source": "PeakJobMemoryUsed (private commit of all job processes)",
             "peak_process_commit": int(ext.PeakProcessMemoryUsed),
             "sampled_peak_commit": self.max_commit_sample, "sampled_peak_working_set_sum": self.max_ws_sum,
-            "max_process_peak_working_set": self.max_process_peak_ws,
+            "max_process_peak_working_set": self.max_process_peak_ws, "steady": self.steady,
             "samples": self.samples, "sample_hz": round(1 / self.interval, 1),
             "oom_kills": None, "memory_limit_hits": hits, "job_messages": dict(self.messages),
             "processes": int(acc.TotalProcesses), "abnormal_exits": self.messages.get("abnormal_exit_process", 0),

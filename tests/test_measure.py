@@ -204,6 +204,20 @@ def test_evaluate_counts_each_failure(meter, work, failed):
     assert ev["gate_evidence"].startswith("FAIL") and failed in ev["gate_evidence"]
 
 
+def test_evaluate_uses_the_after_warm_up_reading_when_present():
+    # peak is a load transient (ledger -40 %), but after warm-up the ledger agrees within 5 %
+    m = _meter(comparable_peak_bytes=450_000_000,
+               steady={"comparable_bytes": 280_000_000, "comparable_source": "anon + file_mapped after warm-up"})
+    w = _work(steady={"ledger_total": 266_000_000, "processes": 3, "acked": True})
+    ev = evaluate(m, w, target_peak=None, tolerance=0.15)
+    assert not ev["ledger_vs_meter"]["within"] and ev["ledger_vs_meter_steady"]["within"]
+    assert ev["checks"]["ledger_within_tolerance"] == {"ok": True, "relative_difference": -0.05,
+                                                       "compared": "after warm-up"}
+    w["steady"]["acked"] = False  # the meter never took its reading: fall back to the peak comparison
+    ev = evaluate(m, w, target_peak=None, tolerance=0.15)
+    assert ev["ledger_vs_meter_steady"] is None and not ev["checks"]["ledger_within_tolerance"]["ok"]
+
+
 def test_evaluate_without_workload_result_fails():
     ev = evaluate(_meter(returncode=1), None, target_peak=None, tolerance=0.15)
     assert not ev["checks"]["completed"]["ok"] and not ev["all_checks_ok"]
@@ -368,6 +382,8 @@ def test_measure_windows_job_object_enforces_and_labels(grid, tmp_path):
     assert m["limits_read_back"]["affinity_mask"] == "0x3" and m["limit_problems"] == []
     assert m["peak_bytes"] > 0 and m["memory_limit_hits"] == 0 and m["processes"] >= 3
     assert not rep["qualifying"]
+    assert m["steady"]["processes"] == 3 and rep["workload"]["steady"]["acked"]
+    assert rep["ledger_vs_meter_steady"]["meter_bytes"] == m["steady"]["comparable_bytes"]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object meter")
@@ -407,5 +423,6 @@ def test_measure_real_cgroup_two_workers(grid, tmp_path):
     assert m["meter"] == "linux-cgroup-v2" and m["limit_problems"] == [], m
     assert m["limits_read_back"]["memory_swap_max"] == "0" and m["oom_kills"] == 0
     assert 0 < m["peak_bytes"] <= 600_000_000 and m["samples"] > 0
+    assert m["steady"]["memory_current"] and rep["workload"]["steady"]["acked"]
     assert rep["checks"]["completed"]["ok"] and rep["checks"]["no_oom"]["ok"]
     print(json.dumps({k: rep[k] for k in ("checks", "ledger_vs_meter")}, indent=1))

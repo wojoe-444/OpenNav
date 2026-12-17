@@ -38,7 +38,7 @@ class ObserveMeter:
     def __init__(self, memory_max: int, cpus: int = 2, **_):
         self.memory_max, self.cpus = memory_max, cpus
 
-    def run(self, argv, *, env=None, cwd=None, stdout=None, stderr=None, timeout=None) -> dict:
+    def run(self, argv, *, env=None, cwd=None, stdout=None, stderr=None, timeout=None, sync_dir=None) -> dict:
         t0 = time.monotonic()
         proc = subprocess.Popen(argv, env=env, cwd=cwd, stdout=stdout, stderr=stderr)
         timed_out = False
@@ -176,17 +176,30 @@ def evaluate(meter_rep: dict, work: dict | None, *, target_peak: int | None, tol
     if target_peak is not None:
         checks["peak_within_target"] = {"ok": peak is not None and peak <= target_peak, "peak_bytes": peak,
                                         "target": target_peak}
-    lvm = None
+    extra = f" + launcher {launcher_bytes} B (cgroup-self)" if launcher_bytes else ""
+
+    def compare(led, met, source, note):
+        rel = (led - met) / met
+        return {"ledger_bytes": led, "meter_bytes": met, "meter_source": source,
+                "relative_difference": round(rel, 4), "tolerance": tolerance, "within": abs(rel) <= tolerance,
+                "note": note + extra}
+    lvm = steady = None
     comp = meter_rep.get("comparable_peak_bytes")
     if work and work.get("ledger") and comp:
-        led = work["ledger"]["peak_sum_of_process_peaks"] + launcher_bytes
-        rel = (led - comp) / comp
-        lvm = {"ledger_bytes": led, "meter_bytes": comp, "meter_source": meter_rep.get("comparable_source"),
-               "relative_difference": round(rel, 4), "tolerance": tolerance, "within": abs(rel) <= tolerance,
-               "ledger_lines_at_peak": work["ledger"]["peak_lines"],
-               "note": "ledger = sum of per-process ledger peaks (an upper bound on the peak of the sum)"
-                       + (f" + launcher {launcher_bytes} B (cgroup-self)" if launcher_bytes else "")}
-        checks["ledger_within_tolerance"] = {"ok": lvm["within"], "relative_difference": lvm["relative_difference"]}
+        lvm = compare(work["ledger"]["peak_sum_of_process_peaks"] + launcher_bytes, comp,
+                      meter_rep.get("comparable_source"),
+                      "peak: sum of per-process ledger peaks (an upper bound on the peak of the sum) vs the meter's "
+                      "peak, which may be a load-time transient the ledger cannot see")
+        lvm["ledger_lines_at_peak"] = work["ledger"]["peak_lines"]
+    ms, ws = meter_rep.get("steady"), (work or {}).get("steady")
+    if ms and ws and ws.get("acked") and ms.get("comparable_bytes"):
+        steady = compare(ws["ledger_total"] + launcher_bytes, ms["comparable_bytes"], ms.get("comparable_source"),
+                         f"after warm-up: every process alive after its last route ({ws['processes']} processes)")
+    # design 8.2: the consistency rule applies after warm-up; the peak comparison is reported alongside
+    basis = steady or lvm
+    if basis is not None:
+        checks["ledger_within_tolerance"] = {"ok": basis["within"], "relative_difference": basis["relative_difference"],
+                                             "compared": "after warm-up" if steady else "at peak (no steady reading)"}
     else:
         checks["ledger_within_tolerance"] = {"ok": False, "reason": "no comparable meter figure or no ledger"}
     all_ok = all(c["ok"] for c in checks.values())
@@ -197,8 +210,9 @@ def evaluate(meter_rep: dict, work: dict | None, *, target_peak: int | None, tol
         evidence = "pass (qualifying cgroup v2 measurement)"
     else:
         evidence = f"pass on a non-qualifying meter ({meter_rep.get('meter')}): proxy evidence only, not a gate pass"
-    return {"checks": checks, "all_checks_ok": all_ok, "accounting_reliable": bool(lvm and lvm["within"]),
-            "ledger_vs_meter": lvm, "qualifying": qualifying and all_ok, "gate_evidence": evidence}
+    return {"checks": checks, "all_checks_ok": all_ok, "accounting_reliable": bool(basis and basis["within"]),
+            "ledger_vs_meter": lvm, "ledger_vs_meter_steady": steady, "qualifying": qualifying and all_ok,
+            "gate_evidence": evidence}
 
 
 def run(args) -> int:
@@ -220,7 +234,7 @@ def run(args) -> int:
             "library": str(args.library) if args.library else None, "trips": str(args.trips), "limit": args.limit,
             "workers": args.workers, "chunk": args.chunk, "start_method": args.start_method,
             "cache_bytes": args.cache_bytes, "output": str(args.output) if args.output else None,
-            "result": str(work_dir / "result.json")}
+            "result": str(work_dir / "result.json"), "sync_dir": str(work_dir)}
     (work_dir / "spec.json").write_text(json.dumps(spec))
     env = dict(os.environ)
     for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
@@ -231,10 +245,13 @@ def run(args) -> int:
     data_path = args.package or args.graph or Path.cwd()
     host = host_report(data_path, disk_label=args.disk_label)
     meter = make_meter(args)
+    if hasattr(meter, "prepare_dir"):
+        meter.prepare_dir(work_dir)
     launcher_bytes = 0
     try:
         with open(work_dir / "stdout.txt", "wb") as so, open(work_dir / "stderr.txt", "wb") as se:
-            m = meter.run(argv, env=env, stdout=so, stderr=se, timeout=args.timeout)
+            m = meter.run(argv, env=env, stdout=so, stderr=se, timeout=args.timeout,
+                          sync_dir=None if isinstance(meter, ObserveMeter) else work_dir)
         if getattr(meter, "mode", None) == "self":
             launcher_bytes = process_memory().get("charged") or 0
     finally:
@@ -258,6 +275,7 @@ def summary(rep: dict) -> str:
     m, w = rep["meter"], rep.get("workload") or {}
     mb = (lambda b: "n/a" if b is None else f"{b / 1e6:.1f} MB")
     lvm = rep.get("ledger_vs_meter") or {}
+    st = rep.get("ledger_vs_meter_steady") or {}
     lines = [f"meter: {m['meter']} ({'qualifying' if m.get('qualifying') else 'NOT qualifying'})",
              f"workload: {w.get('engine')} x{w.get('workers')} workers, {w.get('routed')}/{w.get('trips')} routed, "
              f"{w.get('errors')} errors, route wall {w.get('route_wall_s')} s, "
@@ -265,7 +283,8 @@ def summary(rep: dict) -> str:
              f"peak: {mb(m.get('peak_bytes'))} [{m.get('peak_source')}], oom_kills {m.get('oom_kills')}, "
              f"limit hits {m.get('memory_limit_hits')}",
              f"ledger {mb(lvm.get('ledger_bytes'))} vs meter {mb(lvm.get('meter_bytes'))}: "
-             f"{lvm.get('relative_difference')}",
+             f"{lvm.get('relative_difference')} at peak; after warm-up {mb(st.get('ledger_bytes'))} vs "
+             f"{mb(st.get('meter_bytes'))}: {st.get('relative_difference')}",
              f"result: {rep['gate_evidence']}"]
     return "\n".join(lines)
 

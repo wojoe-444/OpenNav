@@ -145,6 +145,8 @@ class CgroupMeter:
         self.setup_notes: list[str] = []
         self.samples = 0
         self.max_sample: dict = {}
+        self.sync_dir: Path | None = None
+        self.steady: dict | None = None
         self._stop = threading.Event()
 
     # ------------------------------------------------------------ setup
@@ -185,18 +187,29 @@ class CgroupMeter:
                 self._write("cpuset.cpus", first, required=False)
         return self.path
 
+    def _drop_ids(self):
+        uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+        if self.mode == "create" and self.drop_privileges and os.geteuid() == 0 and uid and gid:
+            return int(uid), int(gid)
+        return None
+
+    def prepare_dir(self, path: Path) -> None:
+        """Make a launcher-created directory usable by the workload after it drops privileges."""
+        ids = self._drop_ids()
+        if ids:
+            os.chown(path, *ids)
+
     def _preexec(self):
         procs = str(self.path / "cgroup.procs")
-        uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
-        drop = self.drop_privileges and os.geteuid() == 0 and uid and gid
+        ids = self._drop_ids()
 
         def join():
             with open(procs, "w") as f:
                 f.write("0")
-            if drop:
+            if ids:
                 os.setgroups([])
-                os.setgid(int(gid))
-                os.setuid(int(uid))
+                os.setgid(ids[1])
+                os.setuid(ids[0])
         return join
 
     # ------------------------------------------------------------ run
@@ -204,7 +217,21 @@ class CgroupMeter:
         while not self._stop.wait(self.interval):
             self._sample()
 
+    def _check_steady(self):
+        if self.sync_dir is None or self.steady is not None or not (self.sync_dir / "steady.json").exists():
+            return
+        cur = _read(self.path / "memory.current")
+        st = _kv(self.path, "memory.stat")
+        self.steady = {"memory_current": int(cur) if cur and cur.isdigit() else None, "anon": st.get("anon"),
+                       "file": st.get("file"), "file_mapped": st.get("file_mapped"),
+                       "comparable_bytes": (st.get("anon") or 0) + (st.get("file_mapped") or 0)
+                       if st.get("anon") is not None else None,
+                       "comparable_source": "anon + file_mapped (memory.stat) after warm-up",
+                       "t": round(time.monotonic() - self._t0, 3)}
+        (self.sync_dir / "steady.ack").write_text("1")
+
     def _sample(self):
+        self._check_steady()
         cur = _read(self.path / "memory.current")
         if not cur or not cur.isdigit():
             return
@@ -216,9 +243,11 @@ class CgroupMeter:
                                "file_mapped": st.get("file_mapped"), "shmem": st.get("shmem"),
                                "kernel": st.get("kernel"), "t": round(time.monotonic() - self._t0, 3)}
 
-    def run(self, argv: list[str], *, env=None, cwd=None, stdout=None, stderr=None, timeout=None) -> dict:
+    def run(self, argv: list[str], *, env=None, cwd=None, stdout=None, stderr=None, timeout=None,
+            sync_dir: Path | None = None) -> dict:
         if self.path is None:
             self.setup()
+        self.sync_dir = Path(sync_dir) if sync_dir else None
         before = cgroup_snapshot(self.path)
         self._t0 = time.monotonic()
         kw = {"preexec_fn": self._preexec()} if self.mode == "create" else {}
@@ -260,7 +289,7 @@ class CgroupMeter:
             "peak_bytes": after.get("memory_peak"), "peak_source": "memory.peak (whole group, incl. file cache)",
             "comparable_peak_bytes": comparable,
             "comparable_source": "anon + file_mapped from memory.stat at the highest sampled memory.current",
-            "at_max_sample": ms, "samples": self.samples, "sample_hz": round(1 / self.interval, 1),
+            "at_max_sample": ms, "steady": self.steady, "samples": self.samples, "sample_hz": round(1 / self.interval, 1),
             "oom_kills": oom_kills, "memory_events": ev_a, "memory_events_before": ev_b,
             "swap_current": after.get("memory_swap_current"),
             "cpu_seconds": cpu_s, "avg_cpus": (cpu_s / wall) if cpu_s is not None and wall else None,
