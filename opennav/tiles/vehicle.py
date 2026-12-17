@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-import pyarrow.parquet as pq
 
 from ..engine import access as A
 from ..engine import graph as G
@@ -58,6 +57,7 @@ def scan_vehicle_rules(segments_parquet: Path, profile: A.Profile = A.CAR1) -> V
     allows; `hgv_denied_car_edges` is filled for car@1 only."""
     other = A.HGV1 if profile == A.CAR1 else A.CAR1
     cols = ["id", "class", "connectors", "access_restrictions", "prohibited_transitions", "geometry"]
+    import pyarrow.parquet as pq  # build only
     rows = pq.read_table(segments_parquet, columns=cols).to_pylist()
     meta = VehicleMeta()
     for r in rows:

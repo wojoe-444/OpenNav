@@ -7,11 +7,17 @@ do not depend on scheduling. Each process keeps its own `Ledger`; the coordinato
 
 Trip CSV: the `opennav batch` input format (``id,origin_lat,origin_lon,destination_lat,destination_lon,
 departure``). Output CSV: ``id,distance_m,duration_s,error``. A failed trip is an error row, never a route.
+
+The coordinator holds trips and results in flat arrays (`TripTable`, `ResultTable`: ~60 B and ~33 B a trip
+instead of ~400 B and ~200 B of tuples), and its `io_buffers` ledger line counts their exact bytes.
+Timing is reported over every trip with a result row (`cpu_ms_all_trips`, `latency_ms_all_trips`: routed, failed,
+unreachable, and unparsable rows at 0 ms) and over routed trips only (`latency_ms`, `cpu_ms_per_route`).
 """
 from __future__ import annotations
 
 import bisect
 import csv
+from array import array
 import hashlib
 import json
 import math
@@ -23,14 +29,90 @@ from datetime import datetime
 from pathlib import Path
 
 from .ledger import Ledger, activate, arrays_nbytes, merge_reports, process_memory
+from .schedule import SCHEDULES, BlockScheduler, morton_code, od_order, trip_weight  # noqa: F401  (morton_code re-exported)
 
 ENGINES = ("monolith", "tiles", "native-tiles")
 
 
 # ---------------------------------------------------------------------------- trips
-def read_trips(path: str, limit: int | None = None) -> list[tuple]:
-    """[(index, id, (lat, lon), (lat, lon), departure_iso) | (index, id, None, None, error)]."""
-    out = []
+_NO_DEP = 0xFFFFFFFF
+
+
+class TripTable:
+    """Trips, compact: 4 coordinates per trip in one `array('d')`, ids as one UTF-8 buffer with offsets,
+    departures as indices into the table of distinct departure strings, and the error text of unparsable rows
+    in a dict. Indexing returns the tuple `read_trips` has always produced:
+    `(index, id, (lat, lon), (lat, lon), departure_iso)` or `(index, id, None, None, error)`."""
+
+    def __init__(self):
+        self.coords = array("d")
+        self._ids = bytearray()
+        self._id_end = array("Q")
+        self._dep = array("I")
+        self._dep_text: list[str] = []
+        self._dep_index: dict[str, int] = {}
+        self.bad: dict[int, str] = {}
+
+    def append(self, tid: str, o, d, when: str) -> None:
+        i = len(self._dep)
+        self._ids += tid.encode("utf-8")
+        self._id_end.append(len(self._ids))
+        if o is None:
+            self.coords.extend((math.nan,) * 4)
+            self._dep.append(_NO_DEP)
+            self.bad[i] = when
+            return
+        self.coords.extend((o[0], o[1], d[0], d[1]))
+        k = self._dep_index.get(when)
+        if k is None:
+            k = self._dep_index[when] = len(self._dep_text)
+            self._dep_text.append(when)
+        self._dep.append(k)
+
+    def __len__(self) -> int:
+        return len(self._dep)
+
+    def id(self, i: int) -> str:
+        return self._ids[self._id_end[i - 1] if i else 0:self._id_end[i]].decode("utf-8")
+
+    def points(self, i: int):
+        """(origin, destination), or (None, None) for an unparsable row."""
+        if self._dep[i] == _NO_DEP:
+            return None, None
+        c = self.coords
+        return (c[4 * i], c[4 * i + 1]), (c[4 * i + 2], c[4 * i + 3])
+
+    def task(self, i: int) -> tuple:
+        """What a worker needs to route trip i: the trip tuple without its id."""
+        o, d = self.points(i)
+        return (i, "", o, d, self.bad[i] if o is None else self._dep_text[self._dep[i]])
+
+    def __getitem__(self, i: int) -> tuple:
+        if not -len(self) <= i < len(self):
+            raise IndexError(i)
+        i %= len(self)
+        o, d = self.points(i)
+        return (i, self.id(i), o, d, self.bad[i] if o is None else self._dep_text[self._dep[i]])
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
+
+    @property
+    def nbytes(self) -> int:
+        """Bytes held: array buffers exactly, plus the (few) departure and error strings."""
+        strings = sum(sys.getsizeof(t) for t in self._dep_text) + sum(sys.getsizeof(t) for t in self.bad.values())
+        return (_array_bytes(self.coords) + len(self._ids) + _array_bytes(self._id_end) + _array_bytes(self._dep)
+                + strings + 100 * (len(self._dep_text) + len(self.bad)))
+
+
+def _array_bytes(a) -> int:
+    return a.buffer_info()[1] * a.itemsize
+
+
+def read_trips(path: str, limit: int | None = None) -> TripTable:
+    """A `TripTable`; `trips[i]` is `(index, id, (lat, lon), (lat, lon), departure_iso)` or
+    `(index, id, None, None, error)` for a row that cannot be parsed."""
+    out = TripTable()
     with open(path, newline="", encoding="utf-8-sig") as f:
         rows = csv.reader(f)
         header = next(rows)
@@ -47,30 +129,41 @@ def read_trips(path: str, limit: int | None = None) -> list[tuple]:
             try:
                 o = (float(row[pos["origin_lat"]]), float(row[pos["origin_lon"]]))
                 d = (float(row[pos["destination_lat"]]), float(row[pos["destination_lon"]]))
-                out.append((i, row[pos["id"]], o, d, row[pos["departure"]].strip()))
+                out.append(row[pos["id"]], o, d, row[pos["departure"]].strip())
             except (ValueError, IndexError) as e:
-                out.append((i, row[pos["id"]] if len(row) > pos["id"] else str(i), None, None, f"bad row: {e}"))
+                out.append(row[pos["id"]] if len(row) > pos["id"] else str(i), None, None, f"bad row: {e}")
     return out
 
 
+class ResultTable:
+    """Per-trip results by index, compact: a status byte and four float64 columns; error text in a dict."""
+    MISSING, OK, ERROR, UNTIMED = 0, 1, 2, 3   # UNTIMED: an unparsable row (an error that was never routed)
+
+    def __init__(self, n: int):
+        self.status = array("b", bytes(n))
+        z = bytes(8 * n)
+        self.distance, self.duration, self.latency_ms, self.cpu_ms = (array("d", z) for _ in range(4))
+        self.errors: dict[int, str] = {}
+
+    def put(self, r: tuple, untimed: bool = False) -> None:
+        """`r`: `(index, distance_m, duration_s, error, latency_ms, cpu_ms)` as `_route_trips` yields it;
+        `untimed`: the trip's row could not be parsed, so it was never routed or timed."""
+        i, dist, dur, err, lat, cpu = r
+        if err:
+            self.errors[i] = err
+            self.status[i] = self.UNTIMED if untimed else self.ERROR
+        else:
+            self.status[i] = self.OK
+            self.distance[i], self.duration[i] = dist, dur
+        self.latency_ms[i], self.cpu_ms[i] = lat, cpu
+
+    @property
+    def nbytes(self) -> int:
+        return (sum(_array_bytes(a) for a in (self.status, self.distance, self.duration, self.latency_ms, self.cpu_ms))
+                + sum(sys.getsizeof(e) for e in self.errors.values()) + 100 * len(self.errors))
+
+
 # ---------------------------------------------------------------------------- origin-tile scheduling (design 9.2)
-def _spread32(x: int) -> int:
-    x &= 0xFFFFFFFF
-    x = (x | (x << 16)) & 0x0000FFFF0000FFFF
-    x = (x | (x << 8)) & 0x00FF00FF00FF00FF
-    x = (x | (x << 4)) & 0x0F0F0F0F0F0F0F0F
-    x = (x | (x << 2)) & 0x3333333333333333
-    return (x | (x << 1)) & 0x5555555555555555
-
-
-def morton_code(lat: float, lon: float) -> int:
-    """`opennav.tiles.keys.morton` for one point, in pure Python (the coordinator does not import numpy)."""
-    top = float(2 ** 32)
-    qx = int(min(max(math.floor((lon + 180.0) / 360.0 * top), 0.0), top - 1))
-    qy = int(min(max(math.floor((lat + 90.0) / 180.0 * top), 0.0), top - 1))
-    return (_spread32(qx) << 1) | _spread32(qy)
-
-
 def package_boundaries(package: str | None) -> list[int] | None:
     """The tile boundaries (Morton codes) from a package manifest, read without numpy; None if unavailable."""
     if not package:
@@ -159,8 +252,14 @@ class _Monolith:
         from ..engine import Engine
         from ..engine.graph import RoadGraph
         from ..engine.summary import route_summary
+        # The engine imports scipy (and, to (re)build a region, pyarrow) on first use; import them here so the
+        # runtime line holds every library the monolith uses, as it did when the engine imported them eagerly.
+        import scipy.sparse.csgraph  # noqa: F401
+        import scipy.spatial  # noqa: F401
+        if not spec.get("graph"):
+            from ..data import overture  # noqa: F401  (Engine.load: pyarrow + requests)
         self._route = route_summary
-        ledger.mark_runtime()  # interpreter + numpy/scipy/pyarrow + engine modules, before any data
+        ledger.mark_runtime()  # interpreter + numpy/scipy (+pyarrow) + engine modules, before any data
         self.stages = {"runtime": process_memory()}
         t0 = time.perf_counter()
         if spec.get("graph"):
@@ -231,8 +330,8 @@ class _Tiles:
         from .ledger import register_router
         self.index_parts = register_router(ledger, self.router)
         self.load_s = time.perf_counter() - t0
-        self.info = {"tiles": store.n_tiles, "edges": sum(t["edges"] for t in store.tiles),
-                     "package_bytes": sum(t["bytes"] for t in store.tiles)}
+        self.info = {"tiles": store.n_tiles, "edges": int(store.tile_edges.sum()),
+                     "package_bytes": int(store.tile_bytes.sum()), "open_s": round(store.open_s, 3)}
         self.stages["loaded"] = process_memory()
         from ..tiles import fileio
         self.file_io_loaded = dict(fileio.STATS)  # package-file reads up to here are load-time reads
@@ -245,6 +344,8 @@ class _Tiles:
         r = self.router
         out = {"stages": self.stages, "cache": dict(r.cache.stats), "index": self.index_parts,
                "max_states": getattr(r, "max_states", None)}
+        if getattr(r, "path_guard", None) is not None:
+            out["path_guard"] = r.path_guard.stats()
         from ..tiles import fileio
         out["file_io"] = {"policy": fileio.policy(), **fileio.STATS}
         # logical package-file bytes read after load (the routing phase), for the logical-vs-physical comparison
@@ -274,13 +375,16 @@ def make_engine(spec: dict, ledger: Ledger):
     raise ValueError(f"engine must be one of {ENGINES}")
 
 
-def _route_trips(eng, trips, ledger: Ledger) -> list[tuple]:
-    out = []
-    for i, tid, o, d, when in trips:
-        if out and "first_route" not in eng.stages:
+def _iter_routes(eng, trips, ledger: Ledger):
+    """Route each `(index, id, origin, destination, departure)`; yield `(index, distance_m, duration_s, error,
+    latency_ms, cpu_ms)`. An unparsable row yields its error with zero (untimed) latency and CPU."""
+    first = True
+    for i, _tid, o, d, when in trips:
+        if not first and "first_route" not in eng.stages:
             eng.stages["first_route"] = process_memory()
+        first = False
         if o is None:
-            out.append((i, None, None, when, 0.0, 0.0))
+            yield (i, None, None, when, 0.0, 0.0)
             continue
         t0, c0 = time.perf_counter(), time.process_time()
         try:
@@ -291,9 +395,12 @@ def _route_trips(eng, trips, ledger: Ledger) -> list[tuple]:
         except Exception as e:  # noqa: BLE001 - every failure becomes a counted error row
             dist = dur = None
             err = f"{type(e).__name__}: {e}"[:300]
-        out.append((i, dist, dur, err, (time.perf_counter() - t0) * 1e3, (time.process_time() - c0) * 1e3))
+        yield (i, dist, dur, err, (time.perf_counter() - t0) * 1e3, (time.process_time() - c0) * 1e3)
         ledger.sample()
-    return out
+
+
+def _route_trips(eng, trips, ledger: Ledger) -> list[tuple]:
+    return list(_iter_routes(eng, trips, ledger))
 
 
 # ---------------------------------------------------------------------------- worker processes
@@ -338,6 +445,13 @@ def route_start_mark(spec: dict, timeout: float = 5.0) -> dict | None:
     return {"acked": False}
 
 
+def _deep_size(obj) -> int:
+    """sys.getsizeof of a tuple and everything nested in it (trip and result tuples)."""
+    if isinstance(obj, tuple):
+        return sys.getsizeof(obj) + sum(_deep_size(x) for x in obj)
+    return sys.getsizeof(obj)
+
+
 def _worker(wid: int, spec: dict, tasks, results, quit_event=None) -> None:
     ledger = activate(Ledger(f"worker-{wid}"))
     t0 = time.perf_counter()
@@ -352,7 +466,7 @@ def _worker(wid: int, spec: dict, tasks, results, quit_event=None) -> None:
         chunk = tasks.get()
         if chunk is None:
             break
-        ledger.set("io_buffers", "chunk", sum(sys.getsizeof(t) for t in chunk), basis="model(getsizeof)")
+        ledger.set("io_buffers", "chunk", sum(_deep_size(t) for t in chunk), basis="model(getsizeof, nested)")
         try:
             res = _route_trips(eng, chunk, ledger)
         except MemoryError as e:
@@ -387,14 +501,61 @@ def _recv(q, procs, waiting: set, poll: float = 1.0):
                                         "(native abort, e.g. an allocation refused at the memory limit)")
 
 
+def _timing(xs: array) -> dict:
+    """Mean, percentiles and total (ms) of one timing column; `trips` is the denominator."""
+    v = sorted(xs)
+
+    def pct(q):
+        return round(v[min(len(v) - 1, int(q * len(v)))], 3) if v else None
+    return {"trips": len(v), "mean": round(sum(v) / len(v), 3) if v else None, "p50": pct(0.5), "p95": pct(0.95),
+            "p99": pct(0.99), "max": round(v[-1], 3) if v else None, "total_s": round(sum(v) / 1e3, 3)}
+
+
+class _Points:
+    """`trips.points(i)` as a sequence, so the scheduler reads coordinates without a list of tuples."""
+    def __init__(self, trips: TripTable):
+        self.trips = trips
+
+    def __len__(self) -> int:
+        return len(self.trips)
+
+    def __getitem__(self, i: int):
+        return self.trips.points(i)
+
+
+def make_schedule(trips: TripTable, mode: str, workers: int, chunk: int, package: str | None = None,
+                  super_tiles: int = 32, blocks: int | None = None):
+    """(scheduler, info). Every scheduler's `next(w)` returns a list of trip indices or None."""
+    if mode == "od":
+        bounds = package_boundaries(package)
+        points = _Points(trips)
+        weights = array("d", (trip_weight(*points[i]) for i in range(len(trips))))
+        order = array("I", od_order(points, bounds, super_tiles=super_tiles))
+        sched = BlockScheduler(order, workers, chunk, weights, blocks=blocks)
+        return sched, {"super_tiles": super_tiles if bounds else None, "blocks": len(sched.block_weight),
+                       "supercell": "package tiles" if bounds else "morton cell"}
+    if mode not in SCHEDULES:
+        raise ValueError(f"schedule must be one of {SCHEDULES}")
+    if mode == "origin":  # as `order_trips(trips, "origin")`, without materialising the trip tuples
+        def key(i):
+            o = trips.points(i)[0]
+            return (0, morton_code(*o), i) if o is not None else (1, 0, i)
+        order = sorted(range(len(trips)), key=key)
+    else:
+        order = list(range(len(trips)))
+    return ChunkScheduler(order, chunk, workers, affinity=mode == "origin"), {}
+
+
 def run(spec: dict) -> dict:
     ledger = activate(Ledger("coordinator"))
     ledger.mark_runtime()
     t_start = time.perf_counter()
     trips = read_trips(spec["trips"], spec.get("limit"))
-    ledger.set("io_buffers", "trips", sum(sys.getsizeof(t) for t in trips), basis="model(getsizeof)")
+    n = len(trips)
+    results = ResultTable(n)
+    ledger.set("io_buffers", "trips", trips.nbytes, basis="nbytes(arrays)+model(strings)")
+    ledger.set("io_buffers", "results", results.nbytes, basis="nbytes(arrays)+model(strings)")
     workers = int(spec.get("workers", 1))
-    results: list = [None] * len(trips)
     worker_reports, stats, loads, fatal = [], [], [], []
     info = {}
     steady = schedule = None
@@ -405,10 +566,11 @@ def run(spec: dict) -> dict:
         info = eng.info
         route_mark = route_start_mark(spec)
         t_route = time.perf_counter()
-        for r in _route_trips(eng, trips, ledger):
-            results[r[0]] = r
+        for r in _iter_routes(eng, trips, ledger):
+            results.put(r, r[0] in trips.bad)
         route_wall = time.perf_counter() - t_route
         stats.append(_end_stage(eng))
+        ledger.set("io_buffers", "results", results.nbytes, basis="nbytes(arrays)+model(strings)")
         ledger.sample()
         steady = steady_handshake(spec, ledger.total, 1)
     else:
@@ -419,6 +581,13 @@ def run(spec: dict) -> dict:
                  for w in range(workers)]
         for p in procs:
             p.start()
+        # plan while the workers load their engines (seconds), so the plan costs no route wall time
+        t_plan = time.perf_counter()
+        chunk = max(1, int(spec.get("chunk", 500)))
+        mode = spec.get("schedule") or "od"
+        sched, sched_info = make_schedule(trips, mode, workers, chunk, spec.get("package"),
+                                          int(spec.get("super_tiles") or 32), spec.get("blocks"))
+        sched_info["plan_s"] = round(time.perf_counter() - t_plan, 3)
         ready, live = 0, []
         waiting = set(range(workers))
         while ready < workers:
@@ -434,15 +603,13 @@ def run(spec: dict) -> dict:
             info = msg[3]
         route_mark = route_start_mark(spec)
         t_route = time.perf_counter()
-        chunk = max(1, int(spec.get("chunk", 500)))
-        mode = spec.get("schedule") or "origin"
-        sched = ChunkScheduler(order_trips(trips, mode), chunk, workers, affinity=mode == "origin")
-        given: dict[int, list] = {w: [] for w in range(workers)}
+        given: dict[int, array] = {w: array("I") for w in range(workers)}
 
         def hand_out(w):
             c = sched.next(w)
             if c is not None:
-                given[w].extend(t[0] for t in c)
+                given[w].extend(c)
+                c = [trips.task(i) for i in c]
             tasks[w].put(c)
         for w in sorted(live):  # one chunk in flight per worker; the next is sent when its result arrives
             hand_out(w)
@@ -454,7 +621,7 @@ def run(spec: dict) -> dict:
                 waiting.discard(msg[1])
             if msg[0] == "chunk":
                 for r in msg[2]:
-                    results[r[0]] = r
+                    results.put(r, r[0] in trips.bad)
                 sched.log[msg[1]]["cpu_ms"] += sum(r[5] for r in msg[2])
                 hand_out(msg[1])
             elif msg[0] == "done":
@@ -465,21 +632,33 @@ def run(spec: dict) -> dict:
                 done += 1
                 fatal.append(msg[2])
         route_wall = time.perf_counter() - t_route
+        ledger.set("io_buffers", "results", results.nbytes, basis="nbytes(arrays)+model(strings)")
         bounds = package_boundaries(spec.get("package"))
-        tiles_of = {w: {origin_tile(trips[i], bounds) for i in idx} - {None} for w, idx in given.items()}
-        schedule = {"mode": mode, "chunk": chunk,
+
+        def tiles_of(idx, end):
+            out = set()
+            for i in idx:
+                p = trips.points(i)[end]
+                if p is not None and bounds is not None:
+                    out.add(bisect.bisect_right(bounds, morton_code(*p)))
+            return out
+        otiles = {w: tiles_of(idx, 0) for w, idx in given.items()}
+        dtiles = {w: tiles_of(idx, 1) for w, idx in given.items()}
+        schedule = {"mode": mode, "chunk": chunk, **sched_info,
                     "workers": {str(w): {**sched.log[w], "cpu_ms": round(sched.log[w]["cpu_ms"], 1),
-                                         "origin_tiles": len(tiles_of[w])} for w in range(workers)},
-                    "origin_tiles_shared": len(set.intersection(*tiles_of.values())) if bounds and workers else None}
+                                         **({"est_weight": round(sched.log[w]["est_weight"], 1)}
+                                            if "est_weight" in sched.log[w] else {}),
+                                         "origin_tiles": len(otiles[w]), "destination_tiles": len(dtiles[w])}
+                                for w in range(workers)},
+                    "origin_tiles_shared": len(set.intersection(*otiles.values())) if bounds and workers else None,
+                    "destination_tiles_shared": len(set.intersection(*dtiles.values())) if bounds and workers else None}
         if not fatal:
             steady = steady_handshake(spec, ledger.total + sum(r["total"] for r in worker_reports), workers + 1)
         quit_event.set()
         for p in procs:
             p.join(30)
-    # ---- output, in input order
+    # ---- output, in input order, streamed from the result columns
     ok = err = missing = 0
-    lat, cpu = [], []
-    lat_all, cpu_all = [], []  # every trip that has a result row: routed, failed and unparsable (0 cost)
     errors: dict[str, int] = {}
     h = hashlib.sha256()
     out_path = spec.get("output")
@@ -487,51 +666,46 @@ def run(spec: dict) -> dict:
     w = csv.writer(f) if f else None
     if w:
         w.writerow(["id", "distance_m", "duration_s", "error"])
-    for t, r in zip(trips, results):
-        if r is None:
+    st = results.status
+    for i in range(n):
+        s_i = st[i]
+        if s_i == ResultTable.MISSING:
             missing += 1
-            row = [t[1], "", "", "not routed (worker failed)"]
-        elif r[3]:
-            err += 1
-            lat_all.append(r[4])
-            cpu_all.append(r[5])
-            kind = r[3].split(":")[0]
-            errors[kind] = errors.get(kind, 0) + 1
-            row = [t[1], "", "", r[3]]
-        else:
+            row = [trips.id(i), "", "", "not routed (worker failed)"]
+        elif s_i == ResultTable.OK:
             ok += 1
-            lat.append(r[4])
-            cpu.append(r[5])
-            lat_all.append(r[4])
-            cpu_all.append(r[5])
-            row = [t[1], repr(round(r[1], 3)), repr(round(r[2], 3)), ""]
+            row = [trips.id(i), repr(round(results.distance[i], 3)), repr(round(results.duration[i], 3)), ""]
+        else:
+            err += 1
+            e = results.errors[i]
+            kind = e.split(":")[0]
+            errors[kind] = errors.get(kind, 0) + 1
+            row = [trips.id(i), "", "", e]
         h.update(",".join(row).encode() + b"\n")
         if w:
             w.writerow(row)
     if f:
         f.close()
-    for xs in (lat, cpu, lat_all, cpu_all):
-        xs.sort()
-
-    def pct(xs, q):
-        return round(xs[min(len(xs) - 1, int(q * len(xs)))], 3) if xs else None
+    # Denominators (design 12: failures are never dropped): every trip with a result row (routed, failed,
+    # unreachable, and unparsable rows at 0 ms), and routed trips only. A trip a failed worker never returned has
+    # no figure, so `trips` of the all-trips figures is then short of the run's trips.
+    rows = [i for i in range(n) if st[i] != ResultTable.MISSING]
+    ok_idx = [i for i in rows if st[i] == ResultTable.OK]
+    lat_all = _timing(array("d", (results.latency_ms[i] for i in rows)))
+    cpu_all = _timing(array("d", (results.cpu_ms[i] for i in rows)))
+    lat_ok = _timing(array("d", (results.latency_ms[i] for i in ok_idx)))
+    cpu_ok = _timing(array("d", (results.cpu_ms[i] for i in ok_idx)))
+    del rows, ok_idx
 
     coord = ledger.report()
     reports = [coord] + worker_reports
     return {
-        "engine": spec["engine"], "workers": workers, "trips": len(trips), "routed": ok, "errors": err,
+        "engine": spec["engine"], "workers": workers, "trips": n, "routed": ok, "errors": err,
         "not_routed": missing, "error_kinds": errors, "fatal": fatal, "info": info,
         "load_s": [round(x, 3) for x in loads], "route_wall_s": round(route_wall, 3),
         "total_wall_s": round(time.perf_counter() - t_start, 3),
-        "latency_ms": {"mean": round(sum(lat) / len(lat), 3) if lat else None, "p50": pct(lat, 0.5),
-                       "p95": pct(lat, 0.95), "p99": pct(lat, 0.99), "max": lat[-1] if lat else None},
-        "cpu_ms_per_route": {"mean": round(sum(cpu) / len(cpu), 3) if cpu else None, "p50": pct(cpu, 0.5)},
-        # over every trip, failures included (design 12: failures are never dropped from the denominator); a
-        # trip a failed worker never returned has no figure, so `trips` is then short of the run's trips
-        "cpu_ms_all_trips": {"mean": round(sum(cpu_all) / len(cpu_all), 3) if cpu_all else None,
-                             "p50": pct(cpu_all, 0.5), "p99": pct(cpu_all, 0.99), "trips": len(cpu_all)},
-        "latency_ms_all_trips": {"mean": round(sum(lat_all) / len(lat_all), 3) if lat_all else None,
-                                 "p50": pct(lat_all, 0.5), "p99": pct(lat_all, 0.99), "trips": len(lat_all)},
+        "latency_ms": lat_ok, "cpu_ms_per_route": cpu_ok,
+        "cpu_ms_all_trips": cpu_all, "latency_ms_all_trips": lat_all,
         "route_start_mark": route_mark,
         "output_sha256": h.hexdigest(), "ledger": merge_reports(reports), "steady": steady, "router_stats": stats,
         "schedule": schedule, "balance": balance(stats),

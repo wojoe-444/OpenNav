@@ -48,13 +48,24 @@ is by design: the system file cache is not charged to the Job Object's committed
 reads. Not covered: Python modules and shared libraries (about 39 MB `file_mapped` + about 35 MB unmapped `.pyc`
 and library reads on the CI runner, charged once per group).
 
-**Batch scheduling (design 9.2).** With `--workers N`, trips are sorted by the Morton code of their origin point,
-which orders them by origin tile. Each worker owns a contiguous run of that order. Pieces are guided: at most
-`--chunk` trips and at most half of what is left in the run, so runs end in small pieces. A worker whose run is
-empty steals half (at most `--chunk`) of the largest remaining run, from its far end. One piece is in flight per
-worker. Results are written back by trip index, so the output does not depend on the schedule (CI checks the
-SHA-256). `--schedule input` restores the old shared input-order queue of fixed chunks. The report has
-`workload.schedule` (per worker: pieces, stolen pieces and trips, CPU ms, distinct origin tiles) and
+**Batch scheduling (design 9.2/9.4, `opennav/measure/schedule.py`).** With `--workers N`, the default
+`--schedule od` is a two-level OD-locality schedule, shared with `opennav.tiles.batch`:
+
+1. *Order.* Origins are grouped into supercells of 32 consecutive package tiles (tiles are contiguous Morton
+   ranges). Inside a supercell, trips are sorted by the destination's Morton code, then origin tile and input
+   index, so consecutive trips share destination pages and the cores between the two regions. The destination
+   sweep alternates direction between supercells. Without a package, a 256 x 256 Morton cell groups origins.
+2. *Dispatch.* The order is cut into 2N to 32 macro-blocks of equal estimated cost (`1 + great-circle km / 200`
+   per trip). Worker w owns a contiguous range of blocks. Each piece comes from the front of the worker's current
+   block. It holds at most `--chunk` trips, weighs at most `--chunk` average trips, and is guided: at most half the
+   weight the worker still owns. A worker that runs out takes the last unstarted block of the worker with the most
+   work left. If no block is unstarted, it takes the back half of that worker's current block.
+
+`--schedule origin` is the previous schedule. Trips are sorted by the origin point's Morton code, each worker owns
+a contiguous run, and an idle worker steals half of the largest run. `--schedule input` is the shared input-order
+queue of fixed chunks. One piece is in flight per worker. Results are written back by trip index, so the output does
+not depend on the schedule (CI checks the SHA-256 across all three). The report has `workload.schedule` (per worker:
+pieces, stolen pieces and trips, blocks, estimated weight, CPU ms, distinct origin and destination tiles) and
 `workload.balance` (route CPU seconds and page bytes read per worker, as max/mean).
 
 **Dead workers and state limits.** A worker that exits without reporting (a native abort, e.g. a Rust allocation
@@ -63,6 +74,15 @@ coordinator and listed in `workload.fatal` ("exited with code N without reportin
 `not routed (worker failed)` rows, and the surviving worker steals the rest of its run. Before, the coordinator
 waited on the result queue forever (seen on the Lower-48 package at a 1 GB limit). `--max-states N` sets the
 router's per-query search state limit (default 5,000,000); a query over it is a counted `SearchLimitError`.
+
+**Denominators.** See the all-trips check below. `cpu_ms_all_trips` and `latency_ms_all_trips` cover every trip
+with a result row, and `latency_ms` and `cpu_ms_per_route` cover routed trips. Each figure gives `trips` (its
+denominator), mean, p50/p95/p99, max and `total_s`.
+
+**Coordinator memory.** Trips and results are held in flat arrays (`TripTable`, `ResultTable` in
+`opennav/measure/workload.py`, about 60 + 33 B per trip, against about 400 + 200 B of Python tuples before). The
+`io_buffers` ledger line counts their exact array bytes. The output CSV and its SHA-256 are streamed from those
+arrays in input order.
 
 ## Run it
 

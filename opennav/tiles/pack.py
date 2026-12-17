@@ -38,12 +38,13 @@ import shutil
 import struct
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-from .build import MANIFEST, manifest_hash
+from .manifest import MANIFEST, manifest_hash
 from .fileio import BoundedReader
 from .format import SCHEMA_VERSION
 from .keys import TileError, TileIntegrityError
@@ -453,21 +454,22 @@ class PackedTileStore(TileStore):
         self._hdr = read_header(self.path)
         self._f = BoundedReader(self.path)  # page cache dropped after each read (8.3)
         self._lock = threading.Lock()
+        t0 = time.perf_counter()
         try:
             m = _manifest_from_pack(self._f, self._hdr, str(self.path))
             _check_tiles_listed(m, self._hdr, str(self.path))
             self.manifest = m
             self.check_tiles = check_tiles
             self.data_version = m["data_version"]
-            self.tiles = m["tiles"]
+            self._set_tiles(m)
             self.boundaries = np.array([int(b, 16) for b in m["boundaries"]], dtype=np.uint64)
             self.proj_lat0 = float(m["proj_lat0"])
             self._init_projection(m)
-            self._entries = [self._hdr.by_path[t["file"]] for t in self.tiles]
+            self._entries = [self._hdr.by_path[self.tiles.file(t)] for t in range(len(self.tiles))]
             if verify == "full":
                 for t in range(len(self.tiles)):
                     self.read_bytes(t, check=True)
-            self.extents = np.array([t["extent"] or [np.nan] * 4 for t in self.tiles], dtype=np.float64)
+            self.open_s = time.perf_counter() - t0
         except BaseException:
             self._f.close()
             raise
@@ -481,7 +483,7 @@ class PackedTileStore(TileStore):
             buf = self._f.read(e.size)
         if len(buf) != e.size:
             raise PackIntegrityError(f"{self.path}: {e.path} is truncated")
-        if (self.check_tiles if check is None else check) and hashlib.sha256(buf).hexdigest() != self.tiles[tile_id]["sha256"]:
+        if (self.check_tiles if check is None else check) and hashlib.sha256(buf).digest() != self.tiles.digest(tile_id):
             raise PackIntegrityError(f"{e.path}: SHA-256 does not match the manifest")
         return buf
 

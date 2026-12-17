@@ -12,11 +12,9 @@ from types import SimpleNamespace
 import weakref
 
 import numpy as np
-from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra
 
 from ..engine.profile import CostModel, Params, _vec
-from .build import manifest_hash
+from .manifest import manifest_hash
 from .fileio import BoundedReader
 from .format import decode_tile, encode_tile, layout_columns, tile_layout
 from .keys import NONE32, TileIntegrityError, TileMismatchError, sha256_bytes
@@ -162,6 +160,8 @@ def _traffic_hull(params):
 
 def _overlay_tile(columns, owner, ids, sizes, bases, lookup, params):
     """Group-to-group lower bounds for one tile: (values, destination groups, source groups)."""
+    from scipy.sparse import csr_matrix  # scipy only when preparing or on the v1 bounds path
+    from scipy.sparse.csgraph import dijkstra
     heads, slots = columns['dst_tile'], columns['dst_slot']
     exits = np.flatnonzero((heads != owner) & (slots != NONE32))
     empty = (np.zeros(0), np.zeros(0, np.int64), np.zeros(0, np.int64))
@@ -244,6 +244,7 @@ def _overlay(store, groups, directory, params, pages, stats, limits=None, worker
             stream.close()
     stats['bound_arcs'] = n_values
     cat = (lambda parts, dtype: np.concatenate(parts).astype(dtype) if parts else np.zeros(0, dtype))
+    from scipy.sparse import csr_matrix
     reverse = csr_matrix((cat(values, np.float64), (cat(rows, np.int64), cat(cols, np.int64))),
                          shape=(len(owners), len(owners)))
     return encode_tile({}, dict(owners=np.array(owners, dtype=np.int32), lookup=lookup, sizes=sizes,
@@ -744,8 +745,7 @@ class QueryPages:
                     or not np.array_equal(self.sizes, expected)
                     or self.lookup.shape != (sum(row[1] for row in expected),)):
                 raise TileIntegrityError('invalid native bound dimensions')
-            self.reverse = csr_matrix((columns['data'], columns['indices'], columns['indptr']),
-                                      shape=(len(self.owners), len(self.owners)))
+            self.reverse = (columns['data'], columns['indices'], columns['indptr'])  # CSR parts; v1 `bounds` only
             self.bound_bytes = size
             if library is not None and hasattr(library, 'opennav_tiles_bounds_graph_new_v1'):
                 handle = ct.c_void_p()
@@ -787,6 +787,8 @@ class QueryPages:
 
     def bounds(self, targets, cache):
         '''Price the last entry into a goal tile; earlier visits may exit again.'''
+        from scipy.sparse import csr_matrix
+        from scipy.sparse.csgraph import dijkstra
         goals = {}
         for point in targets:
             goals.setdefault(point.tile, []).append(point.local)
@@ -805,7 +807,7 @@ class QueryPages:
             np.minimum.at(final, self.lookup[start:start + len(ghosts)], ghosts)
             del entry, columns, graph
         groups = np.flatnonzero(np.isfinite(final))
-        reverse = self.reverse
+        reverse = csr_matrix(self.reverse, shape=(count, count))
         augmented = csr_matrix((np.concatenate((reverse.data, final[groups])),
                                 np.concatenate((reverse.indices, groups.astype(np.int32))),
                                 np.append(reverse.indptr, np.int32(reverse.nnz + len(groups)))),

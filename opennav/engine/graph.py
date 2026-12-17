@@ -13,7 +13,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-import pyarrow.parquet as pq
 
 from . import access as A
 
@@ -296,6 +295,7 @@ class _Built:
 def _build(segments_parquet: Path, profiles: tuple, log=print) -> _Built:
     cols = ["id", "names", "class", "subclass", "connectors", "road_flags", "access_restrictions",
             "speed_limits", "prohibited_transitions", "routes", "destinations", "geometry"]
+    import pyarrow.parquet as pq  # build only: the routing runtime never imports pyarrow
     table = pq.read_table(segments_parquet, columns=cols)
     rows = table.to_pylist()
     log(f"building graph from {len(rows)} segments")

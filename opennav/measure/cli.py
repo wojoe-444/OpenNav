@@ -110,10 +110,11 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--limit", type=int, help="route only the first N trips")
     ap.add_argument("--workers", type=int, default=1, help="worker processes (batch mode when > 1)")
     ap.add_argument("--chunk", type=int, default=500, help="trips per work unit handed to a worker")
-    ap.add_argument("--schedule", choices=("origin", "input"), default="origin",
-                    help="batch mode: 'origin' sorts trips by origin tile (Morton order) and gives each worker a "
-                         "contiguous run of chunks, with stealing (design 9.2); 'input' hands out chunks in input "
-                         "order from one shared list")
+    ap.add_argument("--schedule", choices=("od", "origin", "input"), default="od",
+                    help="batch mode: 'od' (two-level OD locality: origin supercells, destinations swept inside, "
+                         "cost-weighted macro-blocks with block stealing; opennav.measure.schedule); 'origin' sorts "
+                         "by origin point and gives each worker a contiguous run, with stealing (design 9.2); "
+                         "'input' hands out chunks in input order from one shared list")
     ap.add_argument("--start-method", choices=("spawn", "fork", "forkserver"), help="multiprocessing start method")
     ap.add_argument("--cache-bytes", type=int, default=32_000_000, help="tiles: per-worker cache budget")
     ap.add_argument("--max-states", type=int,

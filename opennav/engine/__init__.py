@@ -16,13 +16,22 @@ from collections import OrderedDict
 from dataclasses import asdict
 from pathlib import Path
 
-from ..data import overture
-from ..data.regions import REGIONS, region_dir
 from .graph import RoadGraph, build_graph, code_mtime
 from .profile import CostModel, Params
 from .search import Router
 
 _LOADED: dict[str, "Engine"] = {}
+
+
+def __getattr__(name):
+    # The download client and region table load on first use (pyarrow, requests: never in a routing worker).
+    if name == "overture":
+        from ..data import overture
+        return overture
+    if name in ("REGIONS", "region_dir"):
+        from ..data import regions
+        return getattr(regions, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class RegionNotBuiltError(FileNotFoundError):
@@ -41,6 +50,8 @@ def ensure_region(name: str, log=print, download: bool = False) -> Path:
     (the explicit `opennav data build` command) are missing segments downloaded from Overture;
     otherwise a `RegionNotBuiltError` names the command to run.
     """
+    from ..data import overture  # pyarrow + requests: only when a region is (re)built
+    from ..data.regions import REGIONS, region_dir
     if name not in REGIONS:
         raise RegionNotBuiltError(f"unknown region {name!r}; configured regions: {sorted(REGIONS)}")
     d = region_dir(name)
