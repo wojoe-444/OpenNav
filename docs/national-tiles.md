@@ -664,8 +664,11 @@ All gates are measured, reported with the commit, host, kernel, disk class, and 
    approved step**, see 14).
    *Status:* measured on a 24,998,416-edge, 1,667-tile package (GA, AL, SC, TN, NC and fringes) in
    [multistate-results.md](multistate-results.md). These gates pass: G7a p99 latency, G7a cold start and G8 (narrowly,
-   on this host's NVMe). G7a mean CPU per trip fails (71 ms against 50). The G6 proxy is Windows only, so it is
-   not a gate result. G7b is reported as a linear extrapolation.
+   on this host's NVMe, by bytes per trip; results section 10 notes that the faster kernel's unthrottled read rate
+   exceeds the limit). G7a mean CPU per trip failed at 71 ms against 50. After exact kernel work it passes
+   narrowly: 46.4-49.2 ms in three runs with identical routes (results section 10). The national per-trip cost is
+   *estimated* at 75-110 ms, so G9 time remains at risk. The G6 proxy is Windows only, so it is not a gate
+   result. G7b is reported as a linear extrapolation.
 9. Batch CLI, package verify/diff tools, then #52's national run.
 
 ---
