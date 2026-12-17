@@ -30,6 +30,46 @@ class _CorePage(ct.Structure):
                 ('heads', ct.c_void_p), ('slots_at_head', ct.c_void_p)]
 
 
+class _UnpackChunk(ct.Structure):
+    """Column pointers of a decoded unpack chunk for `opennav_tiles_unpack_run_v1`."""
+    _fields_ = [('width', ct.c_uint32), ('n_roots', ct.c_uint32), ('n_tree', ct.c_uint32), ('n_leaf', ct.c_uint32),
+                ('n_tedges', ct.c_uint32), ('n_eta', ct.c_uint32),
+                ('root_tree', ct.c_void_p), ('tree_left', ct.c_void_p), ('tree_right', ct.c_void_p),
+                ('leaf_edge', ct.c_void_p), ('leaf_eta_id', ct.c_void_p), ('eta', ct.c_void_p),
+                ('t_local', ct.c_void_p), ('t_key', ct.c_void_p), ('t_length', ct.c_void_p),
+                ('t_free', ct.c_void_p), ('t_u', ct.c_void_p), ('t_krad', ct.c_void_p)]
+
+
+class _UnpackColumns(dict):
+    """The columns of an unpack chunk, plus `native`: their `_UnpackChunk` (None if the layout is not the
+    expected one; the Python unpacking path then serves it)."""
+    __slots__ = ('native',)
+
+    def __init__(self, columns):
+        super().__init__(columns)
+        self.native = None
+        try:
+            tree = [columns[k] for k in ('root_tree', 'tree_left', 'tree_right', 'leaf_edge')]
+            width = tree[0].dtype.itemsize
+            wanted = dict(leaf_eta_id=np.uint16, eta=np.float64, t_local=np.uint32, t_key=np.uint64,
+                          t_length=np.float64, t_free=np.float64, t_u=np.float64, t_krad=np.float64)
+            n_tedges = len(columns['t_local'])
+            if (width not in (2, 4) or any(a.dtype != np.dtype(f'<u{width}') or a.ndim != 1 for a in tree)
+                    or any(columns[k].dtype != v or columns[k].ndim != 1 for k, v in wanted.items())
+                    or len(columns['leaf_eta_id']) != len(tree[3])
+                    or len(tree[1]) != len(tree[2])
+                    or any(len(columns[k]) != n_tedges for k in ('t_key', 't_length', 't_free', 't_u', 't_krad'))
+                    or not all(a.flags.c_contiguous and a.flags.aligned for a in self.values())):
+                return
+            address = (lambda a: a.ctypes.data if len(a) else 0)
+            self.native = _UnpackChunk(
+                width, len(tree[0]), len(tree[1]), len(tree[3]), n_tedges, len(columns['eta']),
+                *(address(a) for a in tree), address(columns['leaf_eta_id']), address(columns['eta']),
+                *(address(columns[k]) for k in ('t_local', 't_key', 't_length', 't_free', 't_u', 't_krad')))
+        except (KeyError, AttributeError, TypeError):
+            self.native = None
+
+
 class _TransitBuildView(ct.Structure):
     _fields_ = [('ok', ct.c_int32), ('core_edges', ct.c_uint32), ('ghosts', ct.c_uint32),
                 ('core_arcs', ct.c_size_t), ('n_tree', ct.c_size_t), ('n_leaf', ct.c_size_t),
@@ -799,7 +839,7 @@ class QueryPages:
             raise TileIntegrityError(f'incorrect transit {kind} header for tile {owner}')
         self.transit_reads += 1
         self.transit_bytes_read += size
-        obj = _TransitCoreEntry(header, columns, size) if kind == 'core' else columns
+        obj = _TransitCoreEntry(header, columns, size) if kind == 'core' else _UnpackColumns(columns)
         if size <= available:
             self.trim(available - size, pinned=pinned)
             if self.resident + self.transit_resident + size <= available:

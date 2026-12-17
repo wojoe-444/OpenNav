@@ -113,6 +113,12 @@ def _library(path):
     if hasattr(library, 'opennav_tiles_v2_scratch_bytes_v1'):
         library.opennav_tiles_v2_scratch_bytes_v1.argtypes = [ct.c_void_p]
         library.opennav_tiles_v2_scratch_bytes_v1.restype = ct.c_uint64
+    if hasattr(library, 'opennav_tiles_unpack_run_v1'):
+        library.opennav_tiles_unpack_run_v1.argtypes = [
+            ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_double, ct.c_double, ct.c_int32,
+            ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_size_t,
+        ]
+        library.opennav_tiles_unpack_run_v1.restype = ct.c_int64
     if hasattr(library, 'opennav_tiles_unpack_core_v1'):
         library.opennav_tiles_unpack_core_v1.argtypes = [
             ct.c_uint32, ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_uint32,
@@ -310,7 +316,7 @@ class _QueryCache:
                     incoming, outgoing, routing=False)
 
 
-_SCRATCH_BASIS = 'nbytes (native search-state capacities, high-water per process; unpack buffer)'
+_SCRATCH_BASIS = 'nbytes (native search-state capacities, high-water per process; unpack and sweep buffers)'
 
 
 def _check(status, limit):
@@ -348,11 +354,14 @@ class NativeTileRouter(TileRouter):
             self._register_native_ledger()
         self._unpack_buf = np.empty(1024, dtype=np.uint32)
         self._swept_buf = np.empty(4096, dtype=np.uint32)
+        self._run_buffers = self._new_run_buffers(1024)
         self.last_sweeps = self.last_expansions = 0
         self.peak_page_bytes = self.page_misses = 0
         self.last_scratch_bytes = self.peak_scratch_bytes = 0
         if self.ledger is not None:
-            self.ledger.gauge('scratch', (id(self), 'unpack_buf'), lambda: self._unpack_buf.nbytes, basis=_SCRATCH_BASIS)
+            self.ledger.gauge('scratch', (id(self), 'unpack_buf'), lambda: (
+                self._unpack_buf.nbytes + self._swept_buf.nbytes + sum(b.nbytes for b in self._run_buffers[0])),
+                basis=_SCRATCH_BASIS)
 
     def _register_native_ledger(self):
         led, key, prepared = self.ledger, id(self), self.prepared
@@ -522,6 +531,7 @@ class NativeTileRouter(TileRouter):
         their order are exactly those of a step-by-step expansion, so the sums are bit-identical."""
         lib = self.library
         has_native_unpack = hasattr(lib, 'opennav_tiles_unpack_core_v1')
+        has_run = hasattr(lib, 'opennav_tiles_unpack_run_v1')
         refs = []
         len_chunks = []
         time_chunks = []
@@ -552,6 +562,14 @@ class NativeTileRouter(TileRouter):
                 if ucols is None:
                     ucols = cache.load_unpack(owner)
                     unpack_local_cache[owner] = ucols
+                native = getattr(ucols, 'native', None) if has_run else None
+                if native is not None:
+                    run = self._unpack_run(native, steps[a:b, 1], alpha, beta, has_traffic)
+                    refs.extend(EdgeRef(owner, l, k) for l, k in zip(run[0].tolist(), run[1].tolist()))
+                    len_chunks.append(run[2])
+                    time_chunks.append(run[3])
+                    turn_chunks.append(run[4])
+                    continue
                 tree_left = ucols['tree_left']
                 tree_right = ucols['tree_right']
                 roots = ucols['root_tree'][locs].tolist()
@@ -605,6 +623,29 @@ class NativeTileRouter(TileRouter):
         arr_time = np.concatenate(time_chunks) * fractions
         arr_turn = np.concatenate(turn_chunks)
         return refs, float(arr_len.sum()), float((arr_time + arr_turn).sum())
+
+    def _unpack_run(self, native, locs, alpha, beta, has_traffic):
+        """One native call per run of core steps: (local ids, keys, lengths, times, turns) in path order,
+        copied out of buffers reused across calls."""
+        locs = np.ascontiguousarray(locs, dtype=np.uint32)
+        while True:
+            buffers, pointers = self._run_buffers
+            capacity = len(buffers[0])
+            n = self.library.opennav_tiles_unpack_run_v1(
+                ct.byref(native), locs.ctypes.data, len(locs), alpha, beta, int(bool(has_traffic)),
+                *pointers, capacity)
+            if n == -4:
+                self._run_buffers = self._new_run_buffers(4 * capacity)
+                continue
+            if n < 0:
+                raise TileIntegrityError(f'invalid transit unpack data (status {n})')
+            return tuple(column[:n].copy() for column in buffers)
+
+    @staticmethod
+    def _new_run_buffers(capacity):
+        buffers = (np.empty(capacity, np.uint32), np.empty(capacity, np.uint64), np.empty(capacity),
+                   np.empty(capacity), np.empty(capacity))
+        return buffers, tuple(column.ctypes.data for column in buffers)
 
     def _search(self, src, dst, cache):
         starts = self._endpoints(src, cache)

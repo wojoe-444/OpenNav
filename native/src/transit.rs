@@ -2624,6 +2624,128 @@ unsafe extern "C" fn opennav_tiles_v2_scratch_bytes_v1(handle: *const QueryV2) -
     }
 }
 
+/// Column pointers of one decoded unpack chunk (see `opennav.tiles.native_pages`). `width` is the byte width
+/// of `root_tree`, `tree_left`, `tree_right` and `leaf_edge` (2 or 4; a u16 left child of `u16::MAX` marks a
+/// leaf, as `u32::MAX` does at width 4).
+#[repr(C)]
+struct UnpackChunk {
+    width: u32,
+    n_roots: u32,
+    n_tree: u32,
+    n_leaf: u32,
+    n_tedges: u32,
+    n_eta: u32,
+    root_tree: *const u8,
+    tree_left: *const u8,
+    tree_right: *const u8,
+    leaf_edge: *const u8,
+    leaf_eta_id: *const u16,
+    eta: *const f64,
+    t_local: *const u32,
+    t_key: *const u64,
+    t_length: *const f64,
+    t_free: *const f64,
+    t_u: *const f64,
+    t_krad: *const f64,
+}
+
+#[inline]
+unsafe fn read_width(p: *const u8, width: u32, i: usize) -> u32 {
+    if width == 2 {
+        *(p as *const u16).add(i) as u32
+    } else {
+        *(p as *const u32).add(i)
+    }
+}
+
+/// Expand a run of core steps of one tile (`locs`: core arc ids in path order) into its transit edges, in
+/// path order: local edge id, edge key, length, time at the query minute and the real (ETA) turn cost into
+/// the edge. Times use the same element-wise arithmetic as the Python reference
+/// (`free * clip(1 + u * (alpha + krad * beta), 0.8, 4.0)`, or `free` without traffic), so sums over them
+/// are bit-identical. Writes at most `capacity` edges; returns the edge count, -4 if `capacity` is too
+/// small (nothing is valid then), -1 on invalid data.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_unpack_run_v1(
+    chunk: *const UnpackChunk,
+    locs: *const u32,
+    n_locs: usize,
+    alpha: f64,
+    beta: f64,
+    has_traffic: i32,
+    out_local: *mut u32,
+    out_key: *mut u64,
+    out_length: *mut f64,
+    out_time: *mut f64,
+    out_turn: *mut f64,
+    capacity: usize,
+) -> i64 {
+    let call = || -> Result<i64, i32> {
+        let c = &*chunk;
+        if c.width != 2 && c.width != 4 {
+            return Err(INVALID);
+        }
+        let sentinel = if c.width == 2 { u16::MAX as u32 } else { NONE };
+        let (n_roots, n_tree, n_leaf) = (c.n_roots as usize, c.n_tree as usize, c.n_leaf as usize);
+        let (n_tedges, n_eta) = (c.n_tedges as usize, c.n_eta as usize);
+        let locs = if n_locs == 0 { &[][..] } else { slice::from_raw_parts(locs, n_locs) };
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        let mut count = 0usize;
+        for &loc in locs {
+            let loc = loc as usize;
+            if loc >= n_roots {
+                return Err(INVALID);
+            }
+            stack.clear();
+            stack.push(read_width(c.root_tree, c.width, loc));
+            while let Some(tid) = stack.pop() {
+                let t = tid as usize;
+                if t >= n_tree {
+                    return Err(INVALID);
+                }
+                let l = read_width(c.tree_left, c.width, t);
+                let r = read_width(c.tree_right, c.width, t);
+                if l != sentinel {
+                    stack.push(r);
+                    stack.push(l);
+                    continue;
+                }
+                let leaf = r as usize;
+                if leaf >= n_leaf {
+                    return Err(INVALID);
+                }
+                if count >= capacity {
+                    return Err(-4);
+                }
+                let te = read_width(c.leaf_edge, c.width, leaf) as usize;
+                let eta_id = *c.leaf_eta_id.add(leaf) as usize;
+                if te >= n_tedges || eta_id >= n_eta {
+                    return Err(INVALID);
+                }
+                let free = *c.t_free.add(te);
+                let time = if has_traffic != 0 {
+                    let f = 1.0 + *c.t_u.add(te) * (alpha + *c.t_krad.add(te) * beta);
+                    // np.clip(f, 0.8, 4.0) for non-NaN f
+                    free * f.max(0.8).min(4.0)
+                } else {
+                    free
+                };
+                *out_local.add(count) = *c.t_local.add(te);
+                *out_key.add(count) = *c.t_key.add(te);
+                *out_length.add(count) = *c.t_length.add(te);
+                *out_time.add(count) = time;
+                *out_turn.add(count) = *c.eta.add(eta_id);
+                count += 1;
+            }
+        }
+        Ok(count as i64)
+    };
+    match catch_unwind(AssertUnwindSafe(call)) {
+        Ok(Ok(n)) => n,
+        Ok(Err(code)) => code as i64,
+        Err(_) => INVALID as i64,
+    }
+}
+
 /// Expand one contracted transit-core arc into its ordered sequence of leaf indices.
 /// Supports compact u16 trees (`tree_width == 2`, leaf sentinel `u16::MAX`) or u32 trees
 /// (`tree_width == 4`, leaf sentinel `u32::MAX`). Returns the leaf count written, or negative
