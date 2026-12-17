@@ -39,10 +39,19 @@ FIELDS = ["node_lat", "node_lon", "src", "dst", "length_m", "cls", "flags", "spe
           "ref_idx", "seg_idx", "piece_idx", "forward", "geom_off", "geom", "bearing_start", "bearing_end"]
 
 
-def graph_digest(g) -> str:
+ROUNDED = {"length_m", "bearing_start", "bearing_end"}  # libm results: last-bit differences across platforms
+
+
+def graph_digest(g, portable: bool = False) -> str:
+    """Exact digest of every array and table of a RoadGraph. `portable=True` rounds the computed float
+    columns (haversine lengths, bearings) to 1e-6 so a frozen value holds on every OS; exact digests are
+    for comparisons on one machine (views vs oracles, the Atlanta golden frozen on Windows)."""
     h = hashlib.sha256()
     for f in FIELDS:
-        a = np.ascontiguousarray(getattr(g, f))
+        a = np.asarray(getattr(g, f))
+        if portable and f in ROUNDED:
+            a = np.round(a, 6)
+        a = np.ascontiguousarray(a)
         h.update(f"{f}:{a.dtype.str}:{a.shape}".encode())
         h.update(a.tobytes())
     h.update(json.dumps([g.names, g.refs, g.seg_ids], ensure_ascii=False).encode())
@@ -277,7 +286,7 @@ def town(tmp_path_factory):
     return g, Router(g, CostModel(g, Params()))
 
 
-GRAPH_DIGEST = "75d2e5e870ace7792897d38002ddadc85f9b9550385da238605881c52878db30"
+GRAPH_DIGEST = "97e87756a164b6bbafb9029ddcc7d4aa8c6aa4f90f48e6e5e0ed4c5be0a0df38"  # portable; exact on Windows: 75d2e5e8...
 SNAP_DIGEST = "4b4739ab24f17c4476fe65c399953c3195dafb13c768f8615687bfce5da76426"
 SEARCH_DIGEST = "dc947afeab890bd8b1d37e53bc10d10b294ee2e6fe23e28da301f9ffb0bb1387"
 
@@ -285,7 +294,7 @@ SEARCH_DIGEST = "dc947afeab890bd8b1d37e53bc10d10b294ee2e6fe23e28da301f9ffb0bb138
 def test_build_graph_is_pinned(town):
     g, _ = town
     assert (g.n_nodes, g.n_edges, len(g.banned)) == (48, 151, 3)
-    assert graph_digest(g) == GRAPH_DIGEST
+    assert graph_digest(g, portable=True) == GRAPH_DIGEST
 
 
 def snap_points():
