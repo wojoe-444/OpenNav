@@ -22,12 +22,13 @@ table grows with the area that has major roads; the manifest with the number of 
 
 Modes (docs/tile-usage.md, "Streaming builder"):
 
-* `order="file"` (default) reproduces the oracle's row-order-dependent choices (a connector's coordinates are
-  those of its first piece end in file order; urban density is summed in edge order). On the same parquet the
-  package is byte-identical to `build_tiles_from_parquet` (tested on the fixtures; measured on Atlanta).
-* `order="canonical"` makes those choices by content (smallest `(segment id, piece, end)`; sums in `edge_key`
-  order), so any row order gives byte-identical tiles. Differs from the oracle only where the oracle's
-  choice was row-order dependent.
+* `order="canonical"` (default) makes the two choices that could depend on row order by content: a
+  connector's coordinates are those of its smallest `(segment id, piece, end)` piece end, and urban density is
+  summed in `edge_key` order. Any row order gives byte-identical tiles, and on the same parquet the package is
+  byte-identical to `build_tiles_from_parquet`, whose oracle (`engine.graph.build_graph`, graph build 2, and
+  `CostModel.urban`) makes the same choices (G2).
+* `order="file"` (legacy) reproduces graph build 1, the oracle before G2: the first piece end in file order, and
+  sums in edge order. It is kept only to reproduce packages built before graph build 2.
 * `traffic="global"` (default) is the oracle's single urban normaliser and core over the whole input.
   `traffic="anchored"` (national@1) replays the oracle per anchor metro (rows whose bbox meets the anchor
   bbox, i.e. the rows the region download keeps) and stores no traffic outside anchors; per-tile projection
@@ -55,7 +56,7 @@ import pyarrow.parquet as pq
 from ..engine import access as A
 from ..engine import graph as G
 from ..engine.profile import Params
-from .build import KNOWN_BEHAVIOURS, LIMITATIONS, MANIFEST, TRAFFIC_GEO_FIELDS, manifest_hash
+from .build import MANIFEST, TRAFFIC_GEO_FIELDS, _profile_text, manifest_hash, profile_fields
 from .format import SCHEMA_VERSION, decode_tile, encode_tile
 from .keys import NONE32, edge_key, h64, morton, node_key_from_end, piece_key, sha256_bytes
 
@@ -204,8 +205,11 @@ class _Inline:
 
 # --------------------------------------------------------------------------------------------- options
 class _Opts:
-    def __init__(self, work: Path, order: str, traffic: str, anchors: list, H: int, params: Params):
+    def __init__(self, work: Path, order: str, traffic: str, anchors: list, H: int, params: Params,
+                 profile: str = "car@1"):
         self.work = str(work)
+        self.profile_key = profile          # the package's access profile; x-edges: denied by it, allowed by
+        self.other_key = "hgv@1" if profile == "car@1" else "car@1"   # the other built profile
         self.order = order
         self.traffic = traffic
         self.anchors = [(str(n), tuple(float(x) for x in b)) for n, b in anchors]
@@ -309,6 +313,7 @@ def _map_batch(job) -> dict:
     cb_ = _batch_columns(batch)
     del batch
     H = o.H
+    prof, other = A.get_profile(o.profile_key), A.get_profile(o.other_key)
     E = {k: [] for k in _E_NAMES}
     geoms: list[np.ndarray] = []
     N = {k: [] for k in _N_NAMES}
@@ -400,10 +405,10 @@ def _map_batch(job) -> dict:
             for direction, (u_id, v_id), g in (("forward", (a, b), piece), ("backward", (b, a), piece[::-1])):
                 fwd = direction == "forward"
                 app = A.applicable(crules, mid, direction) if crules else ()
-                ok, aflags = A.evaluate(A.CAR1, app)
+                ok, aflags = A.evaluate(prof, app)
                 if not ok:
                     ok_dir.append(False)
-                    if A.evaluate(A.HGV1, app)[0]:
+                    if A.evaluate(other, app)[0]:
                         x_edges.append({
                             "seg": sid, "piece": pi, "forward": fwd, "length_m": plen, "cls": cls,
                             "src": (float(g[0, 1]), float(g[0, 0])), "dst": (float(g[-1, 1]), float(g[-1, 0])),
@@ -437,7 +442,7 @@ def _map_batch(job) -> dict:
                 E["rkey"] += [E["ekey"][-1], E["ekey"][-2]]
             elif ok_dir[0] or ok_dir[1]:
                 E["rkey"].append(0)
-            car = ok_dir[0] or ok_dir[1]
+            car = ok_dir[0] or ok_dir[1]        # "car": some direction allowed for the package's profile
             for end, cid, pt_ in ((0, a, piece[0]), (1, b, piece[-1])):
                 ca, cb = ch(cid)
                 N["ca"].append(ca)
@@ -451,7 +456,7 @@ def _map_batch(job) -> dict:
                 N["am"].append(am)
         for pt in bans_r or []:
             bn = A.compile_ban(pt)
-            if not A.ban_applies(A.CAR1, bn):
+            if not A.ban_applies(prof, bn):
                 continue
             cid, to = bn.hops[0]
             if cid is None or to is None:
@@ -1428,9 +1433,9 @@ def _sizes(memory_mb: int, workers: int, n_rows: int) -> dict:
 
 def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = None,
                           tile_target_edges: int = 15000, boundaries=None, data_version: str | None = None,
-                          workers: int | None = None, memory_mb: int = 2048, work_dir=None, order: str = "file",
+                          workers: int | None = None, memory_mb: int = 2048, work_dir=None, order: str = "canonical",
                           traffic: str = "global", anchors=None, national: bool = False, keep_work: bool = False,
-                          tuning: dict | None = None, log=print) -> dict:
+                          tuning: dict | None = None, profile=None, log=print) -> dict:
     """Overture segments parquet (a file, a list of files, or a directory of *.parquet read in name order)
     -> tile package, in bounded memory. Returns the manifest dict (build statistics in `.build_stats`
     of the returned dict are not part of the manifest).
@@ -1438,7 +1443,9 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
     Defaults reproduce `build_tiles_from_parquet` byte for byte. `national=True` is the versioned preset
     national@1: `order="canonical"`, `traffic="anchored"` (anchors default to `opennav.data.regions.REGIONS`)
     and per-tile projection latitudes in the manifest. `tuning` overrides derived sizes (batch_rows, H, C,
-    group_edges, chunk); tests use it to force many small batches, buckets and groups."""
+    group_edges, chunk); tests use it to force many small batches, buckets and groups. `profile`: the access
+    profile of the package (an `engine.access.Profile` or its key; default car@1), as
+    `build_tiles_from_parquet(profile=...)`."""
     t_start = time.perf_counter()
     if national:
         order, traffic = "canonical", "anchored"
@@ -1472,7 +1479,8 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
         old.unlink()
     if (out_dir / MANIFEST).exists():
         (out_dir / MANIFEST).unlink()
-    o = _Opts(work, order, traffic, anchors, sz["H"], params)
+    profile_key = A.get_profile(profile if isinstance(profile, str) else profile.key).key if profile else "car@1"
+    o = _Opts(work, order, traffic, anchors, sz["H"], params, profile_key)
     timings = {}
     pool = (ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) if workers > 1
             else _Inline())
@@ -1588,16 +1596,17 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
     bans = sum(r["bans"] for r in res)
     body = {
         "format": "opennav-tiles", "schema_version": SCHEMA_VERSION, "data_version": data_version,
-        "profile": "car@1", "boundaries": [f"{int(b):016x}" for b in bnd], "proj_lat0": lat0,
+        "profile": profile_key, **profile_fields(profile_key),
+        "boundaries": [f"{int(b):016x}" for b in bnd], "proj_lat0": lat0,
         "traffic_geo_params": {k: getattr(params, k) for k in TRAFFIC_GEO_FIELDS},
         "totals": {"nodes": n_nodes, "edges": n_edges, "arcs": arcs, "ghost_arcs": cross, "bans": bans, "tiles": n_t,
                    "x_edges": n_x, "edges_with_vehicle_rules": n_rule_edges, "bans_with_vehicle_condition": n_bv},
         "vehicle_metadata": "present" if (n_rule_edges or n_x or n_bv) else "absent-or-none-found",
-        "known_behaviours": KNOWN_BEHAVIOURS, "limitations": LIMITATIONS,
+        "known_behaviours": _profile_text(profile_key)[0], "limitations": _profile_text(profile_key)[1],
         "build_host": {"python": platform.python_version(), "system": platform.system()},
         "tiles": tiles_meta,
     }
-    if order != "file" or traffic != "global" or national:
+    if order != "canonical" or traffic != "global" or national:
         body["builder"] = {"name": BUILDER, "preset": NATIONAL if national else None, "order": order,
                            "traffic": traffic}
         if traffic == "anchored":

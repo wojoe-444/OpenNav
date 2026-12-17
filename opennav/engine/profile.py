@@ -16,6 +16,7 @@ Traffic model (no live feed yet): a historical-style congestion factor per edge,
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass, field
@@ -28,6 +29,17 @@ from .graph import (CLASSES, F_LINK, F_PARKING, F_RESTRICTED, LIVING, MOTORWAY, 
                     SECONDARY, SERVICE, TERTIARY, TRUNK, UNCLASSIFIED, UNKNOWN, RoadGraph, bearing, haversine)
 
 PARAMS_PATH = Path(__file__).with_name("params.json")
+
+
+def _edge_keys(g: RoadGraph, edges: np.ndarray) -> np.ndarray:
+    """`opennav.tiles.keys.edge_key` of the given edges (uint64; same bytes, same digest). Inlined: the
+    tiles package imports this module."""
+    out = np.empty(len(edges), dtype=np.uint64)
+    seg_ids, seg, piece, fwd = g.seg_ids, g.seg_idx, g.piece_idx, g.forward
+    for i, e in enumerate(edges.tolist()):
+        s = f"e\x1f{seg_ids[seg[e]]}\x1f{int(piece[e])}\x1f{1 if fwd[e] else 0}".encode()
+        out[i] = int.from_bytes(hashlib.blake2b(s, digest_size=8).digest(), "little") or 1
+    return out
 
 
 @dataclass
@@ -189,13 +201,25 @@ class CostModel:
             major = np.isin(g.cls, list(MAJOR))
             gx = np.floor(mid[:, 1] * kx / cell).astype(np.int64)
             gy = np.floor(mid[:, 0] * ky / cell).astype(np.int64)
+            # Sum in edge-key order, not build order, so the result does not depend on the parquet's row
+            # order (G2; the streaming tile builder's canonical order). The order also decides the core on a
+            # tie: the cell whose first contribution comes first, i.e. the one holding the smallest key.
+            # (A hand-built graph without segment ids has no keys: it sums in edge order.)
+            sel = np.nonzero(major)[0]
+            if len(sel) and len(g.seg_ids) > int(g.seg_idx[sel].max()):
+                sel = sel[np.argsort(_edge_keys(g, sel), kind="stable")]
             dens = {}
-            for x, y, L in zip(gx[major], gy[major], g.length_m[major]):
+            for x, y, L in zip(gx[sel].tolist(), gy[sel].tolist(), g.length_m[sel].tolist()):
                 dens[(x, y)] = dens.get((x, y), 0.0) + L
-            # 3x3 smoothing
+            # 3x3 smoothing, as plain sequential additions: Python >= 3.12 `sum()` compensates exact floats
+            # (Neumaier), which the streaming builder does not and older Pythons did not.
             sm = {}
             for (x, y) in dens:
-                sm[(x, y)] = sum(dens.get((x + dx, y + dy), 0.0) for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+                acc = 0.0
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        acc = acc + dens.get((x + dx, y + dy), 0.0)
+                sm[(x, y)] = acc
             top = max(sm.values())
             vals = np.array([sm.get((x, y), 0.0) for x, y in zip(gx, gy)]) / top
             self._urban = np.clip(vals, 0, 1) ** p.urban_gamma

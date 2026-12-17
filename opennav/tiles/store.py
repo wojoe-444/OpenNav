@@ -41,6 +41,7 @@ class TileStore:
         self.tiles = m["tiles"]
         self.boundaries = np.array([int(b, 16) for b in m["boundaries"]], dtype=np.uint64)
         self.proj_lat0 = float(m["proj_lat0"])
+        self._init_projection(m)
         extra = {p.name for p in (self.root / "tiles").glob("*.otile")} - {Path(t["file"]).name for t in self.tiles}
         if extra:
             raise TileIntegrityError(f"tile files not listed in the manifest: {sorted(extra)}")
@@ -58,6 +59,41 @@ class TileStore:
     @property
     def n_tiles(self) -> int:
         return len(self.tiles)
+
+    def _init_projection(self, m: dict) -> None:
+        """Design R5: the snap projection latitude of a query (see `proj_lat0_at`)."""
+        anchors = []
+        for d in m.get("traffic_domains") or []:
+            if d.get("lat0") is not None and d.get("bbox") is not None:
+                w, s, e, n = (float(x) for x in d["bbox"])
+                anchors.append((int(d["domain"]), w, s, e, n, float(d["lat0"])))
+        self.proj_anchors = sorted(anchors)
+        lat0s = [t.get("proj_lat0") for t in self.tiles]
+        self.tile_proj_lat0 = (np.array([np.nan if v is None else float(v) for v in lat0s], dtype=np.float64)
+                               if any(v is not None for v in lat0s) else None)
+        self.proj_rule = ("anchor-or-tile" if self.proj_anchors else "tile") if self.tile_proj_lat0 is not None \
+            else ("anchor-or-package" if self.proj_anchors else "package")
+
+    def proj_lat0_at(self, lat: float, lon: float) -> float:
+        """The projection latitude the router snaps a query at (lat, lon) with (design R5, per area).
+
+        1. Inside an anchor metro's bbox (national@1 `traffic_domains`, bounds inclusive; the lowest domain
+           number if anchors overlap): that anchor's `lat0`, the median node latitude of the anchor's rows,
+           which is exactly the monolithic oracle's `lat0` for a graph built from that region's download.
+           So a metro snaps the same whatever else the package holds (P8).
+        2. Otherwise the query's home tile's `proj_lat0` (the median latitude of its nodes, recorded per tile
+           in national mode), when the package records one for that tile.
+        3. Otherwise the package's `proj_lat0` (the median node latitude of the whole package: the oracle's
+           value for a single-metro package, so non-national packages snap exactly as before).
+        """
+        for _d, w, s, e, n, lat0 in self.proj_anchors:
+            if s <= lat <= n and w <= lon <= e:
+                return lat0
+        if self.tile_proj_lat0 is not None:
+            v = self.tile_proj_lat0[self.tile_of_point(lat, lon)]
+            if np.isfinite(v):
+                return float(v)
+        return self.proj_lat0
 
     def tile_of_point(self, lat: float, lon: float) -> int:
         return int(np.searchsorted(self.boundaries, morton(lat, lon)[0], side="right"))
@@ -92,8 +128,9 @@ class TileCache:
     exceeds it for that moment and counts an `over_budget` event instead of failing the query.
     Eviction is purely a memory policy: results never depend on what the cache holds."""
 
-    def __init__(self, store: TileStore, max_bytes: int = 150_000_000, ledger=None):
+    def __init__(self, store: TileStore, max_bytes: int = 150_000_000, ledger=None, line: str = "tile_cache"):
         self.store = store
+        self.line = line                      # the ledger line its bytes are reported on
         self.max_bytes = int(max_bytes)
         self.ledger = ledger if ledger is not None else active_ledger()  # opennav.measure.Ledger or None
         self._d: OrderedDict[int, object] = OrderedDict()
@@ -114,14 +151,14 @@ class TileCache:
             self.bytes -= tile.nbytes
             self.stats["evictions"] += 1
         if self.ledger is not None:
-            self.ledger.set("tile_cache", id(self), self.bytes)
+            self.ledger.set(self.line, id(self), self.bytes)
 
     def resize(self) -> None:
         """Recount after tiles grew (derived arrays) and evict if over the cap."""
         self.bytes = sum(t.nbytes for t in self._d.values())
         self.stats["peak_bytes"] = max(self.stats["peak_bytes"], self.bytes)
         if self.ledger is not None:
-            self.ledger.set("tile_cache", id(self), self.bytes)
+            self.ledger.set(self.line, id(self), self.bytes)
         self._evict()
 
     @contextmanager
@@ -137,7 +174,7 @@ class TileCache:
             self._d[tile_id] = tile
             self.bytes += tile.nbytes
             if self.ledger is not None:  # before eviction: both tiles are briefly resident
-                self.ledger.set("tile_cache", id(self), self.bytes)
+                self.ledger.set(self.line, id(self), self.bytes)
         self._pins[tile_id] = self._pins.get(tile_id, 0) + 1
         self.stats["peak_bytes"] = max(self.stats["peak_bytes"], self.bytes)
         self._evict()

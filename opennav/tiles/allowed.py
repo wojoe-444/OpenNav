@@ -13,13 +13,21 @@ check touches every tile on the route through the given cache.
 """
 from __future__ import annotations
 
-from .keys import NONE32
+import os
+from time import perf_counter
+
+from .keys import NONE32, TileIntegrityError
 from .store import TileCache, TileStore
 
 
+class PathViolationError(TileIntegrityError):
+    """A route the router was about to return uses an edge or a turn its profile does not allow (design 7.5:
+    a build or runtime bug, never a route)."""
+
+
 class PathChecker:
-    def __init__(self, store: TileStore, cache_bytes: int = 300_000_000):
-        self.cache = TileCache(store, cache_bytes)
+    def __init__(self, store: TileStore, cache_bytes: int = 300_000_000, ledger=None, line: str = "path_check"):
+        self.cache = TileCache(store, cache_bytes, ledger=ledger, line=line)
         self._x_keys: dict[int, set] = {}
         self.routes = self.edges = self.transitions = 0
 
@@ -29,30 +37,98 @@ class PathChecker:
         return self._x_keys[tile.id]
 
     def violations(self, refs) -> list[str]:
-        """Human-readable reasons, empty when every edge and turn is allowed."""
-        out = []
+        """Human-readable reasons, empty when every edge and turn is allowed. Each tile on the route is read
+        at most twice (once for the edges it owns, once for the turns it owns), so a small cache suffices."""
+        out: list[tuple[int, str]] = []
         self.routes += 1
+        n = len(refs)
+        self.edges += n
+        self.transitions += max(n - 1, 0)
+        head: list = [None] * n           # (head tile, in-slot) of each valid edge
+        by_tile: dict[int, list[int]] = {}
         for i, ref in enumerate(refs):
-            self.edges += 1
-            with self.cache.acquire(ref.tile) as tile:
-                if not 0 <= ref.local < tile.n_edges:
-                    out.append(f"edge {i}: local index {ref.local} outside tile {ref.tile}")
-                    continue
-                key = int(tile.c["edge_key"][ref.local])
-                if key != int(ref.key):
-                    out.append(f"edge {i}: key {int(ref.key):#x} is not stored at tile {ref.tile}/{ref.local}")
-                if int(ref.key) in self._x(tile):
-                    out.append(f"edge {i}: key {int(ref.key):#x} is denied for the profile (x-edge)")
-                head_tile, slot = int(tile.c["dst_tile"][ref.local]), int(tile.c["dst_slot"][ref.local])
-            if i + 1 == len(refs):
-                break
-            self.transitions += 1
-            nxt = refs[i + 1]
-            if slot == NONE32 or nxt.tile != head_tile:
-                out.append(f"turn {i}: no stored turn from {int(ref.key):#x} onto {int(nxt.key):#x}")
+            by_tile.setdefault(ref.tile, []).append(i)
+        for t, idx in by_tile.items():
+            with self.cache.acquire(t) as tile:
+                keys, dst_t, dst_s = tile.c["edge_key"], tile.c["dst_tile"], tile.c["dst_slot"]
+                for i in idx:
+                    ref = refs[i]
+                    if not 0 <= ref.local < tile.n_edges:
+                        out.append((2 * i, f"edge {i}: local index {ref.local} outside tile {ref.tile}"))
+                        continue
+                    if int(keys[ref.local]) != int(ref.key):
+                        out.append((2 * i, f"edge {i}: key {int(ref.key):#x} is not stored at tile "
+                                           f"{ref.tile}/{ref.local}"))
+                    if int(ref.key) in self._x(tile):
+                        out.append((2 * i, f"edge {i}: key {int(ref.key):#x} is denied for the profile (x-edge)"))
+                    head[i] = (int(dst_t[ref.local]), int(dst_s[ref.local]))
+        turns: dict[int, list[int]] = {}
+        for i in range(n - 1):
+            if head[i] is None:
                 continue
-            with self.cache.acquire(head_tile) as head:
-                lo, hi = head.arcs(slot)
-                if nxt.local not in set(head.c["arc_out"][lo:hi].tolist()):
-                    out.append(f"turn {i}: {int(ref.key):#x} -> {int(nxt.key):#x} is not an allowed turn")
-        return out
+            head_tile, slot = head[i]
+            if slot == NONE32 or refs[i + 1].tile != head_tile:
+                out.append((2 * i + 1, f"turn {i}: no stored turn from {int(refs[i].key):#x} onto "
+                                       f"{int(refs[i + 1].key):#x}"))
+                continue
+            turns.setdefault(head_tile, []).append(i)
+        for t, idx in turns.items():
+            with self.cache.acquire(t) as tile:
+                for i in idx:
+                    lo, hi = tile.arcs(head[i][1])
+                    if refs[i + 1].local not in set(tile.c["arc_out"][lo:hi].tolist()):
+                        out.append((2 * i + 1, f"turn {i}: {int(refs[i].key):#x} -> {int(refs[i + 1].key):#x} "
+                                               "is not an allowed turn"))
+        return [msg for _, msg in sorted(out, key=lambda x: x[0])]
+
+
+class PathGuard:
+    """The router's runtime allowed-edge check (design 7.5, gate G4): every route a tile router returns is
+    counted, and checked with `PathChecker` against the package (never the sidecar that produced it) when the
+    mode says so. A violation is counted and raised as `PathViolationError`, so the route is never returned.
+
+    Modes (`TileRouter(path_check=...)`, default from the environment variable `OPENNAV_PATH_CHECK`):
+
+    * `"all"`: check every route (tests, debugging, gate runs);
+    * `"sample:N"` (default `sample:1000`): check the first route and then every N-th. The production
+      counter: cost is about one tile read per tile on the route, every N routes;
+    * `"off"`: count routes only.
+
+    Checks read tiles through their own cache (`cache_bytes`, default 16 MB), not the router's."""
+
+    DEFAULT = "sample:1000"
+
+    def __init__(self, store: TileStore, mode: str | None = None, cache_bytes: int = 16_000_000, ledger=None):
+        mode = mode or os.environ.get("OPENNAV_PATH_CHECK") or self.DEFAULT
+        if mode == "all":
+            every = 1
+        elif mode == "off":
+            every = 0
+        elif mode.startswith("sample:") and mode[7:].isdigit() and int(mode[7:]) >= 1:
+            every = int(mode[7:])
+        else:
+            raise ValueError(f"path_check must be 'all', 'off' or 'sample:N', not {mode!r}")
+        self.mode, self.every = mode, every
+        self._store, self._cache_bytes, self._ledger = store, cache_bytes, ledger
+        self._checker = None
+        self.routes = self.checked = self.violations = 0
+        self.seconds = 0.0                  # wall time spent checking
+
+    def __call__(self, route):
+        n = self.routes
+        self.routes += 1
+        if self.every and n % self.every == 0:
+            if self._checker is None:
+                self._checker = PathChecker(self._store, self._cache_bytes, ledger=self._ledger)
+            self.checked += 1
+            t0 = perf_counter()
+            bad = self._checker.violations(route.edges)
+            self.seconds += perf_counter() - t0
+            if bad:
+                self.violations += 1
+                raise PathViolationError(f"route uses edges or turns not allowed for the profile: {bad[:3]}")
+        return route
+
+    def stats(self) -> dict:
+        return {"mode": self.mode, "routes": self.routes, "checked": self.checked, "violations": self.violations,
+                "seconds": round(self.seconds, 6)}

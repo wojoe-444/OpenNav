@@ -44,8 +44,9 @@ build_tiles_streaming("segments.parquet", "pkg/", tile_target_edges=15000, worke
 ```
 ```
 python -m opennav.tiles build-streaming SEGMENTS.parquet|DIR OUT [--tile-edges N] [--workers N] [--memory-mb MB]
-                                        [--work-dir DIR] [--order file|canonical] [--traffic global|anchored]
+                                        [--work-dir DIR] [--order canonical|file] [--traffic global|anchored]
                                         [--anchor NAME=W,S,E,N ...] [--national] [--data-version V] [--keep-work]
+                                        [--profile car@1|hgv@1]
 ```
 
 The input is one parquet file or a directory of `*.parquet` read in name order (row ordinals continue across files).
@@ -55,10 +56,10 @@ removed at the end):
 | Stage | Unit of work | What it does |
 |---|---|---|
 | map | row batch | the per-row loop of `build_graph` and `scan_vehicle_rules` (same helper functions, same arithmetic), writing edge, piece-end and ban records; connectors become 128-bit hashes |
-| nodes | connector bucket | first-seen node coordinates, node key (smallest car piece end, as `_stable_node_keys`), out-degree |
+| nodes | connector bucket | node coordinates (those of the smallest `(segment id, piece, end)` piece end, graph build 2), node key (smallest piece end of the profile, as `_stable_node_keys`), out-degree |
 | plan | main, chunked | exact global median latitude (bisection over sorted spills), Morton boundaries with `plan_boundaries`' greedy rule over a chunked merge, tiles grouped to fit the budget |
 | route | connector bucket / row batch | node -> tile; each edge to its owner tile's group, with a light copy for the head's tile; urban density contributions |
-| urban | cell bucket | major-road length per cell, summed in the oracle's order; then 3x3 smoothing, normaliser and core |
+| urban | cell bucket | major-road length per cell, summed in `edge_key` order (the oracle's order since graph build 2); then 3x3 smoothing, normaliser and core |
 | index, tiles | tile group | arcs (`_build_turns` rules incl. u-turns and bans), ghosts, node context, traffic columns, vehicle data, `.otile` |
 
 The only cross-tile information a tile needs (the slot of its edges in the head tile, the local index of the reverse
@@ -77,12 +78,19 @@ the parquet reader, which holds about one row group (`opennav.data.overture.fetc
 **Modes.** One option changes what is built, and each is recorded in the manifest's `builder` entry when it
 is not the default:
 
-* `--order file` (default) reproduces the oracle's row-order-dependent choices: a connector's coordinates come
-  from its first piece end in file order, and urban density is summed in edge order. **The package is
-  byte-identical to `build_tiles_from_parquet` (manifest and every tile).**
-* `--order canonical` makes those two choices by content: the smallest `(segment id, piece, end)`, and sums in
-  `edge_key` order. Then any row order gives byte-identical tiles. It differs from the oracle only in those
-  two choices (measured on Atlanta below).
+* `--order canonical` (default) makes the two choices that could depend on the parquet's row order by content:
+  a connector's coordinates are those of its smallest `(segment id, piece, end)` piece end, and urban density is
+  summed in `edge_key` order. Any row order gives byte-identical tiles, and **the package is byte-identical to
+  `build_tiles_from_parquet` (manifest and every tile)**, because the oracle makes the same two choices since
+  graph build 2 (`engine.graph.GRAPH_BUILD`, gate G2; measured on Atlanta in [tile-gates.md](tile-gates.md)).
+* `--order file` (legacy) reproduces graph build 1, the oracle before G2: the first piece end in file order and
+  sums in edge order. Only for reproducing packages built before graph build 2; recorded in the manifest.
+* `--profile hgv@1` (also `python -m opennav.tiles build --profile hgv@1`) writes an **hgv@1 package**: the
+  edges, turn arcs, bans (vehicle conditions evaluated for its 4.0 m / 20 t truck), node context and traffic
+  columns of `build_graph(profile=HGV1)`, with car speeds and the car cost model as its oracle has. Its
+  x-edges are the pieces hgv@1 denies and car@1 allows. The manifest records `profile` and
+  `profile_content_hash`; route it with `TileRouter(store, profile="hgv@1")` (or `NativeTileRouter`), which
+  refuses any other profile or definition. One package per profile: no union tile package.
 * `--traffic anchored` with `--anchor NAME=W,S,E,N` (repeatable) replays the oracle's `urban()`/`core` per anchor
   metro (design R4/P8). An anchor's input is the rows whose `bbox` meets the anchor box (computed from the geometry
   when the parquet has no `bbox` column), i.e. the rows `opennav data fetch` keeps for that region. Its median
@@ -92,13 +100,16 @@ is not the default:
   not by accident.
 * `--national` is the versioned preset **national@1** = `--order canonical --traffic anchored` (anchors default to
   `opennav.data.regions.REGIONS`, today Atlanta). It also records each tile's median node latitude as
-  `tiles[i].proj_lat0` (design R5). The top-level `proj_lat0` stays the global median, and the router still uses
-  only that value (see "Not done").
+  `tiles[i].proj_lat0`. The top-level `proj_lat0` stays the global median. The router snaps per area (design R5,
+  see "Snapping" below): with the anchor's `lat0` inside an anchor, else with the home tile's `proj_lat0`.
 
 P8, tested on synthetic data: metro A's stored traffic columns are bit-identical whether A is built alone or
 inside a shuffled package with a denser metro B, in anchored mode. The global mode does change them. Exactness
 of an anchor's replay on real data needs the same rows as the region's own parquet (same release). In
 `--order canonical` the row order does not matter. In `--order file` the rows must keep their relative order.
+
+The Atlanta measurements below predate graph build 2: there, "the oracle" and the default mode meant graph build 1
+(now `--order file`), and `--order canonical` is today's default and today's oracle.
 
 ### Measured on Atlanta (Windows laptop, 8 cores, 3 other agents running, single runs, not a gate)
 
@@ -183,7 +194,10 @@ pkg/tiles/NNNNN.otile      magic + JSON header + 64-byte-aligned little-endian n
 * **Keys** (`edge_key`, `piece_key`, node keys): 64-bit blake2b of content, independent of parquet row order.
   Tiles are laid out by key, so a rebuild from shuffled rows is byte-identical (tested).
 * **Snapping**: tiles are visited nearest-extent first, each loaded transiently; exact distance/fraction arithmetic is
-  the oracle's. An edge whose geometry crosses a cut is found because the snap uses each tile's geometry extent,
+  the oracle's. The projection latitude is chosen per query (design R5, `TileStore.proj_lat0_at`): inside a
+  national@1 anchor box, that anchor's `lat0` (its rows' median node latitude, which is exactly the latitude of
+  a monolithic graph of that region); elsewhere the home tile's `proj_lat0` when the package records one; otherwise
+  the manifest's `proj_lat0` (every package that is not national@1, so a metro package snaps as its oracle does). An edge whose geometry crosses a cut is found because the snap uses each tile's geometry extent,
   not its node ownership. Nothing within `r_max_m` (default 2 km) -> `SnapError` (an exclusion, never a route).
 * **Cache**: `TileCache` is an LRU bounded by bytes (file bytes + derived weight arrays). Tiles in use are pinned;
   if one pinned tile exceeds the cap the cache counts an `over_budget` event instead of failing. A query
@@ -200,6 +214,20 @@ package, even when the manifest has been re-chained to match the swapped file). 
 This detects corruption and accidental mixing; the hash chain is not a signature (anyone who can rewrite the
 whole directory can rewrite the manifest).
 
+**Runtime allowed-edge check** (design 7.5, G4; `opennav.tiles.allowed.PathGuard`). Before a tile router
+returns a route, it counts it and, depending on the mode, checks it against the *package* (never the sidecar that
+produced it). Each edge must be a stored routable edge of its tile with the stored key, not an x-edge, and each
+consecutive pair must be a stored turn arc. A violation raises `PathViolationError` (a `TileIntegrityError`),
+so the route is never returned, and it is counted. Modes: `TileRouter(..., path_check=...)`, or the
+environment variable `OPENNAV_PATH_CHECK`:
+
+* `sample:N` (default `sample:1000`): the first route and then every N-th;
+* `all`: every route (the test suite and gate runs use this);
+* `off`: counting only.
+
+A check reads each tile on the route once or twice, through its own 16 MB cache, reported on the ledger line
+`path_check`. Counters are in `router.path_guard.stats()` (`routes`, `checked`, `violations`, `seconds` spent checking).
+
 ## Vehicle restrictions: what is preserved
 
 Access semantics live in `opennav/engine/access.py` (see [access-profiles.md](access-profiles.md)). The oracle's
@@ -214,9 +242,8 @@ the parquet** (`build_tiles_from_parquet`), the tiles additionally keep, with th
   (`tile.x_edges()`); manifest totals count them;
 * a count of turn bans with `when.vehicle`.
 
-**Limits, stated plainly:** the tile router is car only. A routable hgv graph exists only monolithically
-(`engine.union.build_union(...).view("hgv@1")`, or `build_graph(parquet, profile=HGV1)`); the tile package does not
-yet store hgv arcs, bans or node context, so tile-level P7 waits for the streaming builder (work-plan step 3).
+**Limits, stated plainly:** a car package routes car@1 only; an hgv@1 package (`--profile hgv@1`, see "Modes")
+routes hgv@1 only, with its own arcs, bans and node context (P7 on tiles in [tile-gates.md](tile-gates.md)).
 x-edges carry no geometry or node keys, only endpoints; per-ban vehicle conditions are not stored in tiles (the
 oracle's ban set has no provenance), only counted, and `car@1` still applies vehicle-conditioned bans to cars as the
 oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the parquet preserves nothing of this
@@ -233,9 +260,8 @@ oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the
   with the original graph. The Atlanta benchmark does this automatically. Set `snap_order=True`
   to require the sidecar. Without it the router uses stable edge keys and flags ambiguous choices
   with `TileSnap.tie`. Use `snap_mode='radius'` for the previous all-edges-in-radius rule.
-* Projection latitude is the manifest's `proj_lat0` = the build graph's median node latitude (the oracle's
-  value; the streaming builder computes it exactly, in bounded memory). National@1 packages also record a per-tile
-  constant `tiles[i].proj_lat0` (design R5), but the router does not use it yet.
+* Projection latitude: per area (R5, "Snapping" above). Outside every anchor a national@1 package projects at the
+  home tile's median latitude, so such snaps depend on the tiling and match no monolithic oracle exactly.
 * Columns are float64 / int32 (test-grade); no f32/f16 production quantisation, no compacted geometry.
 * Tiles are read whole with `read_bytes`; no mmap, `pread` or `fadvise`.
 
@@ -255,8 +281,7 @@ oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the
   elsewhere (see "Streaming builder"). Clusters beyond the configured anchors (for example CBSA polygons) are not
   done, so traffic outside anchors is free flow.
   P8 on Atlanta (national@1 with a second synthetic metro) is measured in [tile-gates.md](tile-gates.md): the
-  stored columns are unchanged, but independently snapped ETAs move by up to 1.95e-5 relative, because the
-  router snaps with the single global `proj_lat0` (design R5; see the projection latitude note above).
+  stored columns and, since the per-area projection latitude (R5), independently snapped ETAs are unchanged.
 * No guidance sidecar (names, signs); no alternatives; no multi-hop restrictions (inherited).
 * No `tiles diff`, no package signing, no concurrent-worker sharing (each process has its own cache).
 * `build_tiles_from_parquet` and `build_tiles(graph)` still materialise the whole graph; use `build-streaming` for
@@ -264,9 +289,10 @@ oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the
   [multistate-results.md](multistate-results.md). The national run (step 9) is not done, so the national figures
   above are estimates.
 * The streaming builder keeps the oracle's semantics, including its quirks: `vehicle`-conditioned bans
-  apply to cars, `during` and multi-hop bans are dropped, and u-turns use the car out-degree. It calls
-  `engine.access` (`car@1` for edges and bans, `hgv@1` for x-edges), exactly as `build_graph` and
-  `scan_vehicle_rules` do. It still writes car tiles only. A tile-level hgv package (P7 on tiles) is not done.
+  apply to cars, `during` and multi-hop bans are dropped, and u-turns use the profile's out-degree. It calls
+  `engine.access` (the package's profile for edges and bans, the other profile for x-edges), exactly as
+  `build_graph` and `scan_vehicle_rules` do. hgv@1 is a separate package per profile, not a union tile package:
+  the geometry is stored twice.
 
 ## Measured on local Atlanta data (one run, Windows dev host, not a gate)
 

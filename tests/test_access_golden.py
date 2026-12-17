@@ -286,7 +286,9 @@ def town(tmp_path_factory):
     return g, Router(g, CostModel(g, Params()))
 
 
-GRAPH_DIGEST = "97e87756a164b6bbafb9029ddcc7d4aa8c6aa4f90f48e6e5e0ed4c5be0a0df38"  # portable; exact on Windows: 75d2e5e8...
+# portable. Graph build 2 (G2, node coordinates from the smallest piece end) only added meta["graph_build"] here:
+# with the old meta this corpus still gives 97e87756... (no connector of it has two different coordinates).
+GRAPH_DIGEST = "8e311c159ef98994639913e7a143ed12c15c3838e81371db37800bc6b2a1d05c"
 SNAP_DIGEST = "4b4739ab24f17c4476fe65c399953c3195dafb13c768f8615687bfce5da76426"
 SEARCH_DIGEST = "dc947afeab890bd8b1d37e53bc10d10b294ee2e6fe23e28da301f9ffb0bb1387"
 
@@ -343,7 +345,8 @@ ATLANTA = {  # frozen with the code at c212efd on the local Atlanta segments (35
     "pieces": 1083348, "allowed": 1010903,
     "access_digest": "866e155e6b56ba231599498e14c79ee530142a9af7e635c1ddbd3271e7859b8c",
     "edges": 1010903, "bans": 4209,
-    "graph_digest": "10c9107f4a17f8673b35b932ccadf5a87e0fd2aa0aa21f300a206b766a252bcc",
+    # graph build 2 (node coordinates from the smallest piece end); graph build 1 at c212efd was 10c9107f...
+    "graph_digest": "62ea326a6be85d3f11782bea34940ceec04d04e04fec228097621c3a6bf83201",
     "banned_digest": "3b9833fd6668f7193f839d1506d5b356b594b472e0e2b8030e06f9dc52d23006",
 }
 

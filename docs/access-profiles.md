@@ -92,8 +92,8 @@ is the one frozen (SHA-256 `9920b7a2…`).
 
 `tests/test_access.py` compares car@1 with a verbatim copy of the old `car_access` on the whole corpus. It
 also tests hgv@1, bans, profile hashing, the union layout and package, and P7 on a 207-edge truck town.
-P7 here runs on the monolithic union package. Tile-level P7 needs per-profile arcs, bans and node context
-from the tile builder.
+P7 here runs on the monolithic union package. Tile-level P7 (one tile package per profile, `--profile
+hgv@1`) is in `tests/test_tile_hgv.py` and measured on Atlanta in [tile-gates.md](tile-gates.md).
 
 ## Measured results (G1)
 
@@ -105,7 +105,7 @@ laptop with 8 cores, using Python 3.12, one run per row unless stated. The base 
 |---|---|
 | car@1 vs the old `car_access`, synthetic corpus | 24,000 / 24,000 equal (100 %) |
 | car@1 vs the old `car_access`, every Atlanta directed piece | 1,083,348 evaluated, **0 mismatches**; 1,010,903 allowed |
-| Atlanta access digest, graph digest, ban digest vs base code | equal (`866e155e...`, `10c9107f...`, `3b9833fd...`; 4,209 bans) |
+| Atlanta access digest, graph digest, ban digest vs base code | equal (`866e155e...`, `10c9107f...`, `3b9833fd...`; 4,209 bans). Graph build 2 later moved node coordinates (docs/tile-gates.md, G2): the graph digest is now `62ea326a...`; access and ban digests unchanged |
 | Car view of the union package vs base `build_graph` | graph digest equal |
 | hgv view of the union package vs `build_graph(profile=HGV1)` | graph digest equal (`fa418626...`; 1,006,356 edges, 4,101 bans) |
 | **Car-denied, hgv-allowed directed pieces (group B)** | **2,556** |
@@ -155,3 +155,7 @@ Another 35 pairs route for car and not for hgv, and none the other way.
 
 Each run took 12-13 minutes for 1,000 searches, with a peak working set of about 1.0-1.3 GB. This is the
 monolithic O(graph) search; P7 checks correctness, not speed.
+
+P7 on tiles (an hgv@1 tile package next to the car package, each against its own graph build 2 oracle) is
+measured in [tile-gates.md](tile-gates.md): car 981 identical paths + 1 exact-tie alternative + 18 same
+failure, hgv 936 identical + 64 same failure, under the P2 rules (costs within 5.5e-12 s, not bitwise).

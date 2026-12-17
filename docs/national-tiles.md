@@ -644,22 +644,28 @@ All gates are measured, reported with the commit, host, kernel, disk class, and 
 3. Stable keys + canonical edge ordering in a **tile builder** that consumes the same parquet;
    monolithic reassembly equals `build_graph` output by key (G2 on the fixture first).
    *Status:* the streaming builder (`opennav/tiles/stream.py`; usage, measurements and the national
-   estimate in [tile-usage.md](tile-usage.md)) writes the package in bounded memory. Its default mode is
-   byte-identical to the in-memory builder on Atlanta. G2's shuffle clause fails for the oracle on real data
-   and holds only in `--order canonical`.
+   estimate in [tile-usage.md](tile-usage.md)) writes the package in bounded memory. With graph build 2
+   (`build_graph` takes node coordinates from the smallest `(segment id, piece, end)` piece end, moving
+   87,126 of 435,503 Atlanta nodes by a median 1.8 cm, at most 2.98 m), the oracle, the in-memory tile
+   builder and the streaming builder's default `--order canonical` are one rule: G2 is met on Atlanta
+   (shuffled input byte-identical for both builders, the two builders byte-identical, P1 zero differences;
+   [tile-gates.md](tile-gates.md)).
 4. Two-tile fixture (section 10) with a pure-Python tile router (correctness only).
-   *Status:* every car item of section 10 is covered by tests (map in [tile-gates.md](tile-gates.md));
-   the `hgv@1` items wait for tile-level hgv.
+   *Status:* every item of section 10, car and `hgv@1`, is covered by tests (map in
+   [tile-gates.md](tile-gates.md)); the tile builders write `hgv@1` packages (`--profile hgv@1`).
 5. `Ledger` and `CgroupMeter` plus a measurement CLI (`opennav tiles measure`), usable on the
    monolithic engine to produce G0.
 6. Atlanta-as-N-tiles builder, snapping and parity tests P1-P6.
    *Status:* P1-P6 measured on Atlanta at 16, 64 and 256 tiles, and P8 under national@1, with exact
-   counts in [tile-gates.md](tile-gates.md). Open: P5 for f32/f16 columns; P8 end to end (the global
-   `proj_lat0`, R5); G2 with one builder.
+   counts in [tile-gates.md](tile-gates.md). P8 passes end to end with R5 (5,000/5,000 identical with
+   independent snaps), G2 with graph build 2, and P7 on tiles (car 981 + 1 exact tie + 18 same failure, hgv 936 + 64 same failure of 1,000 pairs each, under the P2 rules). Open: P5 for f32/f16
+   columns.
 7. Overlay builder + shortcut validity keys + negative tests (G4).
    *Status:* the native sidecar (pages, bounds, transit cores) carries the 7.5 validity key and fails
    closed. The negative tests are in CI, and 0 unpacked edges were disallowed in 12,035 Atlanta routes per
-   cut ([tile-gates.md](tile-gates.md)). Open: a runtime allowed-edge assertion, and hgv.
+   cut ([tile-gates.md](tile-gates.md)). Both tile routers run a runtime allowed-edge check (`PathGuard`:
+   every route in debug and tests, every 1,000th in production, with a counter), and hgv sidecars carry
+   their own profile key.
 8. Query kernel + multi-state package, G6/G7/G8 measurements (needs data download: **separate,
    approved step**, see 14).
    *Status:* measured on a 24,998,416-edge, 1,667-tile package (GA, AL, SC, TN, NC and fringes) in
@@ -698,6 +704,10 @@ R5 **Projection constants.** `Router._k` uses the median latitude of the loaded 
 or per-tile `_k` changes distances/snap results slightly. The tile snap must use a documented
 constant (per tile centre latitude) and P4 measures the difference against monolithic Atlanta; the
 oracle may need a matching `_k` option to compare apples to apples.
+*Resolved for national@1:* a point inside an anchor's box snaps with the anchor's `lat0` (the median
+latitude of its nodes, as `Router._k` of a metro graph), else with its home tile's `proj_lat0`; other
+packages keep the package `proj_lat0`. P8 then holds bitwise end to end; see
+[tile-gates.md](tile-gates.md) for P8 and the multi-state snap counts.
 
 R6 **Quantisation can flip routes.** Bearings (u16), traffic columns (f16) and times (f32) round;
 turn thresholds (45/120/150/170 degrees) can flip on rare edges. P5 requires zero route differences

@@ -12,8 +12,10 @@ nearest densified vertices, hysteresis walk in global edge order - rebuilt from 
 nearest-extent first and each loaded transiently. The global edge order is read from the optional
 `snap-order/` sidecar (`write_snap_order`); a package without it orders by `edge_key` and flags `TileSnap.tie`
 wherever that could change the winner. `snap_mode="radius"` is the earlier behaviour: *all* admissible edges
-within `r_max_m`, ties by `edge_key`. Both use `r_max_m` as a cap (the oracle has none) and the projection
-latitude `proj_lat0` from the manifest (the oracle's median node latitude: identical for the same graph).
+within `r_max_m`, ties by `edge_key`. Both use `r_max_m` as a cap (the oracle has none). The projection
+latitude is per area (design R5, `TileStore.proj_lat0_at`): inside a national@1 anchor metro its own `lat0`,
+elsewhere the home tile's recorded `proj_lat0`, and in a package without either the manifest's `proj_lat0`
+(the oracle's median node latitude: identical for the same graph).
 """
 from __future__ import annotations
 
@@ -29,11 +31,28 @@ from ..engine.profile import Params
 from ..engine.search import traversed_fractions
 from ..measure.ledger import active_ledger
 from .keys import NONE32, SearchLimitError, SnapError, TileMismatchError
+from .allowed import PathGuard
 from .snap import SnapOrder, snap_oracle
 from .store import TileCache, TileStore
 
 SNAP_HYSTERESIS_M = 0.05
-PROFILE = "car@1"  # the one cost model the tile routers implement
+PROFILE = "car@1"  # the default profile
+# Profiles the tile routers serve. hgv@1 uses the car cost model on its own package (its own edges, turn arcs,
+# bans and node context), as its monolithic oracle `Router(build_graph(profile=HGV1))` does.
+PROFILES = ("car@1", "hgv@1")
+
+
+def check_profile(store: TileStore, profile: str) -> None:
+    """Fail closed unless the package was built for `profile`, with this code's definition of it."""
+    have = store.manifest.get("profile")
+    if profile not in PROFILES or have != profile:
+        raise TileMismatchError(f"package profile {have!r}, requested {profile!r}; "
+                                f"this router implements {list(PROFILES)}")
+    if profile != "car@1":
+        from ..engine.access import get_profile
+        if store.manifest.get("profile_content_hash") != get_profile(profile).content_hash:
+            raise TileMismatchError(f"package built with another definition of {profile!r} "
+                                    "(profile_content_hash); rebuild it")
 
 
 @dataclass(frozen=True)
@@ -68,16 +87,16 @@ class TileRoute:
 class TileRouter:
     def __init__(self, store: TileStore, params: Params | None = None, *, cache_bytes: int = 150_000_000,
                  r_max_m: float = 2000.0, max_states: int = 5_000_000, snap_mode: str = "oracle",
-                 snap_order: bool | None = None, profile: str = PROFILE, ledger=None):
+                 snap_order: bool | None = None, profile: str = PROFILE, ledger=None, path_check: str | None = None):
         """`snap_order`: None = use the package's sidecar if present, True = require it, False = ignore it.
-        `profile`: the routing profile the caller wants; the only cost model here is `car@1`, and a package
-        (or a sidecar) built for another profile is refused, never silently used (design 7.5).
-        `ledger`: an `opennav.measure.Ledger` (default: the process's active one, normally none)."""
+        `profile`: the routing profile the caller wants (`PROFILES`). A package (or a sidecar) built for
+        another profile, or with another definition of it, is refused, never silently used (design 7.5).
+        `ledger`: an `opennav.measure.Ledger` (default: the process's active one, normally none).
+        `path_check`: the runtime allowed-edge check (`allowed.PathGuard`: "all", "sample:N" or "off"; default
+        `OPENNAV_PATH_CHECK`, else "sample:1000"). Counters: `path_guard.stats()`."""
         if snap_mode not in ("oracle", "radius"):
             raise ValueError(f"snap_mode must be 'oracle' or 'radius', not {snap_mode!r}")
-        if profile != PROFILE or store.manifest.get("profile") != profile:
-            raise TileMismatchError(f"package profile {store.manifest.get('profile')!r}, requested {profile!r}; "
-                                    f"this router implements {PROFILE!r} only")
+        check_profile(store, profile)
         self.profile = profile
         self.snap_mode = snap_mode
         self.store = store
@@ -87,12 +106,13 @@ class TileRouter:
         self.cache = TileCache(store, cache_bytes, ledger=self.ledger)
         self.r_max_m = r_max_m
         self.max_states = max_states
-        lat0 = store.proj_lat0
-        self._k = (110540.0, 111320.0 * np.cos(np.radians(lat0)))
+        self._k = proj_k(store.proj_lat0)  # the package default; a query snaps with `snap_k(lat, lon)` (R5)
+        self._k_cache: dict = {}
         self.snap_order = None
         self.snap_pages = None
         if snap_order or (snap_order is None and SnapOrder.exists(store)):
             self.snap_order = SnapOrder(store)
+        self.path_guard = PathGuard(store, path_check, ledger=self.ledger)
         if self.ledger is not None:
             self._register_ledger()
 
@@ -104,13 +124,21 @@ class TileRouter:
         led.gauge("snap_index", (key, "pages"), lambda: self.snap_pages.resident if self.snap_pages else 0)
 
     # ------------------------------------------------------------------ snapping
+    def snap_k(self, lat: float, lon: float) -> tuple:
+        """Projection constants for a query at (lat, lon): `TileStore.proj_lat0_at` (design R5)."""
+        lat0 = self.store.proj_lat0_at(lat, lon)
+        k = self._k_cache.get(lat0)
+        if k is None:
+            k = self._k_cache[lat0] = proj_k(lat0)
+        return k
+
     def snap(self, lat: float, lon: float, allow_highway: bool = False) -> TileSnap:
         if self.snap_mode == "oracle":
             return snap_oracle(self, lat, lon, allow_highway)
         return self._snap_radius(lat, lon, allow_highway)
 
     def _snap_radius(self, lat: float, lon: float, allow_highway: bool = False) -> TileSnap:
-        k = self._k
+        k = self.snap_k(lat, lon)
         q = np.array([lat * k[0], lon * k[1]])
         ext = self.store.extents
         # distance (metres, oracle projection) from q to each tile's extent
@@ -254,8 +282,8 @@ class TileRouter:
                 refs.append(EdgeRef(t, l, int(tile.c["edge_key"][l])))
         sf, ef = frac_s[path[0]], frac_t[path[-1]]
         dist_m, dur_s = self.path_metrics(refs, sf, ef, departure, traffic)
-        return TileRoute(distance_m=dist_m, duration_s=dur_s, cost=best_T - offset, edges=refs, start_frac=sf,
-                         end_frac=ef, tiles_touched=len(touched), states=len(done))
+        return self.path_guard(TileRoute(distance_m=dist_m, duration_s=dur_s, cost=best_T - offset, edges=refs,
+                                         start_frac=sf, end_frac=ef, tiles_touched=len(touched), states=len(done)))
 
     def path_metrics(self, refs: list, start_frac: float, end_frac: float, departure, traffic) -> tuple[float, float]:
         """(metres, real seconds) of the driven part of a path: `Router.path_times` + length * fraction."""
@@ -275,6 +303,11 @@ class TileRouter:
                 with self.cache.acquire(head_t) as ht:
                     turns[i + 1] = ht.turn_cost_real(head_slot, nxt.local, self.params)
         return float(lens.sum()), float((times + turns).sum())
+
+
+def proj_k(lat0: float) -> tuple:
+    """`Router._k` for a projection latitude: same expression, so the same bits."""
+    return (110540.0, 111320.0 * np.cos(np.radians(lat0)))
 
 
 def _project(geo: np.ndarray, q: np.ndarray, k, at: np.ndarray | None = None):

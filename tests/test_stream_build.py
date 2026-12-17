@@ -1,8 +1,9 @@
 """Offline tests for the streaming tile builder (opennav/tiles/stream.py, docs/tile-usage.md "Streaming builder").
 
-The in-memory builder (`build_tiles_from_parquet`) is the oracle: in the default mode the streaming package must be
-byte-identical to it (manifest and every tile), whatever the batch, bucket, chunk and tile-group sizes. Canonical
-order must be byte-identical under row shuffles. The anchored (national@1) traffic mode must reproduce a metro's
+The in-memory builder (`build_tiles_from_parquet`) is the oracle: in the default (canonical) mode the streaming
+package must be byte-identical to it (manifest and every tile), whatever the batch, bucket, chunk and tile-group
+sizes, and both must be byte-identical under row shuffles (G2). The legacy `order="file"` must differ from the
+oracle only through the two choices graph build 1 made in row order. The anchored (national@1) traffic mode must reproduce a metro's
 stored traffic columns inside a larger package (design P8).
 """
 from __future__ import annotations
@@ -194,14 +195,55 @@ def test_canonical_order_is_byte_identical_under_shuffles(tmp_path):
                               order="canonical", tile_target_edges=10, workers=1, log=Q)
         assert same_package(base, out)
     m = json.loads((base / "manifest.json").read_text())
-    assert m["builder"]["order"] == "canonical"
+    assert "builder" not in m                       # the default mode: nothing to record, same as the oracle
 
 
-def test_file_order_follows_the_oracle_on_shuffled_rows(tmp_path):
+@pytest.mark.parametrize("seed", [9, 10])
+def test_the_oracle_is_byte_identical_under_shuffles_and_equals_the_stream(tmp_path, seed):
+    """G2 for both builders: the in-memory builder (graph build 2) is order-independent too, and the
+    streaming default equals it on every row order."""
+    rows = rich_rows(random.Random(seed))
+    pkgs = []
+    for s in (None, 4, 5):
+        sh = rows[:]
+        if s is not None:
+            random.Random(s).shuffle(sh)
+        _, a, b, _ = oracle_and_stream(tmp_path, sh, f"o{s}", tile_target_edges=10)
+        assert same_package(a, b)
+        pkgs.append(a)
+    assert same_package(pkgs[0], pkgs[1]) and same_package(pkgs[0], pkgs[2])
+
+
+def test_node_coordinates_are_the_smallest_piece_end(tmp_path):
+    """A connector that two segments give different coordinates takes those of the smallest
+    (segment id, piece, end), whatever the row order."""
+    a = seg("b-seg", [(0.0, 0.0), (0.001, 0.0)], [("n0", 0.0), ("n1", 1.0)])
+    b = seg("a-seg", [(0.0010004, 0.0000003), (0.002, 0.0)], [("n1", 0.0), ("n2", 1.0)])
+    for rows in ([a, b], [b, a]):
+        g = build_graph(write_parquet(rows, tmp_path / "n.parquet"), log=Q)
+        assert G.graph_is_current(g)
+        ll = sorted(zip(g.node_lat.tolist(), g.node_lon.tolist()))
+        assert (0.0000003, 0.0010004) in ll and (0.0, 0.001) not in ll     # n1 from ("a-seg", 0, 0)
+
+
+def test_legacy_file_order_differs_only_in_row_order_choices(tmp_path):
+    """`order="file"` keeps graph build 1's choices (first piece end in file order, sums in edge order). It has
+    the same keys, counts and topology as the oracle; only node coordinates, Morton cuts and urban sums may
+    differ. The manifest records the mode."""
     rows = rich_rows(random.Random(9))
-    random.Random(4).shuffle(rows)
-    _, a, b, _ = oracle_and_stream(tmp_path, rows, "shuf", tile_target_edges=10)
-    assert same_package(a, b)
+    pqt = write_parquet(rows, tmp_path / "leg.parquet")
+    a, b = tmp_path / "leg-oracle", tmp_path / "leg-file"
+    ma = build_tiles_from_parquet(pqt, a, params=Params(), data_version="t", log=Q, tile_target_edges=10)
+    mb = build_tiles_streaming(pqt, b, params=Params(), data_version="t", log=Q, workers=1, tuning=TINY,
+                               tile_target_edges=10, order="file")
+    assert mb["builder"]["order"] == "file" and "builder" not in ma
+    same = ("nodes", "edges", "arcs", "bans", "x_edges")      # tiles and ghost arcs follow the Morton cuts
+    assert {k: ma["totals"][k] for k in same} == {k: mb["totals"][k] for k in same}
+
+    def keys(root):
+        st = TileStore(root)
+        return sorted(k for t in range(st.n_tiles) for k in st.load(t).c["edge_key"].tolist())
+    assert keys(a) == keys(b)
 
 
 # --------------------------------------------------------------------------------------------- national@1

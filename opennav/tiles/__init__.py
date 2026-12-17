@@ -8,6 +8,7 @@
 
 A read-only prototype beside the monolithic engine, which it never modifies and which is its oracle.
 """
+from .allowed import PathViolationError
 from .build import build_tiles, build_tiles_from_parquet
 from .keys import (SearchLimitError, SnapError, TileError, TileIntegrityError, TileMismatchError, edge_key,
                    morton, piece_key)
@@ -18,4 +19,4 @@ from .stream import build_tiles_streaming
 
 __all__ = ["build_tiles", "build_tiles_from_parquet", "build_tiles_streaming", "TileStore", "TileCache", "TileRouter", "TileRoute",
            "TileSnap", "check_build_parity", "parity_ok", "edge_key", "piece_key", "morton", "TileError",
-           "TileIntegrityError", "TileMismatchError", "SnapError", "SearchLimitError"]
+           "TileIntegrityError", "TileMismatchError", "SnapError", "SearchLimitError", "PathViolationError"]

@@ -351,6 +351,51 @@ def test_second_metro_leaves_first_metro_etas_unchanged(grid, two_metros):
 
 
 # --------------------------------------------------------------------------- P2-P4 harness on the grid
+def test_r5_independent_snaps_and_etas_are_unchanged_by_a_second_metro(grid, two_metros):
+    """Design R5: each package snaps A's points with A's own projection latitude (its anchor's lat0), so the
+    snaps and the routes of A's trips are bit-identical with or without metro B, snapped independently; and
+    equal to the monolithic oracle's snaps. The global package projects at the median of A and B (contrast)."""
+    from benchmarks.tile_gates import snap_sig
+    params = grid["params"]
+    routers = {n: TileRouter(two_metros[n], params, cache_bytes=10 ** 8) for n in ("alone", "both", "global")}
+    g, oracle = grid["g"], grid["oracle"]
+    keys = [edge_key(g.seg_ids[g.seg_idx[e]], int(g.piece_idx[e]), bool(g.forward[e])) for e in range(g.n_edges)]
+    assert routers["alone"].store.proj_lat0_at(33.01, 0.0) == routers["both"].store.proj_lat0_at(33.01, 0.0) \
+        == float(np.median(g.node_lat)) != routers["global"].store.proj_lat0_at(33.01, 0.0)
+    compared = differ_global = untied = 0
+    for i, (o, d, when, traffic) in enumerate(grid_trips(40, seed=6)):
+        try:
+            snaps = {n: (r.snap(*o), r.snap(*d)) for n, r in routers.items()}
+        except SnapError:
+            continue
+        sig = {n: [snap_sig(s) for s in v] for n, v in snaps.items()}
+        assert sig["alone"] == sig["both"]
+        if not any(s.tie for s in snaps["alone"]):  # no snap-order sidecar here: ties are edge_key order
+            assert sig["alone"] == [snap_sig(oracle.snap(*p), lambda e: keys[e]) for p in (o, d)]
+            untied += 1
+        differ_global += sig["global"] != sig["alone"]
+        when = WHEN + timedelta(minutes=41 * i)
+        a, b = (routers[n].search(*snaps[n], when, True) for n in ("alone", "both"))
+        assert ([e.key for e in a.edges], a.duration_s, a.distance_m, a.cost) == \
+            ([e.key for e in b.edges], b.duration_s, b.distance_m, b.cost)
+        compared += 1
+    assert compared >= 30 and untied >= 20 and differ_global > 0
+
+
+def test_projection_latitude_rules(two_metros):
+    """Inside an anchor: its lat0; outside every anchor: the home tile's proj_lat0; no per-area data: the
+    package's proj_lat0."""
+    both, glob = two_metros["both"], two_metros["global"]
+    lat0 = {d["name"]: d["lat0"] for d in both.manifest["traffic_domains"]}
+    assert both.proj_rule == "anchor-or-tile" and glob.proj_rule == "package"
+    assert both.proj_lat0_at(33.01, 0.0) == lat0["a"] and both.proj_lat0_at(34.2, 0.5) == lat0["b"]
+    outside = (33.6, 0.25)
+    t = both.tile_of_point(*outside)
+    want = both.tiles[t].get("proj_lat0")
+    assert both.proj_lat0_at(*outside) == (want if want is not None else both.proj_lat0)
+    assert glob.proj_lat0_at(33.01, 0.0) == glob.proj_lat0_at(34.2, 0.5) == glob.proj_lat0
+
+
 def test_stratified_cut_crossings_and_comparison_rules(grid):
     store, g, params = grid["store"], grid["g"], grid["params"]
     router = TileRouter(store, params, cache_bytes=10 ** 8)
@@ -384,3 +429,53 @@ def test_stratified_cut_crossings_and_comparison_rules(grid):
             assert any(store.tile_of_point(lat + dy, lon + dx) != store.tile_of_point(lat, lon)
                        for dy in np.linspace(-0.0003, 0.0003, 13) for dx in np.linspace(-0.0004, 0.0004, 13))
 
+
+
+# --------------------------------------------------------------------------- G4: the router's runtime check
+def test_runtime_path_guard_counts_checks_and_fails_closed(fx, monkeypatch):
+    """Design 7.5: every route the router returns is counted and (by mode) checked against the package; a
+    route with a disallowed edge or turn is never returned (PathViolationError) and is counted."""
+    from opennav.tiles import PathViolationError
+    from opennav.tiles.allowed import PathGuard
+    store, params = fx["store"], fx["params"]
+    router = TileRouter(store, params, path_check="all")
+    good = router.route(near("A"), near("H"), WHEN)
+    stats = router.path_guard.stats()
+    assert {k: stats[k] for k in ("mode", "routes", "checked", "violations")} == \
+        {"mode": "all", "routes": 1, "checked": 1, "violations": 0} and stats["seconds"] >= 0
+    # a corrupted unpack: drop an edge from the middle, so a turn that is not stored appears
+    bad = type(good)(**{**good.__dict__, "edges": good.edges[:1] + good.edges[2:]})
+    with pytest.raises(PathViolationError, match="not allowed"):
+        router.path_guard(bad)
+    assert router.path_guard.violations == 1
+    # sampling: the first route and every N-th are checked; "off" only counts
+    sampled = PathGuard(store, "sample:3")
+    for _ in range(7):
+        sampled(good)
+    assert {k: sampled.stats()[k] for k in ("routes", "checked", "violations")} == \
+        {"routes": 7, "checked": 3, "violations": 0}
+    off = PathGuard(store, "off")
+    off(bad)
+    assert off.stats()["checked"] == 0 and off.stats()["routes"] == 1
+    monkeypatch.setenv("OPENNAV_PATH_CHECK", "sample:2")
+    assert TileRouter(store, params).path_guard.every == 2
+    with pytest.raises(ValueError):
+        PathGuard(store, "sample:0")
+
+
+@needs_native
+def test_native_router_runs_the_runtime_path_guard(grid, tmp_path):
+    from opennav.tiles.native import NativeTileRouter
+    store, params = grid["store"], grid["params"]
+    pages = tmp_path / "pages"
+    prepare_pages(store, pages, params, fine_bounds=True, snap_index=True, transit_core=True)
+    router = NativeTileRouter(store, params, pages=pages, cache_bytes=200_000, path_check="all")
+    n = 0
+    for o, d, when, traffic in grid_trips(30, seed=11):
+        try:
+            router.route(o, d, dep(when), traffic)
+            n += 1
+        except SnapError:
+            continue
+    st = router.path_guard.stats()
+    assert n >= 20 and (st["routes"], st["checked"], st["violations"]) == (n, n, 0)

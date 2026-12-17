@@ -91,6 +91,22 @@ def car_access(rules, frac: float, direction: str) -> tuple[bool, int]:
     return A.evaluate_raw(A.CAR1, rules, frac, direction)
 
 
+# Version of what `build_graph` produces from the same parquet. A cached graph (or a package derived from
+# one) whose meta["graph_build"] differs is stale and must be rebuilt.
+#   1: a connector's coordinates were those of the first piece end seen in file order (row-order dependent)
+#   2: they are those of its smallest (segment id, piece, end) piece end: order-independent, the same rule as
+#      the streaming tile builder's canonical order (opennav/tiles/stream.py, `_end_sort_cols`). Moved 87,126
+#      of 435,503 Atlanta nodes (measured): median 1.8 cm, p99 41 cm, max 2.98 m (docs/tile-gates.md, G2).
+#      Edge geometry, lengths, bearings and keys are unchanged.
+GRAPH_BUILD = 2
+NODE_COORDS = "smallest (segment id, piece, end)"
+
+
+def graph_is_current(g: "RoadGraph") -> bool:
+    """True if `g` was built by this graph builder version (GRAPH_BUILD)."""
+    return isinstance(g.meta, dict) and g.meta.get("graph_build") == GRAPH_BUILD
+
+
 def code_mtime() -> float:
     """Newest modification time of the code that defines a built graph (cache invalidation)."""
     here = Path(__file__)
@@ -286,6 +302,7 @@ def _build(segments_parquet: Path, profiles: tuple, log=print) -> _Built:
 
     node_index: dict[str, int] = {}
     node_ll: list[tuple[float, float]] = []
+    node_end: list[tuple[str, int, int]] = []   # the (segment id, piece, end) node_ll[i] was taken from
     names: list[str] = []
     name_ix: dict[str, int] = {}
     refs: list[str] = []
@@ -363,13 +380,19 @@ def _build(segments_parquet: Path, profiles: tuple, log=print) -> _Built:
             plen = float(haversine(piece[:-1, 1], piece[:-1, 0], piece[1:, 1], piece[1:, 0]).sum())
             if plen <= 0.01:
                 continue
-            for u_id, v_id in ((a, b),):
-                if u_id not in node_index:
-                    node_index[u_id] = len(node_ll)
-                    node_ll.append((piece[0, 1], piece[0, 0]))
-                if v_id not in node_index:
-                    node_index[v_id] = len(node_ll)
-                    node_ll.append((piece[-1, 1], piece[-1, 0]))
+            # A connector's coordinates: those of its smallest (segment id, piece, end) piece end, whatever
+            # the row order (NODE_COORDS). Overture gives one connector slightly different coordinates in
+            # different segments; graph build 1 kept the first one seen in file order.
+            for end, cid, pt in ((0, a, piece[0]), (1, b, piece[-1])):
+                key = (r["id"], pi, end)
+                i = node_index.get(cid)
+                if i is None:
+                    node_index[cid] = len(node_ll)
+                    node_ll.append((pt[1], pt[0]))
+                    node_end.append(key)
+                elif key < node_end[i]:
+                    node_ll[i] = (pt[1], pt[0])
+                    node_end[i] = key
             for direction, (u_id, v_id), g in (("forward", (a, b), piece), ("backward", (b, a), piece[::-1])):
                 app = A.applicable(rules, mid, direction) if rules else ()
                 verdicts = [A.evaluate(p, app) for p in profiles]
@@ -459,6 +482,7 @@ def _build(segments_parquet: Path, profiles: tuple, log=print) -> _Built:
     )
     meta = dict(table.schema.metadata and {k.decode(): v.decode() for k, v in table.schema.metadata.items()
                                            if k.startswith(b"opennav")} or {})
+    meta["graph_build"] = GRAPH_BUILD
     n_e = len(E["src"])
     return _Built(profiles=tuple(profiles), arrays=arrays, names=names, refs=refs, seg_ids=seg_ids, signs=signs,
                   banned=banned, allow=np.array(allow, dtype=bool).reshape(n_p, n_e),
