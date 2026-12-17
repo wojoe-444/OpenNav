@@ -3,7 +3,8 @@
 Implements the first executable slice of #57 against the design in [national-tiles.md](national-tiles.md)
 (#56). Code: `opennav/tiles/`. Tests: `tests/test_tiles.py`, `tests/test_tiles_cli.py`. The monolithic
 engine (`opennav.engine`, `Engine`, `opennav serve/route/score`) is **unchanged** and is the oracle for
-every parity test. Nothing here is national, fast, or memory-certified; see "Not done" below.
+every parity test. Nothing here is national, fast, or memory-certified; see "Not done" below. The package can be
+built in bounded memory by the streaming builder (below); no package larger than Atlanta has been built yet.
 
 ## Use
 
@@ -29,6 +30,138 @@ penalty as routing-only cost, start-copy states, fractional first/last edge, rea
 `CostModel` code, so `Params` (turn delays, time factors, calibration output) can change without a rebuild.
 Exception: `urban_radius_m` and `urban_gamma` are baked into the stored traffic column; the loader refuses
 other values (`TileMismatchError`).
+
+## Streaming builder (bounded memory, all cores)
+
+`build_tiles_from_parquet` above holds the whole `RoadGraph`, its turn arcs and Python loops over every edge;
+it cannot build more than a metro. `opennav/tiles/stream.py` writes **the same package** from the same Overture
+segments parquet without ever holding the graph (design work-plan step 3):
+
+```python
+from opennav.tiles.stream import build_tiles_streaming
+build_tiles_streaming("segments.parquet", "pkg/", tile_target_edges=15000, workers=16, memory_mb=16000)
+```
+```
+python -m opennav.tiles build-streaming SEGMENTS.parquet|DIR OUT [--tile-edges N] [--workers N] [--memory-mb MB]
+                                        [--work-dir DIR] [--order file|canonical] [--traffic global|anchored]
+                                        [--anchor NAME=W,S,E,N ...] [--national] [--data-version V] [--keep-work]
+```
+
+The input is one parquet file or a directory of `*.parquet` read in name order (row ordinals continue across files).
+Stages, each parallel over independent slices that spill to `--work-dir` (default `OUT.work` beside `OUT`,
+removed at the end):
+
+| Stage | Unit of work | What it does |
+|---|---|---|
+| map | row batch | the per-row loop of `build_graph` and `scan_vehicle_rules` (same helper functions, same arithmetic), writing edge, piece-end and ban records; connectors become 128-bit hashes |
+| nodes | connector bucket | first-seen node coordinates, node key (smallest car piece end, as `_stable_node_keys`), out-degree |
+| plan | main, chunked | exact global median latitude (bisection over sorted spills), Morton boundaries with `plan_boundaries`' greedy rule over a chunked merge, tiles grouped to fit the budget |
+| route | connector bucket / row batch | node -> tile; each edge to its owner tile's group, with a light copy for the head's tile; urban density contributions |
+| urban | cell bucket | major-road length per cell, summed in the oracle's order; then 3x3 smoothing, normaliser and core |
+| index, tiles | tile group | arcs (`_build_turns` rules incl. u-turns and bans), ghosts, node context, traffic columns, vehicle data, `.otile` |
+
+The only cross-tile information a tile needs (the slot of its edges in the head tile, the local index of the reverse
+edge) comes from a small per-tile key index written first. Hot loops are numpy; the per-row parse stays Python on
+purpose: it calls the oracle's own numpy code so lengths and bearings are bit-identical (a Rust port would not be,
+since `sin`/`cos`/`arcsin` may round differently). `_split_line` is reimplemented with Python floats and `bisect`
+(only `+ - * /`, so it is exact; tested on random lines and on all 357,000 Atlanta rows).
+
+**Memory.** `memory_mb` covers all processes. Per-worker share = `memory_mb / (workers + 1)`, and from it the
+batch rows, the number of connector and cell buckets, the plan/key-check chunk and the edges per tile group are
+derived (`_sizes`); none depends on the input size except the *number* of batches, buckets and groups. What does
+grow with the input: the urban cell table (16 B per 1.5 km cell holding a major road; every tile worker maps it;
+Atlanta 1,382 cells, a national build is estimated at <= 4 M cells = 64 MB), the tile list in the manifest, and
+the parquet reader, which holds about one row group (`opennav.data.overture.fetch` now writes 131,072-row groups).
+
+**Modes.** One option changes what is built, and each is recorded in the manifest's `builder` entry when it
+is not the default:
+
+* `--order file` (default) reproduces the oracle's row-order-dependent choices: a connector's coordinates come
+  from its first piece end in file order, and urban density is summed in edge order. **The package is
+  byte-identical to `build_tiles_from_parquet` (manifest and every tile).**
+* `--order canonical` makes those two choices by content: the smallest `(segment id, piece, end)`, and sums in
+  `edge_key` order. Then any row order gives byte-identical tiles. It differs from the oracle only in those
+  two choices (measured on Atlanta below).
+* `--traffic anchored` with `--anchor NAME=W,S,E,N` (repeatable) replays the oracle's `urban()`/`core` per anchor
+  metro (design R4/P8). An anchor's input is the rows whose `bbox` meets the anchor box (computed from the geometry
+  when the parquet has no `bbox` column), i.e. the rows `opennav data fetch` keeps for that region. Its median
+  latitude, grid, density sums, normaliser and core are computed on those rows only. An edge takes the columns
+  of the first anchor that contains its row; edges outside every anchor get `urban = inbound = dist_core_km = 0`,
+  so their traffic factor is exactly 1.0 (free flow): **no traffic model outside calibrated metros**, by design,
+  not by accident.
+* `--national` is the versioned preset **national@1** = `--order canonical --traffic anchored` (anchors default to
+  `opennav.data.regions.REGIONS`, today Atlanta). It also records each tile's median node latitude as
+  `tiles[i].proj_lat0` (design R5). The top-level `proj_lat0` stays the global median, and the router still uses
+  only that value (see "Not done").
+
+P8, tested on synthetic data: metro A's stored traffic columns are bit-identical whether A is built alone or
+inside a shuffled package with a denser metro B, in anchored mode. The global mode does change them. Exactness
+of an anchor's replay on real data needs the same rows as the region's own parquet (same release). In
+`--order canonical` the row order does not matter. In `--order file` the rows must keep their relative order.
+
+### Measured on Atlanta (Windows laptop, 8 cores, 3 other agents running, single runs, not a gate)
+
+Input: the local `segments.parquet` (357,000 rows, 57 MB; 1,010,903 edges, 435,503 nodes), `--tile-edges 16000`
+(64 tiles). Peak memory is the sum of resident set sizes over the process tree, sampled every 0.2 s (Windows
+working sets, which count shared DLL pages once per process, so the sum overstates real use).
+
+| Builder | Wall | Peak memory | Output |
+|---|---|---|---|
+| `build` (in memory, 1 process) | 327.8 s | 2,412 MB | reference |
+| `build-streaming --workers 6 --memory-mb 2048` | 68.0 s | 1,439 MB (main 311, each worker ~211) | byte-identical: manifest and 64/64 tiles |
+| `build-streaming --workers 2 --memory-mb 600` | 117.2 s | 610 MB (main 257, workers 217) | byte-identical |
+| `build-streaming --workers 1 --memory-mb 600` | 203.3 s | 392 MB (one process) | byte-identical |
+| after #108 (`engine.access`, x-edges by `hgv@1`): `build` | 509.8 s | 2,292 MB | reference (2,556 x-edges) |
+| after #108: `build-streaming --workers 6 --memory-mb 2048` | 82.4 s | 1,417 MB | byte-identical: manifest and 64/64 tiles |
+
+G2/P1 on the streaming package: `check_build_parity` against a fresh `build_graph` of the same parquet passes
+(`parity_ok` true). Edges are 1,010,903/1,010,903, nodes 435,503/435,503 and arcs 1,838,541/1,838,541 (27,973
+cross-tile). Missing, extra, duplicate and unresolved counts are all 0, and every field difference is 0. The check
+took 297.9 s with a 2,357 MB peak; that is the check, not the build. It ran before #108, which left the car graph
+unchanged; the post-#108 package is byte-identical to the in-memory builder's.
+
+The 6-worker build measured 68.0 s, 67.3 s and 103.6 s in three runs (the host was saturated by other agents;
+the last run also sampled disk). Disk: spills plus package peaked at 476.5 MB (sampled every 0.6 s; the package
+is 229.7 MB). Single-process stage times: map 131.0 s, nodes and plan 13.8, route 2.0, edges and urban 16.2,
+index 6.1, tiles 15.3 (185.8 s). The per-row parse is 70 % of the CPU time.
+
+Row order, measured by building Atlanta from the same rows shuffled (seed 7):
+
+* `--order file`, which is also the old builder: **0 of 64 tiles identical**. 86,585 node coordinates move, by
+  up to 2.2e-5 deg (~2 m), because Overture gives a connector slightly different coordinates in different
+  segments. That moves Morton cuts. `urban` changes on 816,245 edges by <= 1.2e-15 relative (summation order).
+  Edges, arcs, bans, geometry, lengths, bearings and node context are equal by key. So G2's "shuffled parquet
+  -> byte-identical tiles" does **not** hold for the oracle on real data. The fixture test passes only because
+  its connectors coincide exactly.
+* `--order canonical`: **64 of 64 tiles byte-identical** under the shuffle. Against the oracle (unshuffled),
+  every edge key, all 1,838,541 arcs, geometry, lengths, flags, speeds, bearings, `inbound`, `dist_core_km`,
+  vehicle refs and node context are equal by key. 86,519 node coordinates differ (<= 3.0e-5 deg). As a result,
+  168 node keys differ (nodes without a car edge hash their coordinates) and so do the Morton cuts. `urban`
+  differs on 795,495 edges by <= 1.0e-15 relative.
+* `--national` on Atlanta, with the default `atlanta` anchor, which every row meets: 64 of 64 tiles are
+  byte-identical to `--order canonical`. The anchor replay equals the global model when the input is the
+  region.
+
+### National estimate (an extrapolation, not a measurement)
+
+Method: the single-process stage times above are CPU time per Atlanta edge. Every stage is linear in edges: it
+does a fixed amount of work per record, and sorts within buckets and groups of fixed size. That time is scaled
+to 10^8 directed edges (x 98.9) and divided over cores at an assumed parallel efficiency of 0.6-0.9. Not
+measured: anything above 1.01 M edges, Linux, and the 16-core host. Treat these as planning figures, not
+results.
+
+| Quantity | Atlanta (measured) | 10^8 edges (estimate) |
+|---|---|---|
+| CPU time, one process | 185.8 s | ~18,400 s (~5.1 CPU-hours on this laptop's cores) |
+| Wall time, 16 workers | - | ~20-35 min, plus minutes of file-open overhead (each tile group opens every batch spill) |
+| Tiles at `--tile-edges 15000` | 64 at 16,000 | ~6,700 |
+| Package | 229.7 MB (227 B/edge) | ~23 GB |
+| Peak disk (spills + package) | 476.5 MB | ~47 GB; reserve 60 GB |
+| Peak memory | sum of RSS <= budget in all runs above | set by `--memory-mb`; 16 workers at 16,000 MB derive ~31,000-row batches, ~90 connector buckets and ~376,000-edge tile groups (est. 0.4-0.9 GB per process) |
+| Input parquet | 57 MB for 357,000 rows | ~5-6 GB for ~35 M rows (2.83 edges per row) |
+
+A multi-state package of ~15 M edges scales the same way: ~3.4 GB package, ~7 GB peak disk, a few minutes on
+16 cores (estimate).
 
 ## Package layout
 
@@ -99,7 +232,8 @@ oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the
   to require the sidecar. Without it the router uses stable edge keys and flags ambiguous choices
   with `TileSnap.tie`. Use `snap_mode='radius'` for the previous all-edges-in-radius rule.
 * Projection latitude is the manifest's `proj_lat0` = the build graph's median node latitude (the oracle's
-  value); a national package needs a per-tile constant (design R5), not done.
+  value; the streaming builder computes it exactly, in bounded memory). National@1 packages also record a per-tile
+  constant `tiles[i].proj_lat0` (design R5), but the router does not use it yet.
 * Columns are float64 / int32 (test-grade); no f32/f16 production quantisation, no compacted geometry.
 * Tiles are read whole with `read_bytes`; no mmap, `pread` or `fadvise`.
 
@@ -110,12 +244,19 @@ oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the
 * **No memory certification.** The cache bound is a byte count of this process's tile bytes and derived arrays, not
   a cgroup figure; the dev host is Windows. No `Ledger`/`CgroupMeter`; G6/G9 are unevaluated.
 * One departure/time key per call; weights are recomputed per tile on first touch for each key.
-* One core for the traffic model (design R4): fine for one metro, wrong nationally; the build is single-process and
-  pure Python (about O(edges) Python loops), so it will not scale to a national build as is.
+* Traffic model (design R4): the default is the oracle's single normaliser and core over the whole input. That is
+  right for one metro and wrong nationally. `--national` replays it per anchor metro and stores no traffic
+  elsewhere (see "Streaming builder"). Clusters beyond the configured anchors (for example CBSA polygons) are not
+  done, so traffic outside anchors is free flow.
 * No guidance sidecar (names, signs); no alternatives; no multi-hop restrictions (inherited).
 * No `tiles diff`, no package signing, no concurrent-worker sharing (each process has its own cache).
-* The builder materialises the whole `RoadGraph` and its `Router._build_turns` arcs in memory: only metro-size
-  inputs are practical today.
+* `build_tiles_from_parquet` and `build_tiles(graph)` still materialise the whole graph; use `build-streaming` for
+  anything larger than a metro. Nothing larger than Atlanta has been built yet: the multi-state and national
+  runs (work-plan steps 8 and 9) are not done, and the national figures above are estimates.
+* The streaming builder keeps the oracle's semantics, including its quirks: `vehicle`-conditioned bans
+  apply to cars, `during` and multi-hop bans are dropped, and u-turns use the car out-degree. It calls
+  `engine.access` (`car@1` for edges and bans, `hgv@1` for x-edges), exactly as `build_graph` and
+  `scan_vehicle_rules` do. It still writes car tiles only. A tile-level hgv package (P7 on tiles) is not done.
 
 ## Measured on local Atlanta data (one run, Windows dev host, not a gate)
 
@@ -132,7 +273,14 @@ overlay or at least a tile-ordered search. Script and log lived in the session s
 
 ## Tests (all offline)
 
-`python -m pytest tests/test_tiles.py tests/test_tiles_cli.py` (~20 s). Two-tile fixture (cut at lon 0: crossing one-way
+`python -m pytest tests/test_tiles.py tests/test_tiles_cli.py tests/test_stream_build.py` (~1-2 min).
+`tests/test_stream_build.py` checks that the streaming package is byte-identical to the in-memory builder: on the
+fixture (3 tilings), on the bans grid, and on three random corpora. The corpora have multi-connector and loop
+segments, connectors with differing coordinates, links, parking, vehicle rules, heavy-only pieces, and bans with
+heading, final heading, `during` and vehicle conditions. They are built at default sizes and with tiny
+batches, buckets, chunks and groups, with 1 and 2 workers, from one file and from a split directory, and they
+pass `check_build_parity`. The file also covers: canonical order byte-identical under shuffles, file order
+equal to the oracle on shuffled input, anchored P8, and the CLI. Two-tile fixture (cut at lon 0: crossing one-way
 edge with a height rule, crossing primary, restricted gate, edge geometry bulging across the cut, car-denied
 truck-allowed crossing, three turn bans: crossing as to-edge, crossing as from-edge, vehicle-conditioned) with
 routes both ways, free flow and 08:00, vs the monolithic `Router`; a generated 63-node grid cut into 8 tiles with

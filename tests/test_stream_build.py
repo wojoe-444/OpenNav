@@ -1,0 +1,271 @@
+"""Offline tests for the streaming tile builder (opennav/tiles/stream.py, docs/tile-usage.md "Streaming builder").
+
+The in-memory builder (`build_tiles_from_parquet`) is the oracle: in the default mode the streaming package must be
+byte-identical to it (manifest and every tile), whatever the batch, bucket, chunk and tile-group sizes. Canonical
+order must be byte-identical under row shuffles. The anchored (national@1) traffic mode must reproduce a metro's
+stored traffic columns inside a larger package (design P8).
+"""
+from __future__ import annotations
+
+import json
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from opennav.engine import graph as G
+from opennav.engine.graph import build_graph
+from opennav.engine.profile import Params
+from opennav.tiles import TileStore, build_tiles_from_parquet, check_build_parity, parity_ok
+from opennav.tiles.__main__ import main as tiles_main
+from opennav.tiles.format import decode_tile
+from opennav.tiles.stream import _split_line, build_tiles_streaming
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_tiles import CUT, fixture_rows, grid_rows, seg, write_parquet  # noqa: E402
+
+Q = lambda *a: None  # noqa: E731
+# Small sizes force many batches, connector buckets, plan chunks, cell buckets and tile groups.
+TINY = {"batch_rows": 7, "H": 5, "C": 3, "group_edges": 9, "chunk": 4}
+
+
+def rich_rows(rng: random.Random, n: int = 70, lon0: float = -0.02, lat0: float = 33.0, prefix: str = "r",
+              conn_prefix: str = "c"):
+    """Random segments over a small lattice: several connectors per segment (some at interior vertices, some
+    between vertices), loops, repeated connectors, links, parking, names/refs, speed limits, access rules with
+    vehicle predicates, car-denied/heavy-allowed pieces, and single-hop bans with heading/final_heading."""
+    step = 0.003
+    lattice = [(lon0 + i * step, lat0 + j * step) for i in range(8) for j in range(6)]
+    classes = ["motorway", "trunk", "primary", "secondary", "tertiary", "residential", "residential",
+               "service", "unclassified", "living_street", "footway"]
+    rows = []
+    for k in range(n):
+        m = rng.randint(2, 5)
+        idx = rng.sample(range(len(lattice)), m)
+        # the same connector gets slightly different coordinates from different segments (jitter), so which
+        # segment "sees" it first matters: that is the oracle's row-order sensitivity
+        pts = [(lattice[i][0] + rng.uniform(-1e-5, 1e-5), lattice[i][1] + rng.uniform(-1e-5, 1e-5)) for i in idx]
+        inner = sorted({rng.choice([rng.random(), rng.randint(1, m - 1) / (m - 1)]) for _ in range(rng.randint(0, 2))}
+                       - {0.0, 1.0})
+        conns = ([(f"{conn_prefix}{idx[0]}", 0.0)] + [(f"{conn_prefix}{rng.choice(idx)}", a) for a in inner]
+                 + [(f"{conn_prefix}{idx[-1]}", 1.0)])
+        if rng.random() < 0.05:
+            conns[-1] = (conns[0][0], 1.0)          # loop: same connector at both ends
+        access = None
+        roll = rng.random()
+        if roll < 0.1:
+            access = [{"access_type": "denied", "when": {"heading": rng.choice(["forward", "backward"])}}]
+        elif roll < 0.16:
+            access = [{"access_type": "allowed", "when": {"using": ["at_destination"]}}]
+        elif roll < 0.22:
+            access = [{"access_type": "denied", "when": {"mode": ["car"]}},
+                      {"access_type": "allowed", "when": {"mode": ["hgv"]}}]
+        elif roll < 0.3:
+            access = [{"access_type": "denied", "when": {"vehicle": [{"dimension": "height", "comparison":
+                                                                      "greater_than", "value": 3.5, "unit": "m"}]},
+                       "between": [0.0, rng.choice([0.5, 1.0])]}]
+        cls = rng.choice(classes)
+        row = seg(f"{prefix}{k}", pts, conns, cls=cls, name=rng.choice([None, "Main", "Oak", f"N{k % 5}"]),
+                  access=access, routes=[{"network": "US:US", "ref": "41"}] if rng.random() < 0.1 else None,
+                  speed=[{"max_speed": {"value": rng.choice([25, 45]), "unit": "mph"}}] if rng.random() < 0.2 else None)
+        row["subclass"] = rng.choice([None, None, None, "link", "driveway", "parking_aisle"])
+        if rng.random() < 0.15:
+            row["road_flags"] = [{"values": ["is_bridge"], "between": None}]
+        rows.append(row)
+    by_conn = {}
+    for r in rows:
+        for c in r["connectors"]:
+            by_conn.setdefault(c["connector_id"], []).append(r["id"])
+    for r in rng.sample(rows, n // 3):
+        c = rng.choice(r["connectors"])["connector_id"]
+        other = [x for x in by_conn[c] if x != r["id"]] or [r["id"]]
+        ban = {"sequence": [{"connector_id": c, "segment_id": rng.choice(other)}]}
+        if rng.random() < 0.4:
+            ban["when"] = {"heading": rng.choice(["forward", "backward"])}
+        if rng.random() < 0.3:
+            ban["final_heading"] = rng.choice(["forward", "backward"])
+        if rng.random() < 0.1:
+            ban["when"] = {"during": "Mo-Fr 07:00-09:00"}
+        if rng.random() < 0.1:
+            ban["when"] = {"vehicle": [{"dimension": "weight", "comparison": "greater_than", "value": 7.5,
+                                        "unit": "t"}]}
+        r["prohibited_transitions"] = [ban]
+    return rows
+
+
+def same_package(a: Path, b: Path) -> bool:
+    ma, mb = (a / "manifest.json").read_bytes(), (b / "manifest.json").read_bytes()
+    if ma != mb:
+        return False
+    for t in json.loads(ma)["tiles"]:
+        if (a / t["file"]).read_bytes() != (b / t["file"]).read_bytes():
+            return False
+    return True
+
+
+def oracle_and_stream(tmp_path, rows, name, **kw):
+    pqt = write_parquet(rows, tmp_path / f"{name}.parquet")
+    a, b = tmp_path / f"{name}-old", tmp_path / f"{name}-new"
+    build_tiles_from_parquet(pqt, a, params=Params(), data_version="t", log=Q, **kw)
+    m = build_tiles_streaming(pqt, b, params=Params(), data_version="t", log=Q, workers=1, tuning=TINY, **kw)
+    return pqt, a, b, m
+
+
+# --------------------------------------------------------------------------------------------- oracle parity
+@pytest.mark.parametrize("kw", [dict(boundaries=CUT), dict(tile_target_edges=3), dict(tile_target_edges=10)])
+def test_fixture_is_byte_identical_to_the_in_memory_builder(tmp_path, kw):
+    _, a, b, m = oracle_and_stream(tmp_path, fixture_rows(), "fx", **kw)
+    assert same_package(a, b)
+    assert m["build_stats"]["batches"] >= 2 and m["build_stats"]["groups"] >= 1
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_random_corpus_is_byte_identical_and_passes_build_parity(tmp_path, seed):
+    rows = rich_rows(random.Random(seed))
+    pqt, a, b, m = oracle_and_stream(tmp_path, rows, f"rich{seed}", tile_target_edges=12)
+    assert m["totals"]["tiles"] >= 4 and m["totals"]["ghost_arcs"] > 0 and m["totals"]["bans"] > 0
+    assert same_package(a, b)
+    g = build_graph(pqt, log=Q)
+    rep = check_build_parity(TileStore(b, verify="full"), g, Params())
+    assert parity_ok(rep), rep
+
+
+def test_grid_with_bans_is_byte_identical(tmp_path):
+    rows, _ = grid_rows(random.Random(11))
+    _, a, b, _ = oracle_and_stream(tmp_path, rows, "grid", tile_target_edges=25)
+    assert same_package(a, b)
+
+
+def test_result_does_not_depend_on_sizes_or_worker_count(tmp_path):
+    rows = rich_rows(random.Random(5))
+    pqt = write_parquet(rows, tmp_path / "s.parquet")
+    outs = []
+    for i, (workers, tuning) in enumerate([(1, None), (1, TINY), (2, {"batch_rows": 11, "H": 3, "C": 2,
+                                                                       "group_edges": 20, "chunk": 7})]):
+        out = tmp_path / f"p{i}"
+        build_tiles_streaming(pqt, out, params=Params(), tile_target_edges=10, workers=workers, tuning=tuning, log=Q)
+        outs.append(out)
+    assert same_package(outs[0], outs[1]) and same_package(outs[0], outs[2])
+    assert not (tmp_path / "p0.work").exists()          # the work directory is removed
+
+
+def test_input_split_over_several_files_equals_one_file(tmp_path):
+    rows = rich_rows(random.Random(6))
+    one = write_parquet(rows, tmp_path / "one.parquet")
+    d = tmp_path / "parts"
+    d.mkdir()
+    write_parquet(rows[:30], d / "a.parquet")
+    write_parquet(rows[30:], d / "b.parquet")
+    build_tiles_streaming(one, tmp_path / "p1", params=Params(), tile_target_edges=10, workers=1, log=Q)
+    build_tiles_streaming(d, tmp_path / "p2", params=Params(), tile_target_edges=10, workers=1, log=Q)
+    assert same_package(tmp_path / "p1", tmp_path / "p2")
+
+
+def test_split_line_is_bit_identical_to_the_oracle():
+    rng = np.random.default_rng(3)
+    for _ in range(300):
+        n = int(rng.integers(2, 9))
+        coords = np.c_[rng.uniform(-84.5, -84.3, n), rng.uniform(33.6, 33.9, n)]
+        if rng.random() < 0.2:
+            coords[1] = coords[0]                          # a zero-length step
+        seglen = G.haversine(coords[:-1, 1], coords[:-1, 0], coords[1:, 1], coords[1:, 0])
+        cum = np.concatenate([[0.0], np.cumsum(seglen)])
+        k = int(rng.integers(0, 4))
+        fracs = sorted([0.0, 1.0] + rng.random(k).tolist() + ([float(cum[1] / cum[-1])] if cum[-1] > 0 else []))
+        a, b = G._split_line(coords, cum, fracs), _split_line(coords, cum, fracs)
+        assert len(a) == len(b)
+        for x, y in zip(a, b):
+            assert x.dtype == y.dtype and x.shape == y.shape and x.tobytes() == y.tobytes()
+
+
+# --------------------------------------------------------------------------------------------- row order
+def test_canonical_order_is_byte_identical_under_shuffles(tmp_path):
+    rows = rich_rows(random.Random(8))
+    base = tmp_path / "c0"
+    build_tiles_streaming(write_parquet(rows, tmp_path / "s0.parquet"), base, params=Params(), order="canonical",
+                          tile_target_edges=10, workers=1, tuning=TINY, log=Q)
+    for s in (1, 2):
+        sh = rows[:]
+        random.Random(s).shuffle(sh)
+        out = tmp_path / f"c{s}"
+        build_tiles_streaming(write_parquet(sh, tmp_path / f"s{s}.parquet"), out, params=Params(),
+                              order="canonical", tile_target_edges=10, workers=1, log=Q)
+        assert same_package(base, out)
+    m = json.loads((base / "manifest.json").read_text())
+    assert m["builder"]["order"] == "canonical"
+
+
+def test_file_order_follows_the_oracle_on_shuffled_rows(tmp_path):
+    rows = rich_rows(random.Random(9))
+    random.Random(4).shuffle(rows)
+    _, a, b, _ = oracle_and_stream(tmp_path, rows, "shuf", tile_target_edges=10)
+    assert same_package(a, b)
+
+
+# --------------------------------------------------------------------------------------------- national@1
+def _traffic_by_key(pkg: Path) -> dict:
+    out = {}
+    st = TileStore(pkg, verify="full")
+    for t in range(st.n_tiles):
+        _, c = decode_tile(st.read_bytes(t))
+        for i, k in enumerate(c["edge_key"].tolist()):
+            out[k] = (float(c["urban"][i]), float(c["inbound"][i]), float(c["dist_core_km"][i]))
+    return out
+
+
+def test_anchored_traffic_reproduces_a_metro_inside_a_larger_package(tmp_path):
+    """Design P8: metro A's stored traffic columns are unchanged when a second, denser metro B is in the
+    same package (the global normaliser would rescale A by B's density and move the core)."""
+    rng = random.Random(12)
+    a_rows = rich_rows(rng, n=60, lon0=-0.02, lat0=33.0, prefix="a", conn_prefix="ca")
+    b_rows = rich_rows(rng, n=120, lon0=-1.0, lat0=35.0, prefix="b", conn_prefix="cb")
+    for r in b_rows:
+        r["class"] = "primary" if r["class"] not in G.CLASS_CODE else r["class"]
+    alone = tmp_path / "alone"
+    build_tiles_streaming(write_parquet(a_rows, tmp_path / "a.parquet"), alone, params=Params(),
+                          order="canonical", tile_target_edges=15, workers=1, log=Q)
+    mixed_rows = a_rows + b_rows
+    random.Random(1).shuffle(mixed_rows)
+    both = tmp_path / "both"
+    anchor = ("metro-a", (-0.03, 32.99, 0.03, 33.03))
+    m = build_tiles_streaming(write_parquet(mixed_rows, tmp_path / "ab.parquet"), both, params=Params(),
+                              national=True, anchors=[anchor], tile_target_edges=15, workers=1, tuning=TINY, log=Q)
+    ta, tb = _traffic_by_key(alone), _traffic_by_key(both)
+    assert ta and set(ta) < set(tb)
+    assert all(tb[k] == v for k, v in ta.items())                      # bit-identical columns for A's edges
+    outside = [v for k, v in tb.items() if k not in ta]
+    assert outside and all(v == (0.0, 0.0, 0.0) for v in outside)        # no traffic model outside anchors
+    assert m["builder"]["preset"] == "national@1" and m["traffic_domains"][0]["name"] == "metro-a"
+    assert all("proj_lat0" in t for t in m["tiles"])
+    # the global normaliser would not have reproduced A (that is why the national preset exists)
+    glob = tmp_path / "glob"
+    build_tiles_streaming(tmp_path / "ab.parquet", glob, params=Params(), order="canonical", tile_target_edges=15,
+                          workers=1, log=Q)
+    tg = _traffic_by_key(glob)
+    assert any(tg[k] != v for k, v in ta.items())
+
+
+def test_bad_options_are_refused(tmp_path):
+    pqt = write_parquet(fixture_rows(), tmp_path / "s.parquet")
+    with pytest.raises(ValueError):
+        build_tiles_streaming(pqt, tmp_path / "x", order="random", log=Q)
+    with pytest.raises(ValueError):
+        build_tiles_streaming(pqt, tmp_path / "x", traffic="anchored", log=Q)
+
+
+# --------------------------------------------------------------------------------------------- CLI
+def test_cli_build_streaming_then_verify(tmp_path, capsys):
+    pqt = write_parquet(fixture_rows(), tmp_path / "s.parquet")
+    old, new = tmp_path / "old", tmp_path / "new"
+    assert tiles_main(["build", str(pqt), str(old), "--tile-edges", "10"]) == 0
+    assert tiles_main(["build-streaming", str(pqt), str(new), "--tile-edges", "10", "--workers", "1",
+                       "--memory-mb", "256"]) == 0
+    assert tiles_main(["verify", str(new)]) == 0
+    assert "ok:" in capsys.readouterr().out
+    assert same_package(old, new)
+    nat = tmp_path / "nat"
+    assert tiles_main(["build-streaming", str(pqt), str(nat), "--tile-edges", "10", "--workers", "1", "--national",
+                       "--anchor", "fx=-1,32,1,34"]) == 0
+    assert json.loads((nat / "manifest.json").read_text())["builder"]["preset"] == "national@1"
