@@ -1,0 +1,60 @@
+# National traffic anchors for the Lower-48 package (#56 step 9, design R4). One anchor per line:
+# NAME=west,south,east,north. Read by `python -m opennav.tiles build-streaming --anchors-file`.
+#
+# About the 50 largest US metropolitan statistical areas by population (Census Bureau estimates, ranks
+# 2020-2023; ranks near the cut-off are approximate, and Honolulu, outside the Lower 48, is left out). Each box
+# is hand-chosen around the principal city's centre, not the CBSA polygon: 1.0 deg square for the five largest,
+# 0.8 deg for ranks 7-16, 0.55 deg (the multi-state run's size) for the rest. Atlanta keeps its region box and
+# Birmingham, Charlotte, Nashville and Raleigh keep their multi-state boxes (docs/multistate-results.md), so
+# their columns are comparable. Order is by rank: where boxes overlap, the earlier anchor wins (lowest bit).
+# Each anchor replays the Atlanta-calibrated model's structure; none is a calibration of that metro.
+new-york=-74.45,40.25,-73.45,41.25
+los-angeles=-118.75,33.55,-117.75,34.55
+chicago=-88.35,41.35,-87.35,42.35
+dallas-fort-worth=-97.55,32.30,-96.55,33.30
+houston=-95.90,29.28,-94.90,30.28
+atlanta=-84.75,33.50,-84.20,34.05
+washington=-77.50,38.50,-76.70,39.30
+philadelphia=-75.60,39.58,-74.80,40.38
+miami=-80.65,25.75,-79.85,26.55
+phoenix=-112.45,33.05,-111.65,33.85
+boston=-71.55,41.96,-70.75,42.76
+riverside=-117.70,33.60,-116.90,34.40
+san-francisco=-122.65,37.35,-121.85,38.15
+detroit=-83.60,42.02,-82.80,42.82
+seattle=-122.65,47.10,-121.85,47.90
+minneapolis=-93.65,44.57,-92.85,45.37
+tampa=-82.825,27.675,-82.275,28.225
+san-diego=-117.375,32.525,-116.825,33.075
+denver=-105.225,39.445,-104.675,39.995
+baltimore=-76.895,39.025,-76.345,39.575
+orlando=-81.625,28.245,-81.075,28.795
+charlotte=-81.15,34.95,-80.55,35.50
+st-louis=-90.575,38.355,-90.025,38.905
+san-antonio=-98.775,29.175,-98.225,29.725
+austin=-98.025,30.025,-97.475,30.575
+portland=-122.925,45.245,-122.375,45.795
+sacramento=-121.675,38.325,-121.125,38.875
+pittsburgh=-80.275,40.165,-79.725,40.715
+las-vegas=-115.425,35.875,-114.875,36.425
+cincinnati=-84.775,38.875,-84.225,39.425
+kansas-city=-94.855,38.775,-94.305,39.325
+columbus=-83.255,39.705,-82.705,40.255
+cleveland=-81.975,41.175,-81.425,41.725
+indianapolis=-86.425,39.515,-85.875,40.065
+nashville=-87.10,35.90,-86.45,36.45
+san-jose=-122.175,37.055,-121.625,37.605
+virginia-beach=-76.525,36.575,-75.975,37.125
+jacksonville=-81.925,30.025,-81.375,30.575
+providence=-71.695,41.525,-71.145,42.075
+raleigh=-78.95,35.55,-78.35,36.10
+milwaukee=-88.275,42.765,-87.725,43.315
+oklahoma-city=-97.795,35.195,-97.245,35.745
+louisville=-85.975,37.945,-85.425,38.495
+memphis=-90.225,34.845,-89.675,35.395
+richmond=-77.725,37.275,-77.175,37.825
+salt-lake-city=-112.175,40.425,-111.625,40.975
+birmingham=-87.10,33.25,-86.50,33.80
+fresno=-120.055,36.475,-119.505,37.025
+grand-rapids=-85.935,42.685,-85.385,43.235
+hartford=-72.955,41.485,-72.405,42.035

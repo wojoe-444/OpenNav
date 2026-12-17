@@ -20,6 +20,23 @@ def _anchor(s: str):
     return name, (w, so, e, n)
 
 
+def read_anchors(path) -> list:
+    """Anchors from a text file: one NAME=west,south,east,north per line; blank lines and # comments skipped."""
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for ln, line in enumerate(f, 1):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            try:
+                out.append(_anchor(line))
+            except argparse.ArgumentTypeError as e:
+                raise SystemExit(f"{path}:{ln}: {e}") from None
+    if len({n for n, _b in out}) != len(out):
+        raise SystemExit(f"{path}: duplicate anchor names")
+    return out
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv[:1] == ["measure"]:
@@ -45,6 +62,8 @@ def main(argv=None) -> int:
     s.add_argument("--order", choices=["canonical", "file"], default="canonical")
     s.add_argument("--traffic", choices=["global", "anchored"], default="global")
     s.add_argument("--anchor", type=_anchor, action="append", default=None, metavar="NAME=W,S,E,N")
+    s.add_argument("--anchors-file", default=None, metavar="PATH",
+                   help="more anchors, one NAME=W,S,E,N per line (# comments); added after any --anchor")
     s.add_argument("--national", action="store_true",
                    help="preset national@1: canonical order, anchored traffic (default anchors: opennav regions), "
                         "per-tile projection latitude")
@@ -60,6 +79,8 @@ def main(argv=None) -> int:
             print(f"built {m['totals']['tiles']} tiles, data_version {m['data_version']}")
         elif a.cmd == "build-streaming":
             from .stream import build_tiles_streaming
+            if a.anchors_file:
+                a.anchor = (a.anchor or []) + read_anchors(a.anchors_file)
             m = build_tiles_streaming(a.parquet, a.out, tile_target_edges=a.tile_edges, workers=a.workers,
                                       memory_mb=a.memory_mb, work_dir=a.work_dir, order=a.order, traffic=a.traffic,
                                       anchors=a.anchor, national=a.national, data_version=a.data_version,

@@ -45,7 +45,8 @@ build_tiles_streaming("segments.parquet", "pkg/", tile_target_edges=15000, worke
 ```
 python -m opennav.tiles build-streaming SEGMENTS.parquet|DIR OUT [--tile-edges N] [--workers N] [--memory-mb MB]
                                         [--work-dir DIR] [--order canonical|file] [--traffic global|anchored]
-                                        [--anchor NAME=W,S,E,N ...] [--national] [--data-version V] [--keep-work]
+                                        [--anchor NAME=W,S,E,N ...] [--anchors-file PATH] [--national]
+                                        [--data-version V] [--keep-work]
                                         [--profile car@1|hgv@1]
 ```
 
@@ -91,7 +92,8 @@ is not the default:
   x-edges are the pieces hgv@1 denies and car@1 allows. The manifest records `profile` and
   `profile_content_hash`; route it with `TileRouter(store, profile="hgv@1")` (or `NativeTileRouter`), which
   refuses any other profile or definition. One package per profile: no union tile package.
-* `--traffic anchored` with `--anchor NAME=W,S,E,N` (repeatable) replays the oracle's `urban()`/`core` per anchor
+* `--traffic anchored` with `--anchor NAME=W,S,E,N` (repeatable; `--anchors-file PATH` adds one per line, `#`
+  comments allowed, after any `--anchor`; at most 62 anchors in all) replays the oracle's `urban()`/`core` per anchor
   metro (design R4/P8). An anchor's input is the rows whose `bbox` meets the anchor box (computed from the geometry
   when the parquet has no `bbox` column), i.e. the rows `opennav data fetch` keeps for that region. Its median
   latitude, grid, density sums, normaliser and core are computed on those rows only. An edge takes the columns
