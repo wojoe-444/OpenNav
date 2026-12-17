@@ -133,6 +133,10 @@ class HTTPRangeFile(io.RawIOBase):
         self.pos = end
         return data
 
+    def drop_cache(self) -> None:
+        """Forget cached blocks, e.g. after a row group has been decoded; later reads fetch them again."""
+        self._cache.clear()
+
     def readinto(self, b) -> int:
         data = self.read(len(b))
         b[: len(data)] = data

@@ -7,6 +7,9 @@ intersect the area we need, and save the road segments to a local cache
 """
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -47,28 +50,46 @@ def _intersects(st, bbox) -> bool:
     return not (st["xmin"][0] > e or st["xmax"][1] < w or st["ymin"][0] > n or st["ymax"][1] < s)
 
 
-def _scan_file(key: str, size: int, bbox, columns):
+def _filter(t: pa.Table, bbox) -> pa.Table:
+    w, s, e, n = bbox
+    b = t.column("bbox")
+    mask = pc.and_(
+        pc.and_(pc.less_equal(pc.struct_field(b, "xmin"), e), pc.greater_equal(pc.struct_field(b, "xmax"), w)),
+        pc.and_(pc.less_equal(pc.struct_field(b, "ymin"), n), pc.greater_equal(pc.struct_field(b, "ymax"), s)),
+    )
+    t = t.filter(mask)
+    if "subtype" in t.column_names:
+        t = t.filter(pc.equal(t.column("subtype"), "road"))
+    return t
+
+
+def _scan_file(key: str, size: int, bbox, columns, part: Path):
+    """Write the rows of one Overture file that fall in bbox to `part`, one row group at a time.
+
+    Returns (rows written, bytes downloaded). Only one row group is in memory at once, so a large area
+    costs disk, not RAM. No part file is left when nothing matches."""
     f = HTTPRangeFile(f"{BUCKET}/{key}", size)
     pf = pq.ParquetFile(f)
     md = pf.metadata
     keep = [i for i in range(md.num_row_groups) if _intersects(_rg_stats(md, i), bbox)]
-    if not keep:
-        return None, f.bytes_fetched
-    tables = []
-    w, s, e, n = bbox
-    for rg in keep:
-        t = pf.read_row_group(rg, columns=columns)
-        b = t.column("bbox")
-        mask = pc.and_(
-            pc.and_(pc.less_equal(pc.struct_field(b, "xmin"), e), pc.greater_equal(pc.struct_field(b, "xmax"), w)),
-            pc.and_(pc.less_equal(pc.struct_field(b, "ymin"), n), pc.greater_equal(pc.struct_field(b, "ymax"), s)),
-        )
-        t = t.filter(mask)
-        if "subtype" in t.column_names:
-            t = t.filter(pc.equal(t.column("subtype"), "road"))
-        if t.num_rows:
-            tables.append(t)
-    return (pa.concat_tables(tables) if tables else None), f.bytes_fetched
+    writer, rows = None, 0
+    try:
+        for rg in keep:
+            t = _filter(pf.read_row_group(rg, columns=columns), bbox)
+            f.drop_cache()  # one row group's blocks at a time, not the whole file's
+            if not t.num_rows:
+                continue
+            if writer is None:
+                writer = pq.ParquetWriter(part, t.schema, compression="zstd")
+            writer.write_table(t)
+            rows += t.num_rows
+    finally:
+        if writer is not None:
+            writer.close()
+    return rows, f.bytes_fetched
+
+
+ROW_GROUP_ROWS = 1 << 17   # rows per row group in the saved file
 
 
 ADDRESS_COLUMNS = ["id", "number", "street", "unit", "postcode", "postal_city", "address_levels", "country",
@@ -88,21 +109,50 @@ def fetch_addresses(bbox: tuple[float, float, float, float], out: Path, release:
 
 
 def fetch(theme: str, type_: str, columns: list[str], bbox, out: Path, release: str | None = None,
-          log=print) -> Path:
+          log=print, workers: int = 16) -> Path:
+    """Stream the rows of one Overture theme/type in bbox into `out` (zstd Parquet).
+
+    Each source file is filtered into its own temporary part next to `out`, one row group at a time; the
+    parts are then copied, in source-file order, into one file that is renamed into place. Memory stays
+    bounded by `workers` row groups, whatever the area, and an interrupted run leaves no `out` behind."""
     release = release or latest_release()
     objs = list_objects(BUCKET, f"release/{release}/theme={theme}/type={type_}/")
     log(f"Overture {release}: scanning {len(objs)} {type_} files for bbox {bbox}")
-    tables, fetched = [], 0
-    with ThreadPoolExecutor(max_workers=16) as ex:
-        for t, nbytes in ex.map(lambda o: _scan_file(o[0], o[1], bbox, columns), objs):
-            fetched += nbytes
-            if t is not None:
-                tables.append(t)
-    table = pa.concat_tables(tables, promote_options="permissive")
-    table = table.replace_schema_metadata({**(table.schema.metadata or {}),
-                                           b"opennav_release": release.encode(),
-                                           b"opennav_bbox": ",".join(map(str, bbox)).encode()})
+    out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(table, out, compression="zstd")
-    log(f"saved {table.num_rows} {type_} rows to {out} ({fetched / 1e6:.0f} MB downloaded)")
+    tmp = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
+    try:
+        parts = [tmp / f"part-{i:05d}.parquet" for i in range(len(objs))]
+        fetched = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for _rows, nbytes in ex.map(lambda a: _scan_file(a[0][0], a[0][1], bbox, columns, a[1]),
+                                        zip(objs, parts)):
+                fetched += nbytes
+        parts = [p for p in parts if p.exists()]
+        if not parts:
+            raise ValueError(f"Overture {release} has no {type_} rows in bbox {bbox}")
+        schema = pa.unify_schemas([pq.read_schema(p) for p in parts], promote_options="permissive")
+        schema = schema.with_metadata({**(schema.metadata or {}),
+                                       b"opennav_release": release.encode(),
+                                       b"opennav_bbox": ",".join(map(str, bbox)).encode()})
+        staged, rows, buf = tmp / "out.parquet", 0, []
+        with pq.ParquetWriter(staged, schema, compression="zstd") as w:
+            def flush():
+                if buf:
+                    w.write_table(pa.concat_tables(buf))
+                    buf.clear()
+            for p in parts:
+                with pq.ParquetFile(p) as pf:
+                    for i in range(pf.metadata.num_row_groups):
+                        t = pf.read_row_group(i).cast(schema)
+                        buf.append(t)
+                        rows += t.num_rows
+                        if sum(b.num_rows for b in buf) >= ROW_GROUP_ROWS:
+                            flush()
+                p.unlink()
+            flush()
+        os.replace(staged, out)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    log(f"saved {rows} {type_} rows to {out} ({fetched / 1e6:.0f} MB downloaded)")
     return out

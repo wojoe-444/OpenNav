@@ -215,6 +215,11 @@ Building uses the unchanged #57 builder, so routing accuracy on a custom region 
 - **Clipping by bounding box:** a road that touches the box comes in whole. Its connectors to segments that
   were not kept are dropped, so roads can end abruptly at the edge. Leave a margin around the trips you care
   about (the Atlanta region uses about 15 km).
+- **Acquisition streams to disk:** `opennav.data.overture.fetch` filters one row group per worker and writes
+  per-file parts, then merges them into one file and renames it into place. Its memory does not grow with the
+  area. A 96 square-degree box (GA, AL, SC, TN and NC, release 2026-11-18.0, `--max-area 100`) gave 8,576,119
+  segments: 1.63 GB written and 2.99 GB downloaded, in 4 min 11 s. One sample taken during the run showed a
+  0.7 GB working set; peak memory was not measured.
 - **Memory:** the build still loads the clipped segments into the monolithic `RoadGraph` before tiling, as
   #57 does. The area cap is the guard. A national build needs the streaming builder from the design and is out
   of scope here.
