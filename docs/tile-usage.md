@@ -252,7 +252,8 @@ oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the
   runs (work-plan steps 8 and 9) are not done, and the national figures above are estimates.
 * The streaming builder keeps the oracle's semantics, including its quirks: `vehicle`-conditioned bans
   apply to cars, `during` and multi-hop bans are dropped, and u-turns use the car out-degree. It calls
-  `engine.graph.car_access`, so it follows whatever evaluator `build_graph` uses.
+  `engine.access` (`car@1` for edges and bans, `hgv@1` for x-edges), exactly as `build_graph` and
+  `scan_vehicle_rules` do. It still writes car tiles only. A tile-level hgv package (P7 on tiles) is not done.
 
 ## Measured on local Atlanta data (one run, Windows dev host, not a gate)
 

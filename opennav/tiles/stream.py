@@ -52,12 +52,12 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 
+from ..engine import access as A
 from ..engine import graph as G
 from ..engine.profile import Params
 from .build import KNOWN_BEHAVIOURS, LIMITATIONS, MANIFEST, TRAFFIC_GEO_FIELDS, manifest_hash
 from .format import SCHEMA_VERSION, decode_tile, encode_tile
 from .keys import NONE32, edge_key, h64, morton, node_key_from_end, piece_key, sha256_bytes
-from .vehicle import _rule_record, heavy_access
 
 BUILDER = "stream@1"
 NATIONAL = "national@1"
@@ -376,7 +376,8 @@ def _map_batch(job) -> dict:
         acc = cb_["access_restrictions"][i]
         speed = cb_["speed_limits"][i]
         road_flags = cb_["road_flags"][i]
-        vrules = [x for x in (acc or []) if (x.get("when") or {}).get("vehicle")]
+        crules = A.compile_rules(acc)                           # engine.access, as build_graph and vehicle.py
+        vrules = tuple(x for x in crules if x.vehicle is not None)
         ek_pre, pk_pre = f"e\x1f{sid}\x1f", f"p\x1f{sid}\x1f"
         sid_b = sid.encode()
         for pi, piece in enumerate(pieces):
@@ -398,14 +399,15 @@ def _map_batch(job) -> dict:
             ok_dir = []
             for direction, (u_id, v_id), g in (("forward", (a, b), piece), ("backward", (b, a), piece[::-1])):
                 fwd = direction == "forward"
-                ok, aflags = G.car_access(acc, mid, direction)
+                app = A.applicable(crules, mid, direction) if crules else ()
+                ok, aflags = A.evaluate(A.CAR1, app)
                 if not ok:
                     ok_dir.append(False)
-                    if heavy_access(acc or [], mid, direction):
+                    if A.evaluate(A.HGV1, app)[0]:
                         x_edges.append({
                             "seg": sid, "piece": pi, "forward": fwd, "length_m": plen, "cls": cls,
                             "src": (float(g[0, 1]), float(g[0, 0])), "dst": (float(g[-1, 1]), float(g[-1, 0])),
-                            "rules": [_rule_record(x) for x in vrules]})
+                            "rules": [x.record() for x in vrules]})
                     continue
                 ok_dir.append(True)
                 E["eord"].append((row << ROW_SHIFT) | (pi << 1) | (0 if fwd else 1))
@@ -420,8 +422,7 @@ def _map_batch(job) -> dict:
                 E["spd"].append(G._speed_limit_kph(speed, mid, direction))
                 E["am"].append(am)
                 geoms.append(np.ascontiguousarray(g[:, ::-1]))
-                recs = [_rule_record(x) for x in vrules
-                        if G._applies(x.get("between"), mid) and G._heading_ok(x.get("when"), direction)]
+                recs = [x.record() for x in app if x.vehicle is not None]
                 if recs:
                     n_rule_edges += 1
                     s = json.dumps(recs, sort_keys=True, separators=(",", ":"))
@@ -449,18 +450,14 @@ def _map_batch(job) -> dict:
                 N["seg"].append(sid_b)
                 N["am"].append(am)
         for pt in bans_r or []:
-            seq = pt.get("sequence") or []
-            when = pt.get("when") or {}
-            if len(seq) != 1 or when.get("during"):
+            bn = A.compile_ban(pt)
+            if not A.ban_applies(A.CAR1, bn):
                 continue
-            if G._car_mode(pt.get("when")) is False:
-                continue
-            hop = seq[0]
-            cid, to = hop.get("connector_id"), hop.get("segment_id")
+            cid, to = bn.hops[0]
             if cid is None or to is None:
                 continue
             ca, cb = ch(cid)
-            hd, fh = when.get("heading"), pt.get("final_heading")
+            hd, fh = bn.heading, bn.final_heading
             B["ca"].append(ca)
             B["cb"].append(cb)
             B["from_s"].append(segh)
