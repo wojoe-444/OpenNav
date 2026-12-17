@@ -175,7 +175,7 @@ for c in memory cpu cpuset; do echo +$c > $D/cgroup.subtree_control; done
 echo $$ | sudo tee $D/launcher/cgroup.procs
 echo 128 | sudo tee /sys/block/sdd/queue/read_ahead_kb
 G9=(--meter cgroup --cgroup-parent $D --engine native-tiles --package $N/package --pages $N/pages
-    --trips $N/trips-100k.csv --workers 2 --memory-max 1000000000 --target-peak 1000000000 --timeout 3600
+    --trips $N/trips-100k.csv --workers 2 --memory-max 1000000000 --target-peak 1000000000 --timeout 7200
     --disk-label "NVMe SSD (MSI M461) via WSL2 VHDX")
 # cold: guest cache dropped (confirm the host is not caching, see above)
 sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
@@ -187,7 +187,8 @@ python -m opennav tiles measure "${G9[@]}" --output $N/g9-warm.csv --report $N/g
 sha256sum $N/g9-*.csv
 ```
 
-The 100,000-trip corpus (scattered / regional / long-distance mix) and the `--chunk` and `--cache-bytes` values come
+`--timeout` kills the workload (default 3,660 s), so it is set above the 3,600 s gate: a slow run still finishes
+and reports its time, and the gate is judged from the reported wall time. The 100,000-trip corpus (scattered / regional / long-distance mix) and the `--chunk` and `--cache-bytes` values come
 from the national work, not from here. Before starting, stop other load on the Windows side: the G9 wall-time limit
 (≤ 3,600 s) is meaningless on a contended disk, and the VM's 24 GB is not actually available while the host has
 under 1 GB of commit free.
