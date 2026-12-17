@@ -168,7 +168,7 @@ A long trip spends about 48 ms in core sweeps, about 30 ms settling the bound gr
 
 | G7a clause | Gate | Measured | Result |
 |---|---|---|---|
-| mean CPU per trip (2,400 trips, failures included) | <= 50 ms | **71.1 ms** (61 excluding the ~10 ms of snapping) | **FAIL** |
+| mean CPU per trip (2,400 trips, failures included) | <= 50 ms | **71.1 ms** (61 excluding the ~10 ms of snapping) | **FAIL** (passes narrowly after section 10: 46.4-49.2 ms) |
 | p99 latency | <= 500 ms | **288 ms** | pass |
 | cold start (process start to router ready) | <= 30 s | **2.5 s**; first query 22 ms | pass |
 | time-key quantisation, ETA deviation at p99 | <= 0.5 % | **0 by construction**: the kernel serves every minute exactly (exact affine transit cores) | pass (no quantisation) |
@@ -304,7 +304,122 @@ python -m opennav.measure --engine native-tiles --package D:\opennav\us-pkg --pa
   bounds in place with `bounds` instead.
 - **Time for #52:** at the measured 71 CPU-ms/trip, 100,000 trips take 7,100 CPU-s, which is 3,550 s on 2 workers
   with no slack against the 3,600 s limit. Long national trips cost more, so **G9 is expected to fail on time
-  unless the kernel gets faster** (section 4).
+  unless the kernel gets faster** (section 4). After section 10 the multi-state mean is about 48 ms, but the
+  *estimated* national mean is still 75-110 ms (3,750-5,500 s on 2 vCPUs): G9 is still expected to fail on time.
 - **Memory:** G9 needs a Linux cgroup host (R9). Windows runs are proxies only.
 - **Anchors:** the national anchor list (metro boxes or CBSA) is still open (R4). Traffic outside the anchors is
   free flow.
+
+## 10. G7a mean CPU: follow-up (#56)
+
+The same package, sidecar, 2,400 trips and 200 MB page budget as section 4, with the kernel changes listed
+below. **Routes are unchanged:** every run below was compared with the v3 reference run
+(`benchmarks.multistate compare`). On all 2,395 routable trips the path, cost, distance and duration were
+identical (`path_diff 0`, `numeric_diff 0`, ETA deviation max 0), and the same 5 trips were `no_route`. A
+harness compared path hash, cost, distance, duration and status bit for bit on the first 300-600 trips after
+every change, and also on 300 trips with the Python unpacking fallback forced.
+
+The sidecar's `index.json` was given #115's shortcut validity key, which this reader requires. Nothing else was
+rebuilt. The old index already bound the same package manifest and parameters, and `engine/profile.py` has not
+changed since. The bytes read per trip are unchanged (6,244,277.65).
+
+**Host load.** The host was shared with other agents (a tile-gates run, a Rust/Lean build, a browser,
+Defender). It was not idle at any point. The system-wide CPU load during each run is listed; it includes this
+benchmark's own share (about 12.5 %). CPU is `process_time` per trip; latency is wall time.
+
+| Run (this PR's final code) | Host busy | Mean CPU ms/trip | p50 / p99 CPU | p50 / p99 latency ms | Cold start | First query |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 85 % | **49.2** | 31 / 203 | 40 / 224 | 2.82 s | 22 ms |
+| 2 | 84 % | **46.4** | 31 / 188 | 34 / 209 | 2.73 s | 20 ms |
+| 3 | 82 % | **47.2** | 31 / 188 | 34 / 207 | 2.50 s | 24 ms |
+
+An earlier set of three runs, before change 5 below, ran on a 94-99 % busy host. It gave 48.6, 50.1 and
+50.8 ms (p99 latency 418, 245 and 399 ms; cold start 5.5, 4.8 and 2.9 s). Those runs show how much contention
+alone moves the numbers: the final change saves under 1 ms (see the profile).
+
+By class, mean CPU ms/trip over the three final runs: local **23.3**, regional **34.2**, long **91.7**. In
+section 4 (v3) these were 28.9, 55.7 and 138.3.
+
+| G7a clause | Gate | Before (v3, section 4) | After (3 runs) | Result |
+|---|---|---:|---:|---|
+| mean CPU per trip (2,400 trips, failures included) | <= 50 ms | 71.1 ms | **49.2 / 46.4 / 47.2 ms** | **pass, narrowly** (0.8-3.6 ms margin, busy host) |
+| p99 latency | <= 500 ms | 288 ms | **224 / 209 / 207 ms** | pass |
+| cold start (process start to router ready) | <= 30 s | 2.5 s | **2.8 / 2.7 / 2.5 s** | pass |
+| time-key quantisation, ETA deviation at p99 | <= 0.5 % | 0 | **0** (identical ETAs to v3, which serves every minute exactly) | pass |
+
+**Profile after** (2,400 trips, thread CPU time per phase, exclusive of nested phases; 49.9 ms/trip including
+about 1-2 ms of profiling overhead):
+
+| Phase | CPU ms/trip | Before (v3, wall ms/trip, busier host) |
+|---|---:|---:|
+| snapping, 2 points | 8.8 | 10.6 |
+| Rust search: core sweeps (`run_cores`, `step_core`) | 8.6 | 21.4 |
+| Rust search: bound settling before the first tile pick (`report`) and start tile (`add_start`) | 8.9 | 15.7 |
+| Rust search: goal tile, reweighting, setup | 4.0 | 2.1 + reweighting |
+| chunk I/O: read, layout, admission and LRU | 11.2 | about 8 + 3.5 decode |
+| SHA-256 of every chunk read | 4.0 | 5.7 |
+| path unpacking | 3.0 | 6.6 |
+| other Python glue | 1.6 | |
+
+Bound graph work, from the kernel's counters: groups settled per trip fell from 30.8k to 13.3k on average. Local
+trips settle 294 groups (5.9k before), regional 4.3k (27k before) and long 39-42k (63k before).
+
+### What changed (all exact: the tile pop order and every label are unchanged)
+
+1. **Lazy bound keys** (`transit.rs`). Before a route is known, an arrival takes a provisional bound: the floor
+   of the bound heap, which is a valid lower bound. `next()` makes a tile's key exact (settling the bound graph
+   only as far as that key) before the tile can be chosen, then puts it back. So a tile is never chosen on a
+   provisional key. Once a route is known, groups are settled only until each prune decision is decided. The
+   exit bound of a start tile or core sweep is computed only once a route is known. All keys pending on one
+   tile are resolved in one pass.
+2. **Indexed 4-ary heap** with decrease-key (`heap.rs`) for the bound graph and the endpoint-tile Dijkstras.
+   It pops in the same (cost, id) order as the old lazily deleted binary heap (tested against it).
+3. **Batched core sweeps.** `opennav_tiles_v2_run_cores_v1` sweeps consecutive tiles whose cores are resident
+   (a `core_table` of addresses kept in step with the LRU) without returning to Python. LRU recency is updated
+   exactly as one `load_core` hit per sweep.
+4. **Native run unpacking.** `opennav_tiles_unpack_run_v1` unpacks a run of consecutive shortcut steps in one
+   tile in one call, with the same per-edge time formula (`clip(1 + u (alpha + krad beta), 0.8, 4) x free`).
+   Same-tile full-page steps are vectorised per run.
+5. **Chunk decoding.** Transit chunks hand column addresses to Rust straight from the checked header layout
+   (`tile_layout`), without building numpy arrays. Arrays are built only for the Python fallback. Checks are
+   unchanged: SHA-256 of every read, the header's bounds, dtype, shape and alignment. `decode_tile` caches
+   dtypes and skips reshaping 1-D columns.
+6. **Core LRU fast path** in `_QueryCache.load_core`.
+
+### G8 after this change
+
+The bytes per trip are unchanged, so the bytes reading of G8 is unchanged. The sustained reading is not.
+
+- **Disk rate, re-measured:** at 160 KiB on `snap.bin`, three runs of 2,000 reads (seeds 52-54) gave 407, 424
+  and 417 MB/s. Section 6 measured 374.
+- **Bytes reading** (100,000 trips x 6.24 MB in 3,600 s): needs **173 MB/s**. That is 0.5 x disk rate allowed
+  187 MB/s (section 6 disk rate) or 204 MB/s (today's lowest). **Pass, narrowly.**
+- **Sustained reading:** one unthrottled worker now reads 105-122 logical MB/s (82.5 in section 6), because it
+  routes faster. So 2 workers flat out would read **210-244 MB/s**, which is **above** 0.5 x disk rate.
+  - These are logical reads, an upper bound on disk reads: OS cache hits are included.
+  - Two workers at this speed would also finish 100,000 trips in about 40 minutes, not an hour.
+  - Whether G8's "sustained MB/s" means the rate at the G9 deadline or the rate of unthrottled workers is the
+    owner's call. Under the second reading G8 fails here.
+- The lever for either reading is fewer bytes per trip. Unpack chunks are most of the transit bytes; a
+  sub-chunked unpack format would read only the roots a path uses. That needs a sidecar re-preparation. Not
+  done here.
+
+### National projection (*estimate*, not measured)
+
+These numbers use the measured fit below and an assumed national trip mix. The `trips` generator's default mix
+is 35 % local, 35 % regional and 30 % long, with long trips up to 5,000 km.
+
+- **Measured fit:** long-trip CPU on this set is **19.8 + 0.141 ms per great-circle km**, fitted on trips of
+  150-1,229 km, means of three runs. By band: 228 km 51 ms, 444 km 83 ms, 734 km 124 ms, 1,028 km 163 ms.
+  - The bound graph's settled region grows like a disk of radius about the trip length. That is inherent while
+    keys stay exact and the pop order is unchanged.
+- **National long trips:** random road-weighted pairs over the lower 48 are typically 1,000-1,500 km (*estimate*).
+  At about 1,300 km a long trip costs about 200 ms. Allowing for superlinear growth beyond the fitted range,
+  call it 180-300 ms.
+- **National mean:** 0.35 x 23.3 + 0.35 x 34.2 + 0.30 x (180-300) is about **75-110 CPU-ms/trip**.
+- **100,000 trips on 2 vCPUs:** 7,500-11,000 CPU-s, so **3,750-5,500 s**, against G9's 3,600 s. **G9 is
+  expected to fail on time** without a further structural change. Candidates are the design's level-2
+  skeleton, or goal-directed bound queries so that the settled region stops growing with the disk.
+- **G8 nationally:** long trips read about 11.6 MB here at a 510 km mean. At national lengths that would be
+  roughly 25-30 MB, so a national mean of roughly 11 MB/trip and about 300 MB/s needed. That **fails G8** on
+  this disk unless bytes per trip fall. This is the same lever as above.

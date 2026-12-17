@@ -4,7 +4,7 @@
 //! Preserves exact arbitrary mixed-minute traffic (and traffic=False), turn restrictions,
 //! partial-edge endpoints, same-edge return loops, and bounded disk-backed operation.
 
-use crate::heap::Item;
+use crate::heap::{IndexedHeap, Item};
 use std::collections::{BinaryHeap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
@@ -14,6 +14,10 @@ const INVALID: i32 = -1;
 const LIMIT: i32 = -2;
 const UNREACHABLE: i32 = -3;
 const BOUND_ROUNDING_SLACK: f64 = 1e-5;
+
+/// Profile counters of a query: groups settled, bound arcs scanned, sweeps (core), sweeps (full), exit
+/// scans, tile-key resolutions, labels, expansions.
+const STATS: usize = 8;
 
 const STEP_FULL: u32 = 0;
 const STEP_CORE: u32 = 1;
@@ -248,6 +252,9 @@ impl BoundsGraph {
             if idx < 0 || idx as usize >= n_groups {
                 return Err(INVALID);
             }
+        }
+        if data.iter().any(|w| !(*w >= 0.0) || !w.is_finite()) {
+            return Err(INVALID); // the lazy settle relies on non-negative finite weights
         }
         Ok(Self {
             n_groups,
@@ -1356,13 +1363,51 @@ struct LabelV2 {
     core_node: u32, // for core internal node, else NONE
 }
 
-#[derive(Default)]
 struct WorkV2 {
     queue: BinaryHeap<Item>,
     ids: Vec<u32>,
     best_ghost: Vec<f64>,
     orig_edges: usize,
+    /// The tile's key in `tile_heap`: the smallest bounded priority of its queued arrivals. While
+    /// `key_exact` is false it is only a lower bound (some arrival's bound group is not settled yet), and
+    /// `next` settles enough of the bound graph to make it exact before the tile can be chosen.
     minimum: Option<f64>,
+    key_exact: bool,
+    /// Smallest exact priority among arrivals whose bound is known.
+    exact_min: f64,
+    /// Arrivals whose bound group was not settled when they arrived: (cost, bound group).
+    pending: Vec<(f64, u32)>,
+}
+
+impl Default for WorkV2 {
+    fn default() -> Self {
+        Self {
+            queue: BinaryHeap::new(),
+            ids: Vec::new(),
+            best_ghost: Vec::new(),
+            orig_edges: 0,
+            minimum: None,
+            key_exact: true,
+            exact_min: f64::INFINITY,
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl WorkV2 {
+    /// After a sweep drains the queue nothing is pending.
+    fn reset_key(&mut self) {
+        self.minimum = None;
+        self.key_exact = true;
+        self.exact_min = f64::INFINITY;
+        self.pending.clear();
+    }
+}
+
+/// The bounded priority of an arrival with cost `cost` and remaining lower bound `rem`.
+#[inline]
+fn bounded(cost: f64, rem: f64) -> f64 {
+    cost.max((cost + rem) * (1.0 - BOUND_ROUNDING_SLACK))
 }
 
 #[derive(Clone, Copy)]
@@ -1381,12 +1426,18 @@ pub struct QueryV2 {
     goal_tiles: Vec<GoalTile>,
     goal_index: Vec<u32>, // per tile: index in goal_tiles or NONE
     start_tiles: Vec<StartTile>,
-    // Lazy reverse Dijkstra over the bound graph (seeded by `solve_bounds`, advanced by `remaining_bound`):
-    // a group is settled only when the search asks for it, so the work is a disk around the target whose
-    // radius is about the route cost, not the whole package.
+    // Lazy reverse Dijkstra over the bound graph (seeded by `solve_bounds`, advanced on demand): a group is
+    // settled only when a decision needs its exact distance. Before any route is known an arrival takes the
+    // heap minimum as a provisional bound, and its tile's key is made exact only when that tile could be
+    // chosen next (`next`), so the work is a disk around the target whose radius is about the route cost.
     group_dist: Vec<f64>,
     group_done: Vec<bool>,
-    group_heap: BinaryHeap<Item>,
+    group_heap: IndexedHeap,
+    local_heap: IndexedHeap, // scratch for the endpoint tiles' local Dijkstras
+    group_mark: Vec<u32>, // per group: epoch of the current exit scan / tile resolution
+    mark_epoch: u32,
+    /// Profile counters, see `opennav_tiles_v2_stats_v1`.
+    stats: [u64; STATS],
     tile_heap: BinaryHeap<Item>, // (tile minimum, tile), lazily deleted
     bounds: Option<*const BoundsGraph>,
     offset: f64,
@@ -1420,7 +1471,11 @@ impl QueryV2 {
             start_tiles: Vec::new(),
             group_dist: Vec::new(),
             group_done: Vec::new(),
-            group_heap: BinaryHeap::new(),
+            group_heap: IndexedHeap::new(),
+            local_heap: IndexedHeap::new(),
+            group_mark: Vec::new(),
+            mark_epoch: 0,
+            stats: [0; STATS],
             tile_heap: BinaryHeap::new(),
             bounds,
             offset: targets.iter().map(|e| e.seconds).fold(0.0, f64::max) + 1.0,
@@ -1481,7 +1536,9 @@ impl QueryV2 {
 
         let mut dist = vec![f64::INFINITY; slots];
         let mut next_edge = vec![NONE; slots];
-        let mut heap = BinaryHeap::with_capacity(256);
+        // Indexed heap: the same pop order as a lazily deleted `BinaryHeap<Item>`, without stale entries.
+        let mut heap = std::mem::take(&mut self.local_heap);
+        heap.reset(slots);
         for end in &self.targets {
             if end.edge.tile == page.tile {
                 let e = end.edge.local as usize;
@@ -1492,19 +1549,13 @@ impl QueryV2 {
                 if d0 < dist[e] {
                     dist[e] = d0;
                     next_edge[e] = NONE;
-                    heap.push(Item {
-                        cost: d0,
-                        node: e as u32,
-                    });
+                    heap.push_or_decrease(e as u32, d0);
                 }
             }
         }
 
-        while let Some(Item { cost, node }) = heap.pop() {
+        while let Some((cost, node)) = heap.pop() {
             let v = node as usize;
-            if cost > dist[v] {
-                continue;
-            }
             self.expansions += 1;
             if v < edges {
                 let s = rev_off[v] as usize;
@@ -1515,14 +1566,12 @@ impl QueryV2 {
                     if nd < dist[u] {
                         dist[u] = nd;
                         next_edge[u] = v as u32;
-                        heap.push(Item {
-                            cost: nd,
-                            node: u as u32,
-                        });
+                        heap.push_or_decrease(u as u32, nd);
                     }
                 }
             }
         }
+        self.local_heap = heap;
 
         let ghost_dist = dist[edges..slots].to_vec();
         let local_dist = dist[..edges].to_vec();
@@ -1565,11 +1614,14 @@ impl QueryV2 {
         self.group_dist.resize(bg.n_groups, f64::INFINITY);
         self.group_done.clear();
         self.group_done.resize(bg.n_groups, false);
-        self.group_heap.clear();
+        self.group_heap.reset(bg.n_groups);
+        self.group_mark.clear();
+        self.group_mark.resize(bg.n_groups, 0);
+        self.mark_epoch = 0;
         for (grp, d) in seeds {
             if d < self.group_dist[grp] {
                 self.group_dist[grp] = d;
-                self.group_heap.push(Item { cost: d, node: grp as u32 });
+                self.group_heap.push_or_decrease(grp as u32, d);
             }
         }
         for (t, w) in self.work.iter_mut().enumerate() {
@@ -1578,46 +1630,180 @@ impl QueryV2 {
         Ok(())
     }
 
-    /// Lower bound on the remaining cost from a ghost to the target: the group's exact reverse distance,
-    /// settling groups on demand. Once a complete route is known, groups at or beyond its cost are not
-    /// settled: the heap minimum (a valid lower bound for every unsettled group, and >= best) is returned.
+    /// The bound group of an incoming ghost slot of `tile`.
     #[inline]
-    unsafe fn remaining_bound(&mut self, tile: usize, ghost_slot: u32) -> Result<f64, i32> {
-        let Some(bg_ptr) = self.bounds else {
-            return Ok(0.0);
-        };
-        let bg = &*bg_ptr;
+    unsafe fn group_of_slot(&self, tile: usize, ghost_slot: u32) -> Result<usize, i32> {
+        let bg = &*self.bounds.ok_or(INVALID)?;
         let orig_edges = bg.sizes[tile][0] as usize;
         let ghost = (ghost_slot as usize).checked_sub(orig_edges).ok_or(INVALID)?;
-        let grp = bg.group_of(tile, ghost).ok_or(INVALID)?;
-        if self.group_done[grp] {
-            return Ok(self.group_dist[grp]);
+        bg.group_of(tile, ghost).ok_or(INVALID)
+    }
+
+    /// The smallest queued distance of the bound Dijkstra: a lower bound on the distance of every unsettled
+    /// group. `None` once every reachable group is settled.
+    #[inline]
+    fn bound_floor(&mut self) -> Option<f64> {
+        self.group_heap.peek().map(|(cost, _)| cost)
+    }
+
+    /// Settle the next group of the reverse bound Dijkstra; `None` when exhausted.
+    #[inline]
+    unsafe fn settle_next(&mut self) -> Option<(usize, f64)> {
+        let bg = &*self.bounds?;
+        let (cost, u) = self.group_heap.pop()?;
+        let u = u as usize;
+        self.group_done[u] = true;
+        self.stats[0] += 1;
+        let (lo, hi) = (bg.indptr[u] as usize, bg.indptr[u + 1] as usize);
+        self.stats[1] += (hi - lo) as u64;
+        // Arc weights are >= 0 (checked when the graph is built), so for a settled `v` the new distance
+        // `cost + w >= cost >= dist[v]` never improves it: no `done` test is needed here.
+        let (indices, data) = (&bg.indices[lo..hi], &bg.data[lo..hi]);
+        let dist = &mut self.group_dist;
+        for (&v, &w) in indices.iter().zip(data) {
+            let v = v as usize;
+            let nd = cost + w;
+            // SAFETY: every index was checked against n_groups (= dist.len()) in `from_slices`
+            let slot = dist.get_unchecked_mut(v);
+            if nd < *slot {
+                *slot = nd;
+                self.group_heap.push_or_decrease(v as u32, nd);
+            }
         }
+        Some((u, cost))
+    }
+
+    /// Bounded priority of an arrival with `cost` at group `grp`: `(priority, exact)`. With a finite `limit`
+    /// it is exact or provably at least `limit`, settling groups only while the comparison is open. With
+    /// an infinite `limit` (no route known yet) it settles nothing and may return the provisional floor.
+    unsafe fn bound_at_least(&mut self, grp: usize, cost: f64, limit: f64) -> (f64, bool) {
         loop {
-            let Some(&Item { cost, node }) = self.group_heap.peek() else {
-                return Ok(self.group_dist[grp]); // never reached: infinite
+            if self.group_done[grp] {
+                return (bounded(cost, self.group_dist[grp]), true);
+            }
+            let Some(floor) = self.bound_floor() else {
+                return (f64::INFINITY, true); // unreachable in the bound graph: no route continues from here
             };
-            if cost >= self.best {
-                return Ok(cost);
+            let lower = bounded(cost, floor);
+            if lower >= limit || limit == f64::INFINITY {
+                // decided, or no route yet: the floor is a valid provisional bound (see `resolve_tile`)
+                return (lower, false);
             }
-            self.group_heap.pop();
-            let u = node as usize;
-            if self.group_done[u] || cost > self.group_dist[u] {
+            self.settle_next();
+        }
+    }
+
+    /// Smallest lower bound over the exits of a tile (`exits` yields (head tile, head slot)), as the eager
+    /// scan computed it: the exact minimum when it is below `best`, otherwise some value >= `best`. 0.0 when
+    /// no exit has a finite bound (no pruning).
+    unsafe fn exit_bound(&mut self, exits: &mut dyn Iterator<Item = (u32, u32)>) -> f64 {
+        self.stats[4] += 1;
+        self.mark_epoch = self.mark_epoch.wrapping_add(1);
+        if self.mark_epoch == 0 {
+            self.group_mark.iter_mut().for_each(|m| *m = 0);
+            self.mark_epoch = 1;
+        }
+        let epoch = self.mark_epoch;
+        let mut best_exit = f64::INFINITY;
+        let mut open = 0usize;
+        for (head, slot) in exits {
+            let Ok(grp) = self.group_of_slot(head as usize, slot) else {
                 continue;
+            };
+            if self.group_done[grp] {
+                best_exit = best_exit.min(self.group_dist[grp]);
+            } else if self.group_mark[grp] != epoch {
+                self.group_mark[grp] = epoch;
+                open += 1;
             }
-            self.group_done[u] = true;
-            for a in bg.indptr[u] as usize..bg.indptr[u + 1] as usize {
-                let v = bg.indices[a] as usize;
-                let nd = cost + bg.data[a];
-                if !self.group_done[v] && nd < self.group_dist[v] {
-                    self.group_dist[v] = nd;
-                    self.group_heap.push(Item { cost: nd, node: v as u32 });
+        }
+        while open > 0 {
+            let Some(floor) = self.bound_floor() else {
+                break; // the open exits are unreachable: infinite
+            };
+            if floor >= best_exit.min(self.best) {
+                best_exit = best_exit.min(floor);
+                break;
+            }
+            if let Some((u, d)) = self.settle_next() {
+                if self.group_mark[u] == epoch {
+                    open -= 1;
+                    best_exit = best_exit.min(d);
                 }
             }
-            if u == grp {
-                return Ok(cost);
+        }
+        if best_exit.is_finite() {
+            best_exit
+        } else {
+            0.0
+        }
+    }
+
+    /// Make tile `t`'s key exact (or provably >= `best`), settling bound groups only as far as needed.
+    unsafe fn resolve_tile(&mut self, t: usize) {
+        self.stats[5] += 1;
+        let mut pending = std::mem::take(&mut self.work[t].pending);
+        let mut exact = self.work[t].exact_min;
+        // Arrivals whose group is settled are exact now. For the rest only the cheapest arrival per group
+        // matters (`bounded` grows with the cost), so keep that, cheapest first.
+        let mut open: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+        for &(c, g) in &pending {
+            if self.group_done[g as usize] {
+                exact = exact.min(bounded(c, self.group_dist[g as usize]));
+            } else {
+                let e = open.entry(g).or_insert(c);
+                if c < *e {
+                    *e = c;
+                }
             }
         }
+        pending.clear();
+        let mut order: Vec<(f64, u32)> = open.iter().map(|(&g, &c)| (c, g)).collect();
+        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut first = 0usize;
+        let mut reachable = true;
+        loop {
+            while first < order.len() && self.group_done[order[first].1 as usize] {
+                first += 1;
+            }
+            if first == order.len() {
+                break;
+            }
+            let Some(floor) = self.bound_floor() else {
+                reachable = false; // every reachable group is settled: the open arrivals cannot reach the target
+                break;
+            };
+            if bounded(order[first].0, floor) >= exact.min(self.best) {
+                break; // every open arrival is at least the key (or at least `best`)
+            }
+            match self.settle_next() {
+                Some((u, d)) => {
+                    if let Some(&c) = open.get(&(u as u32)) {
+                        exact = exact.min(bounded(c, d));
+                    }
+                }
+                None => {
+                    reachable = false;
+                    break;
+                }
+            }
+        }
+        let mut key = exact;
+        if reachable {
+            for &(c, g) in &order[first..] {
+                if !self.group_done[g as usize] {
+                    pending.push((c, g));
+                }
+            }
+            if let (Some(&(c, _)), Some(floor)) = (pending.first(), self.bound_floor()) {
+                key = key.min(bounded(c, floor));
+            }
+        }
+        let w = &mut self.work[t];
+        w.exact_min = exact;
+        w.pending = pending;
+        w.minimum = Some(key);
+        w.key_exact = true;
     }
 
     unsafe fn arrive_at_ghost(
@@ -1650,12 +1836,14 @@ impl QueryV2 {
             }
         }
 
-        // 2. Check lower bound before enqueuing for transit through target_tile
-        let rem = self.remaining_bound(tt, ghost_slot)?;
-        let bound = if self.bounds.is_some() {
-            cost.max((cost + rem) * (1.0 - BOUND_ROUNDING_SLACK))
+        // 2. Check lower bound before enqueuing for transit through target_tile. With a known route the
+        //    bound is settled until it decides `bound >= best`; before that it may stay provisional.
+        let (bound, exact, grp) = if self.bounds.is_some() {
+            let grp = self.group_of_slot(tt, ghost_slot)?;
+            let (b, e) = self.bound_at_least(grp, cost, self.best);
+            (b, e, grp as u32)
         } else {
-            cost
+            (cost, true, NONE)
         };
         if bound >= self.best {
             return Ok(());
@@ -1692,8 +1880,20 @@ impl QueryV2 {
             is_ghost: true,
             core_node: NONE,
         });
-        let minimum = work.minimum.unwrap_or(f64::INFINITY).min(bound);
+        let old = work.minimum.unwrap_or(f64::INFINITY);
+        let minimum = old.min(bound);
         let changed = work.minimum != Some(minimum);
+        if exact {
+            work.exact_min = work.exact_min.min(bound);
+            if bound < old {
+                work.key_exact = true; // the new exact bound is below every other arrival's (lower) key
+            }
+        } else {
+            work.pending.push((cost, grp));
+            if bound < old {
+                work.key_exact = false;
+            }
+        }
         work.minimum = Some(minimum);
         work.queue.push(Item { cost, node });
         if changed {
@@ -1719,7 +1919,8 @@ impl QueryV2 {
         let mut dist = vec![f64::INFINITY; edges];
         let mut pred_edge = vec![NONE; edges];
         let mut pred_start = vec![NONE; edges];
-        let mut heap = BinaryHeap::with_capacity(256);
+        let mut heap = std::mem::take(&mut self.local_heap);
+        heap.reset(edges);
 
         let st_idx = self.start_tiles.len() as u32;
         let gidx = self.goal_index[tile];
@@ -1764,10 +1965,7 @@ impl QueryV2 {
                         dist[v] = nd;
                         pred_edge[v] = NONE;
                         pred_start[v] = si as u32;
-                        heap.push(Item {
-                            cost: nd,
-                            node: v as u32,
-                        });
+                        heap.push_or_decrease(v as u32, nd);
                     }
                 }
             }
@@ -1778,29 +1976,20 @@ impl QueryV2 {
         }
 
         // Compute minimum remaining lower bound across all exits of S (valid when S is not a goal tile)
+        // Without a known route the exit bound cannot prune this loop (no completion can be found in it,
+        // since this is not a goal tile), so it is computed only when `best` is already finite.
         let mut min_rem = 0.0f64;
-        if gidx == NONE && self.bounds.is_some() {
-            let mut mr = f64::INFINITY;
-            for e in 0..edges {
-                if heads[e] != page.tile && dst_slots[e] != NONE {
-                    if let Ok(r) = self.remaining_bound(heads[e] as usize, dst_slots[e]) {
-                        if r < mr {
-                            mr = r;
-                        }
-                    }
-                }
-            }
-            if mr.is_finite() {
-                min_rem = mr;
-            }
+        if gidx == NONE && self.bounds.is_some() && self.best.is_finite() {
+            let tile_id = page.tile;
+            let mut exits = (0..edges)
+                .filter(|&e| heads[e] != tile_id && dst_slots[e] != NONE)
+                .map(|e| (heads[e], dst_slots[e]));
+            min_rem = self.exit_bound(&mut exits);
         }
 
         let mut exit_arrivals: Vec<(u32, u32, f64, u32)> = Vec::new();
-        while let Some(Item { cost, node }) = heap.pop() {
+        while let Some((cost, node)) = heap.pop() {
             let u = node as usize;
-            if cost > dist[u] {
-                continue;
-            }
             if cost >= self.best {
                 break;
             }
@@ -1848,13 +2037,11 @@ impl QueryV2 {
                     dist[v] = nd;
                     pred_edge[v] = u as u32;
                     pred_start[v] = NONE;
-                    heap.push(Item {
-                        cost: nd,
-                        node: v as u32,
-                    });
+                    heap.push_or_decrease(v as u32, nd);
                 }
             }
         }
+        self.local_heap = heap;
 
         self.start_tiles.push(StartTile {
             tile: page.tile,
@@ -1880,19 +2067,34 @@ impl QueryV2 {
     /// The tile with the smallest queued minimum (ties: smallest tile id), if below the best route.
     /// A heap with lazy deletion: an entry is current only while it equals its tile's `minimum`, so this
     /// does not scan every tile per sweep (that was O(tiles) per sweep: ~20 M steps per long trip nationally).
+    /// A provisional key (lower than exact) is made exact first and re-queued, so tiles are chosen in the
+    /// same order as with eagerly computed bounds.
     fn next(&mut self) -> Option<u32> {
         while let Some(&Item { cost, node }) = self.tile_heap.peek() {
-            let current = self.work[node as usize].minimum.is_some_and(|m| m.to_bits() == cost.to_bits());
+            let w = &self.work[node as usize];
+            let current = w.minimum.is_some_and(|m| m.to_bits() == cost.to_bits());
             if !current {
                 self.tile_heap.pop();
                 continue;
             }
-            return (cost < self.best).then_some(node);
+            if cost >= self.best {
+                return None;
+            }
+            if !w.key_exact {
+                self.tile_heap.pop();
+                unsafe { self.resolve_tile(node as usize) };
+                if let Some(key) = self.work[node as usize].minimum {
+                    self.tile_heap.push(Item { cost: key, node });
+                }
+                continue;
+            }
+            return Some(node);
         }
         None
     }
 
     unsafe fn sweep_core(&mut self, page: &CorePage, alpha: f64, beta: f64) -> Result<(), i32> {
+        self.stats[2] += 1;
         let tile = page.tile as usize;
         let orig_edges = page.orig_edges as usize;
         let core_edges = page.core_edges as usize;
@@ -1916,28 +2118,26 @@ impl QueryV2 {
         let heads = if core_edges == 0 { &[] } else { slice::from_raw_parts(page.heads, core_edges) };
         let slots = if core_edges == 0 { &[] } else { slice::from_raw_parts(page.slots_at_head, core_edges) };
 
-        // Compute minimum remaining lower bound across exits of this core page
+        // Minimum remaining lower bound across the exits of this core page. It prunes only once a route is
+        // known, so it is computed at that point (the first time `best` is finite during this sweep).
         let mut min_rem = 0.0f64;
-        if self.bounds.is_some() {
-            let mut mr = f64::INFINITY;
-            for c in 0..core_edges {
-                if heads[c] != page.tile && slots[c] != NONE {
-                    if let Ok(r) = self.remaining_bound(heads[c] as usize, slots[c]) {
-                        if r < mr {
-                            mr = r;
-                        }
-                    }
-                }
-            }
-            if mr.is_finite() {
-                min_rem = mr;
-            }
-        }
+        let mut have_min_rem = self.bounds.is_none();
+        let tile_id = page.tile;
+        let exit_bound = |q: &mut Self| -> f64 {
+            let mut exits = (0..core_edges)
+                .filter(|&c| heads[c] != tile_id && slots[c] != NONE)
+                .map(|c| (heads[c], slots[c]));
+            q.exit_bound(&mut exits)
+        };
 
         while let Some(item) = self.work[tile].queue.pop() {
             if item.cost >= self.best {
                 self.work[tile].queue.clear();
                 break;
+            }
+            if !have_min_rem && self.best.is_finite() {
+                min_rem = exit_bound(self);
+                have_min_rem = true;
             }
             if min_rem > 0.0 && (item.cost + min_rem) * (1.0 - BOUND_ROUNDING_SLACK) >= self.best {
                 self.work[tile].queue.clear();
@@ -2000,6 +2200,10 @@ impl QueryV2 {
                         self.arrive_at_ghost(head, head_slot, ncost, LabelParent::Label(new_node))?;
                     }
                 } else {
+                    if !have_min_rem && self.best.is_finite() {
+                        min_rem = exit_bound(self);
+                        have_min_rem = true;
+                    }
                     if min_rem == 0.0 || (ncost + min_rem) * (1.0 - BOUND_ROUNDING_SLACK) < self.best {
                         self.work[tile].queue.push(Item {
                             cost: ncost,
@@ -2011,11 +2215,12 @@ impl QueryV2 {
         }
 
         self.work[tile].ids = ids;
-        self.work[tile].minimum = None;
+        self.work[tile].reset_key();
         Ok(())
     }
 
     unsafe fn sweep_full(&mut self, page: &FullPage) -> Result<(), i32> {
+        self.stats[3] += 1;
         let tile = page.tile as usize;
         let edges = page.edges as usize;
         let slots_cnt = page.slots as usize;
@@ -2100,7 +2305,7 @@ impl QueryV2 {
         }
 
         self.work[tile].ids = ids;
-        self.work[tile].minimum = None;
+        self.work[tile].reset_key();
         Ok(())
     }
 
@@ -2287,6 +2492,52 @@ unsafe extern "C" fn opennav_tiles_v2_step_core_v1(
     })
 }
 
+/// Sweep tiles for as long as the next tile has a resident search core in `cores` (one pointer per tile,
+/// null when not resident), without returning to the caller between sweeps. Starts from `report.next` (the
+/// last report), appends each swept tile to `swept` (at most `cap`) and writes the count to `n_swept`. It
+/// stops when the search ends, when the next tile has no resident core, or when `swept` is full; `report`
+/// then describes the state exactly as after the last single step.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_run_cores_v1(
+    handle: *mut QueryV2,
+    cores: *const *const CorePage,
+    n_tiles: usize,
+    alpha: f64,
+    beta: f64,
+    swept: *mut u32,
+    cap: usize,
+    n_swept: *mut usize,
+    report: *mut ReportV2,
+) -> i32 {
+    status(|| {
+        let q = &mut *handle;
+        *n_swept = 0;
+        if n_tiles != q.work.len() || cores.is_null() || (cap > 0 && swept.is_null()) {
+            return Err(INVALID);
+        }
+        let table = slice::from_raw_parts(cores, n_tiles);
+        let out = if cap == 0 { &mut [][..] } else { slice::from_raw_parts_mut(swept, cap) };
+        let mut n = 0usize;
+        let mut next = (*report).next;
+        while next != NONE && n < cap {
+            let page = *table.get(next as usize).ok_or(INVALID)?;
+            if page.is_null() {
+                break;
+            }
+            if (*page).tile != next {
+                return Err(INVALID);
+            }
+            q.sweep_core(&*page, alpha, beta)?;
+            q.report(&mut *report)?;
+            out[n] = next;
+            n += 1;
+            *n_swept = n;
+            next = (*report).next;
+        }
+        Ok(())
+    })
+}
+
 #[no_mangle]
 unsafe extern "C" fn opennav_tiles_v2_step_full_v1(
     handle: *mut QueryV2,
@@ -2298,6 +2549,23 @@ unsafe extern "C" fn opennav_tiles_v2_step_full_v1(
         q.sweep_full(&*page)?;
         q.report(&mut *report)
     })
+}
+
+/// Profile counters of a query (see `STATS`); copies up to `n` values, returns how many exist.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_stats_v1(handle: *const QueryV2, out: *mut u64, n: usize) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    let q = &*handle;
+    let mut values = q.stats;
+    values[6] = q.labels.len() as u64;
+    values[7] = q.expansions;
+    let k = n.min(STATS);
+    if k > 0 && !out.is_null() {
+        slice::from_raw_parts_mut(out, k).copy_from_slice(&values[..k]);
+    }
+    STATS
 }
 
 #[no_mangle]
@@ -2324,9 +2592,17 @@ impl QueryV2 {
             + vec_bytes(&self.goal_index)
             + vec_bytes(&self.start_tiles)
             + vec_bytes(&self.group_dist)
+            + vec_bytes(&self.group_done)
+            + vec_bytes(&self.group_mark)
+            + self.group_heap.capacity_bytes()
+            + self.local_heap.capacity_bytes()
+            + self.tile_heap.capacity() * std::mem::size_of::<Item>()
             + vec_bytes(&self.path);
         for w in &self.work {
-            total += w.queue.capacity() * std::mem::size_of::<Item>() + vec_bytes(&w.ids) + vec_bytes(&w.best_ghost);
+            total += w.queue.capacity() * std::mem::size_of::<Item>()
+                + vec_bytes(&w.ids)
+                + vec_bytes(&w.best_ghost)
+                + vec_bytes(&w.pending);
         }
         for g in &self.goal_tiles {
             total += vec_bytes(&g.ghost_dist) + vec_bytes(&g.local_dist) + vec_bytes(&g.next_edge) + vec_bytes(&g.slots);
@@ -2345,6 +2621,128 @@ unsafe extern "C" fn opennav_tiles_v2_scratch_bytes_v1(handle: *const QueryV2) -
         0
     } else {
         (&*handle).scratch_bytes() as u64
+    }
+}
+
+/// Column pointers of one decoded unpack chunk (see `opennav.tiles.native_pages`). `width` is the byte width
+/// of `root_tree`, `tree_left`, `tree_right` and `leaf_edge` (2 or 4; a u16 left child of `u16::MAX` marks a
+/// leaf, as `u32::MAX` does at width 4).
+#[repr(C)]
+struct UnpackChunk {
+    width: u32,
+    n_roots: u32,
+    n_tree: u32,
+    n_leaf: u32,
+    n_tedges: u32,
+    n_eta: u32,
+    root_tree: *const u8,
+    tree_left: *const u8,
+    tree_right: *const u8,
+    leaf_edge: *const u8,
+    leaf_eta_id: *const u16,
+    eta: *const f64,
+    t_local: *const u32,
+    t_key: *const u64,
+    t_length: *const f64,
+    t_free: *const f64,
+    t_u: *const f64,
+    t_krad: *const f64,
+}
+
+#[inline]
+unsafe fn read_width(p: *const u8, width: u32, i: usize) -> u32 {
+    if width == 2 {
+        *(p as *const u16).add(i) as u32
+    } else {
+        *(p as *const u32).add(i)
+    }
+}
+
+/// Expand a run of core steps of one tile (`locs`: core arc ids in path order) into its transit edges, in
+/// path order: local edge id, edge key, length, time at the query minute and the real (ETA) turn cost into
+/// the edge. Times use the same element-wise arithmetic as the Python reference
+/// (`free * clip(1 + u * (alpha + krad * beta), 0.8, 4.0)`, or `free` without traffic), so sums over them
+/// are bit-identical. Writes at most `capacity` edges; returns the edge count, -4 if `capacity` is too
+/// small (nothing is valid then), -1 on invalid data.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_unpack_run_v1(
+    chunk: *const UnpackChunk,
+    locs: *const u32,
+    n_locs: usize,
+    alpha: f64,
+    beta: f64,
+    has_traffic: i32,
+    out_local: *mut u32,
+    out_key: *mut u64,
+    out_length: *mut f64,
+    out_time: *mut f64,
+    out_turn: *mut f64,
+    capacity: usize,
+) -> i64 {
+    let call = || -> Result<i64, i32> {
+        let c = &*chunk;
+        if c.width != 2 && c.width != 4 {
+            return Err(INVALID);
+        }
+        let sentinel = if c.width == 2 { u16::MAX as u32 } else { NONE };
+        let (n_roots, n_tree, n_leaf) = (c.n_roots as usize, c.n_tree as usize, c.n_leaf as usize);
+        let (n_tedges, n_eta) = (c.n_tedges as usize, c.n_eta as usize);
+        let locs = if n_locs == 0 { &[][..] } else { slice::from_raw_parts(locs, n_locs) };
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        let mut count = 0usize;
+        for &loc in locs {
+            let loc = loc as usize;
+            if loc >= n_roots {
+                return Err(INVALID);
+            }
+            stack.clear();
+            stack.push(read_width(c.root_tree, c.width, loc));
+            while let Some(tid) = stack.pop() {
+                let t = tid as usize;
+                if t >= n_tree {
+                    return Err(INVALID);
+                }
+                let l = read_width(c.tree_left, c.width, t);
+                let r = read_width(c.tree_right, c.width, t);
+                if l != sentinel {
+                    stack.push(r);
+                    stack.push(l);
+                    continue;
+                }
+                let leaf = r as usize;
+                if leaf >= n_leaf {
+                    return Err(INVALID);
+                }
+                if count >= capacity {
+                    return Err(-4);
+                }
+                let te = read_width(c.leaf_edge, c.width, leaf) as usize;
+                let eta_id = *c.leaf_eta_id.add(leaf) as usize;
+                if te >= n_tedges || eta_id >= n_eta {
+                    return Err(INVALID);
+                }
+                let free = *c.t_free.add(te);
+                let time = if has_traffic != 0 {
+                    let f = 1.0 + *c.t_u.add(te) * (alpha + *c.t_krad.add(te) * beta);
+                    // np.clip(f, 0.8, 4.0) for non-NaN f
+                    free * f.max(0.8).min(4.0)
+                } else {
+                    free
+                };
+                *out_local.add(count) = *c.t_local.add(te);
+                *out_key.add(count) = *c.t_key.add(te);
+                *out_length.add(count) = *c.t_length.add(te);
+                *out_time.add(count) = time;
+                *out_turn.add(count) = *c.eta.add(eta_id);
+                count += 1;
+            }
+        }
+        Ok(count as i64)
+    };
+    match catch_unwind(AssertUnwindSafe(call)) {
+        Ok(Ok(n)) => n,
+        Ok(Err(code)) => code as i64,
+        Err(_) => INVALID as i64,
     }
 }
 

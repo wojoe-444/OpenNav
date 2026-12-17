@@ -184,6 +184,24 @@ across arbitrary mixed departure minutes and `traffic=False`** without a residen
   chunks via `opennav_tiles_unpack_core_v1` without loading full intermediate tiles. Existing
   sidecars without `transit.bin` remain compatible and still use native reweighting, Rust bounds
   and endpoint sweeps.
+* The bound solve is lazy in two ways, and neither changes the order in which tiles are swept.
+  * Before any route is known, an arrival's bound is only *provisional*: the current floor of the
+    bound heap, which is a valid lower bound. When a tile reaches the top of the tile heap with a
+    provisional key, `next()` first settles the bound graph until that key is exact, then puts the
+    tile back. So a tile is chosen only with an exact key.
+  * Once a route is known, groups are settled only until the prune decision against it is
+    decided.
+  * The exit bound of a start tile and of a swept core (`min_rem`) is computed only when a route
+    is known.
+  * The bound and endpoint Dijkstras use an indexed 4-ary heap with decrease-key
+    (`native/src/heap.rs`). It pops in the same (cost, id) order as the old lazily deleted
+    binary heap (tested).
+* Sweeps of tiles whose cores are already resident run in one native call:
+  `opennav_tiles_v2_run_cores_v1` keeps sweeping while the next tile's core is in the
+  `core_table` that `QueryPages` maintains.
+* Unpacking a run of consecutive shortcut steps in one tile is one native call
+  (`opennav_tiles_unpack_run_v1`). It applies the same per-edge time formula as the per-root
+  Python path.
 
 ## Offline Atlanta smoke measurement
 
