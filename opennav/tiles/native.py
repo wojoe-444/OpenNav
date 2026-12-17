@@ -422,8 +422,8 @@ class NativeTileRouter(TileRouter):
         cache = _QueryCache(self, None, departure, traffic)
         try:
             if self._use_v2:
-                return self._search_v2(src, dst, cache)
-            return self._search(src, dst, cache)
+                return self.path_guard(self._search_v2(src, dst, cache))
+            return self.path_guard(self._search(src, dst, cache))
         finally:
             if self.ledger is not None:  # query-local weighted pages are dropped with `cache`
                 self.ledger.set('pages', id(self), self.prepared.total_resident if self.prepared else 0)

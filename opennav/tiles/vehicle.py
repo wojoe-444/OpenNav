@@ -10,10 +10,10 @@ same parquet with the same piece enumeration and keeps, profile-neutrally:
   predicates evaluated for a 4.0 m / 20 t truck), as non-routable records (the design's "group B");
 * `hgv_denied_car_edges`: car edges that hgv@1 may not use (for example a low bridge or a weight limit).
 
-Limits (also in docs/tile-usage.md): the tile router is car only. A routable hgv graph is
-`engine.union.build_union(...).view("hgv@1")` (monolithic, the P7 reference), not a tile package yet. Turn
-bans with `when.vehicle` are only counted, because the car graph applies them to cars (car@1 quirk, R7)
-and keeps no record of which condition produced a ban.
+For a package of another profile (`scan_vehicle_rules(path, profile=A.HGV1)`, an hgv@1 tile package) the
+same scan is made from that profile's side: `edge_rules` for the edges it allows, and `x_edges` for the pieces
+it denies but car@1 allows. Turn bans with `when.vehicle` are only counted: car@1 applies them to cars
+(R7 quirk), hgv@1 evaluates them for its truck at build time, and neither keeps the condition.
 """
 from __future__ import annotations
 
@@ -52,8 +52,11 @@ def _rule_record(r) -> dict:
     return A.compile_rule(r).record()
 
 
-def scan_vehicle_rules(segments_parquet: Path) -> VehicleMeta:
-    """Second pass over the segments parquet with `build_graph`'s piece enumeration."""
+def scan_vehicle_rules(segments_parquet: Path, profile: A.Profile = A.CAR1) -> VehicleMeta:
+    """Second pass over the segments parquet with `build_graph`'s piece enumeration, for a package of
+    `profile`. x-edges are pieces `profile` denies and the other built profile (hgv@1 for car@1, else car@1)
+    allows; `hgv_denied_car_edges` is filled for car@1 only."""
+    other = A.HGV1 if profile == A.CAR1 else A.CAR1
     cols = ["id", "class", "connectors", "access_restrictions", "prohibited_transitions", "geometry"]
     rows = pq.read_table(segments_parquet, columns=cols).to_pylist()
     meta = VehicleMeta()
@@ -90,16 +93,16 @@ def scan_vehicle_rules(segments_parquet: Path) -> VehicleMeta:
             for direction, g_ in (("forward", piece), ("backward", piece[::-1])):
                 fwd = direction == "forward"
                 app = A.applicable(rules, mid, direction)
-                ok, _flags = A.evaluate(A.CAR1, app)
-                hgv_ok, _ = A.evaluate(A.HGV1, app)
+                ok, _flags = A.evaluate(profile, app)
+                other_ok, _ = A.evaluate(other, app)
                 if ok:
                     recs = [x.record() for x in app if x.vehicle is not None]
                     if recs:
                         meta.edge_rules[(r["id"], pi, fwd)] = recs
                         meta.n_vehicle_rules_total += len(recs)
-                    if not hgv_ok:
+                    if not other_ok and profile == A.CAR1:
                         meta.hgv_denied_car_edges.add((r["id"], pi, fwd))
-                elif hgv_ok:
+                elif other_ok:
                     meta.x_edges.append({
                         "seg": r["id"], "piece": pi, "forward": fwd, "length_m": plen,
                         "cls": G.CLASS_CODE[c],

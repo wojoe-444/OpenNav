@@ -40,6 +40,35 @@ KNOWN_BEHAVIOURS = [
     "during-conditioned bans and multi-hop bans are dropped (inherited)",
     "u-turn dead-end rule uses the car out-degree (inherited)",
 ]
+HGV_KNOWN_BEHAVIOURS = [
+    "hgv access, speed and turn-ban semantics are those of engine.graph.build_graph(profile=hgv@1) at build "
+    "time: vehicle predicates evaluated for its 4.0 m / 20 t truck, vehicle-conditioned bans kept only when "
+    "they apply to it",
+    "hgv@1 uses the car speeds and the car cost model (only the allowed edges, bans and node context differ)",
+    "during-conditioned bans and multi-hop bans are dropped (inherited)",
+    "u-turn dead-end rule uses the hgv out-degree",
+]
+HGV_LIMITATIONS = [
+    "hgv@1 package: pieces hgv@1 denies and car@1 allows are stored as non-routable records (x-edges)",
+]
+
+
+def _profile_text(profile_key: str) -> tuple[list, list]:
+    """(known_behaviours, limitations) of a package of this profile; car@1 keeps its original text."""
+    if profile_key == "car@1":
+        return KNOWN_BEHAVIOURS, LIMITATIONS
+    return HGV_KNOWN_BEHAVIOURS, HGV_LIMITATIONS + LIMITATIONS[1:]
+
+
+def profile_fields(profile_key: str) -> dict:
+    """Manifest fields that bind a non-car package to its profile definition (car@1 manifests are unchanged:
+    car@1 is pinned by G1). The router refuses a package whose stored hash differs from the code's."""
+    if profile_key == "car@1":
+        return {}
+    from ..engine.access import get_profile
+    return {"profile_content_hash": get_profile(profile_key).content_hash}
+
+
 LIMITATIONS = [
     "car profile only: no truck router; car-denied/heavy-allowed pieces are stored as non-routable records",
     "edge/node keys hash (segment id, piece ordinal, direction), not connector ids (RoadGraph keeps none)",
@@ -112,8 +141,12 @@ def build_tiles(g: RoadGraph, out_dir: Path, *, params: Params | None = None, ti
                 boundaries=None, data_version: str | None = None, vehicle: VehicleMeta | None = None,
                 log=print) -> dict:
     """Write the package; returns the manifest dict. `boundaries` (Morton start codes of tiles 1..) overrides
-    the automatic plan; the two-tile fixture passes `[2**63]` (the line lon = 0)."""
+    the automatic plan; the two-tile fixture passes `[2**63]` (the line lon = 0). The package's profile is
+    the graph's (`g.meta["access_profile"]`, car@1 when absent): an hgv@1 graph gives an hgv@1 package with
+    its own edges, turn arcs, bans and node context."""
     out_dir = Path(out_dir)
+    profile_key = g.meta.get("access_profile", "car@1") if isinstance(g.meta, dict) else "car@1"
+    behaviours, limitations = _profile_text(profile_key)
     params = params or Params.load()
     model = CostModel(g, params)
     n_e, n_n = g.n_edges, g.n_nodes
@@ -274,7 +307,8 @@ def build_tiles(g: RoadGraph, out_dir: Path, *, params: Params | None = None, ti
 
     body = {
         "format": "opennav-tiles", "schema_version": SCHEMA_VERSION, "data_version": data_version,
-        "profile": "car@1", "boundaries": [f"{int(b):016x}" for b in bnd], "proj_lat0": lat0,
+        "profile": profile_key, **profile_fields(profile_key),
+        "boundaries": [f"{int(b):016x}" for b in bnd], "proj_lat0": lat0,
         "traffic_geo_params": {k: getattr(params, k) for k in TRAFFIC_GEO_FIELDS},
         "totals": {"nodes": n_n, "edges": n_e, "arcs": int(len(t_in)), "ghost_arcs": int(cross.sum()),
                    "bans": len(g.banned), "tiles": n_t,
@@ -282,7 +316,7 @@ def build_tiles(g: RoadGraph, out_dir: Path, *, params: Params | None = None, ti
                    "bans_with_vehicle_condition": vehicle.n_bans_with_vehicle},
         "vehicle_metadata": "present" if (vehicle.edge_rules or vehicle.x_edges or vehicle.n_bans_with_vehicle)
         else "absent-or-none-found",
-        "known_behaviours": KNOWN_BEHAVIOURS, "limitations": LIMITATIONS,
+        "known_behaviours": behaviours, "limitations": limitations,
         "build_host": {"python": platform.python_version(), "system": platform.system()},
         "tiles": tiles_meta,
     }
@@ -300,7 +334,12 @@ def manifest_hash(body: dict) -> str:
     return sha256_bytes(json.dumps(b, sort_keys=True, separators=(",", ":")).encode())
 
 
-def build_tiles_from_parquet(segments_parquet: Path, out_dir: Path, *, log=print, **kw) -> dict:
-    """Overture segments parquet -> package, with vehicle metadata preserved where the data has it."""
-    g = build_graph(Path(segments_parquet), log=log)
-    return build_tiles(g, out_dir, vehicle=scan_vehicle_rules(Path(segments_parquet)), log=log, **kw)
+def build_tiles_from_parquet(segments_parquet: Path, out_dir: Path, *, log=print, profile=None, **kw) -> dict:
+    """Overture segments parquet -> package of `profile` (an `engine.access.Profile` or its key; default
+    car@1), with vehicle metadata preserved where the data has it."""
+    from ..engine import access as A
+    if isinstance(profile, str):
+        profile = A.get_profile(profile)
+    profile = profile or A.CAR1
+    g = build_graph(Path(segments_parquet), log=log, profile=profile)
+    return build_tiles(g, out_dir, vehicle=scan_vehicle_rules(Path(segments_parquet), profile), log=log, **kw)

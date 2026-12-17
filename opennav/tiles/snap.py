@@ -210,7 +210,7 @@ def snap_oracle(router, lat: float, lon: float, allow_highway: bool = False):
     """`Router.snap` over `router.store`; returns a `TileSnap` (see router.py for the dataclasses)."""
     from .router import EdgeRef, TileSnap, _project
 
-    k = router._k
+    k = router.snap_k(lat, lon)
     r_max = router.r_max_m
     q = np.array([lat * k[0], lon * k[1]])
     tdist = box_distances(router.store.extents, q, k)

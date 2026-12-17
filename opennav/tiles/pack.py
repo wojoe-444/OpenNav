@@ -462,6 +462,7 @@ class PackedTileStore(TileStore):
             self.tiles = m["tiles"]
             self.boundaries = np.array([int(b, 16) for b in m["boundaries"]], dtype=np.uint64)
             self.proj_lat0 = float(m["proj_lat0"])
+            self._init_projection(m)
             self._entries = [self._hdr.by_path[t["file"]] for t in self.tiles]
             if verify == "full":
                 for t in range(len(self.tiles)):

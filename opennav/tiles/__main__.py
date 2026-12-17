@@ -1,4 +1,4 @@
-"""python -m opennav.tiles build SEGMENTS.parquet OUT_DIR [--tile-edges N]
+"""python -m opennav.tiles build SEGMENTS.parquet OUT_DIR [--tile-edges N] [--profile car@1|hgv@1]
                        | build-streaming SEGMENTS OUT_DIR [--workers N] [--memory-mb MB] [--national ...]
                        | verify PKG_DIR | measure ..."""
 from __future__ import annotations
@@ -32,6 +32,8 @@ def main(argv=None) -> int:
     b.add_argument("parquet")
     b.add_argument("out")
     b.add_argument("--tile-edges", type=int, default=15000)
+    b.add_argument("--profile", choices=["car@1", "hgv@1"], default="car@1",
+                   help="access profile of the package (hgv@1: its own edges, turn arcs, bans and node context)")
     s = sub.add_parser("build-streaming", help="same package, built in bounded memory on all cores (no network); "
                        "input: a parquet file or a directory of *.parquet")
     s.add_argument("parquet")
@@ -40,7 +42,7 @@ def main(argv=None) -> int:
     s.add_argument("--workers", type=int, default=None, help="processes (default: all cores)")
     s.add_argument("--memory-mb", type=int, default=2048, help="memory budget for all processes together")
     s.add_argument("--work-dir", default=None, help="spill directory (default: OUT.work beside OUT)")
-    s.add_argument("--order", choices=["file", "canonical"], default="file")
+    s.add_argument("--order", choices=["canonical", "file"], default="canonical")
     s.add_argument("--traffic", choices=["global", "anchored"], default="global")
     s.add_argument("--anchor", type=_anchor, action="append", default=None, metavar="NAME=W,S,E,N")
     s.add_argument("--national", action="store_true",
@@ -48,19 +50,20 @@ def main(argv=None) -> int:
                         "per-tile projection latitude")
     s.add_argument("--data-version", default=None)
     s.add_argument("--keep-work", action="store_true")
+    s.add_argument("--profile", choices=["car@1", "hgv@1"], default="car@1")
     v = sub.add_parser("verify", help="check the manifest hash chain and every tile's SHA-256 (offline)")
     v.add_argument("package")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "build":
-            m = build_tiles_from_parquet(a.parquet, a.out, tile_target_edges=a.tile_edges)
+            m = build_tiles_from_parquet(a.parquet, a.out, tile_target_edges=a.tile_edges, profile=a.profile)
             print(f"built {m['totals']['tiles']} tiles, data_version {m['data_version']}")
         elif a.cmd == "build-streaming":
             from .stream import build_tiles_streaming
             m = build_tiles_streaming(a.parquet, a.out, tile_target_edges=a.tile_edges, workers=a.workers,
                                       memory_mb=a.memory_mb, work_dir=a.work_dir, order=a.order, traffic=a.traffic,
                                       anchors=a.anchor, national=a.national, data_version=a.data_version,
-                                      keep_work=a.keep_work)
+                                      keep_work=a.keep_work, profile=a.profile)
             print(f"built {m['totals']['tiles']} tiles, data_version {m['data_version']}, "
                   f"stages {m['build_stats']['timings_s']}")
         else:

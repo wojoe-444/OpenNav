@@ -286,7 +286,9 @@ def town(tmp_path_factory):
     return g, Router(g, CostModel(g, Params()))
 
 
-GRAPH_DIGEST = "97e87756a164b6bbafb9029ddcc7d4aa8c6aa4f90f48e6e5e0ed4c5be0a0df38"  # portable; exact on Windows: 75d2e5e8...
+# portable. Graph build 2 (G2, node coordinates from the smallest piece end) only added meta["graph_build"] here:
+# with the old meta this corpus still gives 97e87756... (no connector of it has two different coordinates).
+GRAPH_DIGEST = "8e311c159ef98994639913e7a143ed12c15c3838e81371db37800bc6b2a1d05c"
 SNAP_DIGEST = "4b4739ab24f17c4476fe65c399953c3195dafb13c768f8615687bfce5da76426"
 SEARCH_DIGEST = "dc947afeab890bd8b1d37e53bc10d10b294ee2e6fe23e28da301f9ffb0bb1387"
 

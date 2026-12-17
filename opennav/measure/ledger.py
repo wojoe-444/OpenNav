@@ -30,6 +30,7 @@ LINES = {
     "router": "monolithic Router arrays (turn arcs, snap index)",
     "skeleton": "shared read-only package metadata (manifest, extents, boundaries)",
     "tile_cache": "TileCache: raw tile bytes + derived weight arrays",
+    "path_check": "runtime allowed-edge check (tiles.allowed.PathGuard): tiles read to check returned routes",
     "pages": "native weighted pages + prepared immutable page/transit LRU",
     "overlay": "lower-bound graph / shortcut overlay",
     "snap_index": "snap order ranks and spatial snap blocks",
