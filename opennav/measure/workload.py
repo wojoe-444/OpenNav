@@ -1,0 +1,340 @@
+"""The measured workload: route a trip CSV on the monolithic engine or a tile package, in 1..N processes.
+
+Run by `opennav tiles measure` inside the meter as ``python -m opennav.measure.workload SPEC.json``. The
+coordinator imports only the standard library (no numpy) and, with ``workers > 1``, hands chunks of trips to
+worker processes dynamically (design 9.2); results are written back by trip index so output order and values
+do not depend on scheduling. Each process keeps its own `Ledger`; the coordinator merges them.
+
+Trip CSV: the `opennav batch` input format (``id,origin_lat,origin_lon,destination_lat,destination_lon,
+departure``). Output CSV: ``id,distance_m,duration_s,error``. A failed trip is an error row, never a route.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+from .ledger import Ledger, activate, arrays_nbytes, merge_reports, process_memory
+
+ENGINES = ("monolith", "tiles", "native-tiles")
+
+
+# ---------------------------------------------------------------------------- trips
+def read_trips(path: str, limit: int | None = None) -> list[tuple]:
+    """[(index, id, (lat, lon), (lat, lon), departure_iso) | (index, id, None, None, error)]."""
+    out = []
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        rows = csv.reader(f)
+        header = next(rows)
+        pos = {name: i for i, name in enumerate(header)}
+        need = ("id", "origin_lat", "origin_lon", "destination_lat", "destination_lon", "departure")
+        if any(n not in pos for n in need):
+            raise ValueError(f"{path}: header must contain {', '.join(need)}")
+        for row in rows:
+            if not row or not any(c.strip() for c in row):
+                continue
+            if limit is not None and len(out) >= limit:
+                break
+            i = len(out)
+            try:
+                o = (float(row[pos["origin_lat"]]), float(row[pos["origin_lon"]]))
+                d = (float(row[pos["destination_lat"]]), float(row[pos["destination_lon"]]))
+                out.append((i, row[pos["id"]], o, d, row[pos["departure"]].strip()))
+            except (ValueError, IndexError) as e:
+                out.append((i, row[pos["id"]] if len(row) > pos["id"] else str(i), None, None, f"bad row: {e}"))
+    return out
+
+
+def _departure(text: str) -> datetime:
+    s = text[:-1] + "+00:00" if text[-1:] in "zZ" else text
+    dt = datetime.fromisoformat(s)
+    if dt.utcoffset() is None:
+        raise ValueError(f"departure {text!r} has no UTC offset")
+    return dt
+
+
+# ---------------------------------------------------------------------------- engines (heavy imports here)
+class _Monolith:
+    def __init__(self, spec: dict, ledger: Ledger):
+        from ..engine import Engine
+        from ..engine.graph import RoadGraph
+        from ..engine.summary import route_summary
+        self._route = route_summary
+        ledger.mark_runtime()  # interpreter + numpy/scipy/pyarrow + engine modules, before any data
+        self.stages = {"runtime": process_memory()}
+        t0 = time.perf_counter()
+        if spec.get("graph"):
+            self.engine = Engine(RoadGraph.load(Path(spec["graph"])))
+        else:
+            self.engine = Engine.load(spec.get("region") or "atlanta", log=lambda *_: None)
+        self.load_s = time.perf_counter() - t0
+        eng = self.engine
+        seen: set = set()
+        # shared `seen` set: an array reachable from two components is counted once, under the first
+        ledger.gauge("graph", "monolith", lambda: arrays_nbytes(eng.graph, 2, seen.copy()))
+        g = ledger.line("graph")
+        ledger.set("cost_model", "monolith", 0)
+        ledger.gauge("cost_model", "monolith",
+                     lambda: arrays_nbytes(eng.model, 2, _ids_of(eng.graph)), basis="nbytes")
+        ledger.gauge("router", "monolith",
+                     lambda: arrays_nbytes(eng.router, 2, _ids_of(eng.graph, eng.model)) + _kdtree_bytes(eng.router),
+                     basis="nbytes+model(kdtree nodes)")
+        self.info = {"edges": int(eng.graph.n_edges), "nodes": int(eng.graph.n_nodes), "graph_array_bytes": g}
+        self.stages["loaded"] = process_memory()
+
+    def route(self, o, d, when):
+        return self._route(self.engine, o, d, _departure(when))
+
+    def stats(self) -> dict:
+        return {"stages": self.stages}
+
+
+def _ids_of(*objs) -> set:
+    """ids of arrays already counted under another line, so the next line does not count them again."""
+    seen: set = set()
+    for o in objs:
+        arrays_nbytes(o, 2, seen)
+    return seen
+
+
+def _kdtree_bytes(router) -> int:
+    """cKDTree: its data/indices arrays are exact; its node array is modelled at 64 B/node (scipy's ckdtreenode
+    is 7 x 8 B + padding). Zero when the router has no tree."""
+    for v in vars(router).values():
+        if type(v).__name__ in ("cKDTree", "KDTree"):
+            n = int(getattr(v, "size", 0))
+            return int(v.data.nbytes) + int(v.indices.nbytes) + 64 * max(0, 2 * n // max(1, int(v.leafsize)))
+    return 0
+
+
+class _Tiles:
+    def __init__(self, spec: dict, ledger: Ledger, native: bool):
+        from ..tiles import TileStore
+        from ..tiles.keys import TileError  # noqa: F401  (import cost belongs in the runtime line)
+        if native:
+            from ..tiles.native import NativeTileRouter as R
+        else:
+            from ..tiles import TileRouter as R
+        ledger.mark_runtime()
+        self.stages = {"runtime": process_memory()}
+        t0 = time.perf_counter()
+        store = TileStore(Path(spec["package"]))
+        kw = {"cache_bytes": int(spec["cache_bytes"]), "ledger": ledger}
+        if native:
+            if spec.get("pages"):
+                kw["pages"] = spec["pages"]
+            if spec.get("library"):
+                kw["library"] = spec["library"]
+        self.router = R(store, **kw)
+        self.load_s = time.perf_counter() - t0
+        self.info = {"tiles": store.n_tiles, "edges": sum(t["edges"] for t in store.tiles),
+                     "package_bytes": sum(t["bytes"] for t in store.tiles)}
+        self.stages["loaded"] = process_memory()
+
+    def route(self, o, d, when):
+        r = self.router.route(o, d, _departure(when))
+        return r.distance_m, r.duration_s
+
+    def stats(self) -> dict:
+        r = self.router
+        out = {"stages": self.stages, "cache": dict(r.cache.stats)}
+        for k in ("peak_page_bytes", "page_misses"):
+            if hasattr(r, k):
+                out[k] = getattr(r, k)
+        p = getattr(r, "prepared", None)
+        if p is not None:
+            out["prepared"] = {k: getattr(p, k) for k in ("reads", "bytes_read", "hits", "evictions",
+                                                           "transit_reads", "transit_bytes_read", "bound_bytes")
+                               if hasattr(p, k)}
+        return out
+
+
+def _end_stage(eng) -> dict:
+    eng.stages["end"] = process_memory()
+    return eng.stats()
+
+
+def make_engine(spec: dict, ledger: Ledger):
+    kind = spec["engine"]
+    if kind == "monolith":
+        return _Monolith(spec, ledger)
+    if kind in ("tiles", "native-tiles"):
+        return _Tiles(spec, ledger, native=kind == "native-tiles")
+    raise ValueError(f"engine must be one of {ENGINES}")
+
+
+def _route_trips(eng, trips, ledger: Ledger) -> list[tuple]:
+    out = []
+    for i, tid, o, d, when in trips:
+        if out and "first_route" not in eng.stages:
+            eng.stages["first_route"] = process_memory()
+        if o is None:
+            out.append((i, None, None, when, 0.0, 0.0))
+            continue
+        t0, c0 = time.perf_counter(), time.process_time()
+        try:
+            dist, dur = eng.route(o, d, when)
+            err = ""
+        except MemoryError:
+            raise
+        except Exception as e:  # noqa: BLE001 - every failure becomes a counted error row
+            dist = dur = None
+            err = f"{type(e).__name__}: {e}"[:300]
+        out.append((i, dist, dur, err, (time.perf_counter() - t0) * 1e3, (time.process_time() - c0) * 1e3))
+        ledger.sample()
+    return out
+
+
+# ---------------------------------------------------------------------------- worker processes
+def _worker(wid: int, spec: dict, tasks, results) -> None:
+    ledger = activate(Ledger(f"worker-{wid}"))
+    t0 = time.perf_counter()
+    try:
+        eng = make_engine(spec, ledger)
+    except BaseException as e:  # noqa: BLE001
+        results.put(("fatal", wid, f"{type(e).__name__}: {e}"))
+        return
+    results.put(("ready", wid, eng.load_s, eng.info))
+    while True:
+        chunk = tasks.get()
+        if chunk is None:
+            break
+        ledger.set("io_buffers", "chunk", sum(sys.getsizeof(t) for t in chunk), basis="model(getsizeof)")
+        try:
+            res = _route_trips(eng, chunk, ledger)
+        except MemoryError as e:
+            results.put(("fatal", wid, f"MemoryError: {e}"))
+            return
+        ledger.set("io_buffers", "chunk", 0)
+        results.put(("chunk", wid, res))
+    results.put(("done", wid, ledger.report(), _end_stage(eng), process_memory(), time.perf_counter() - t0))
+
+
+def run(spec: dict) -> dict:
+    ledger = activate(Ledger("coordinator"))
+    ledger.mark_runtime()
+    t_start = time.perf_counter()
+    trips = read_trips(spec["trips"], spec.get("limit"))
+    ledger.set("io_buffers", "trips", sum(sys.getsizeof(t) for t in trips), basis="model(getsizeof)")
+    workers = int(spec.get("workers", 1))
+    results: list = [None] * len(trips)
+    worker_reports, stats, loads, fatal = [], [], [], []
+    info = {}
+    if workers <= 1:
+        ledger.owner = "worker-0 (in coordinator)"
+        eng = make_engine(spec, ledger)
+        loads.append(eng.load_s)
+        info = eng.info
+        t_route = time.perf_counter()
+        for r in _route_trips(eng, trips, ledger):
+            results[r[0]] = r
+        route_wall = time.perf_counter() - t_route
+        stats.append(_end_stage(eng))
+    else:
+        import multiprocessing as mp
+        ctx = mp.get_context(spec.get("start_method") or None)
+        tasks, resq = ctx.Queue(), ctx.Queue()
+        procs = [ctx.Process(target=_worker, args=(w, spec, tasks, resq), daemon=True) for w in range(workers)]
+        for p in procs:
+            p.start()
+        ready = 0
+        while ready < workers:
+            msg = resq.get()
+            if msg[0] == "fatal":
+                fatal.append(msg[2])
+                ready += 1
+                continue
+            ready += 1
+            loads.append(msg[2])
+            info = msg[3]
+        t_route = time.perf_counter()
+        chunk = max(1, int(spec.get("chunk", 500)))
+        for s in range(0, len(trips), chunk):
+            tasks.put(trips[s:s + chunk])
+        for _ in procs:
+            tasks.put(None)
+        done = len(fatal)
+        while done < workers:
+            msg = resq.get()
+            if msg[0] == "chunk":
+                for r in msg[2]:
+                    results[r[0]] = r
+            elif msg[0] == "done":
+                done += 1
+                worker_reports.append(msg[2])
+                stats.append({"worker": msg[1], **msg[3], "final_process_memory": msg[4], "worker_s": msg[5]})
+            elif msg[0] == "fatal":
+                done += 1
+                fatal.append(msg[2])
+        route_wall = time.perf_counter() - t_route
+        for p in procs:
+            p.join(30)
+    # ---- output, in input order
+    ok = err = missing = 0
+    lat, cpu = [], []
+    errors: dict[str, int] = {}
+    h = hashlib.sha256()
+    out_path = spec.get("output")
+    f = open(out_path, "w", newline="", encoding="utf-8") if out_path else None
+    w = csv.writer(f) if f else None
+    if w:
+        w.writerow(["id", "distance_m", "duration_s", "error"])
+    for t, r in zip(trips, results):
+        if r is None:
+            missing += 1
+            row = [t[1], "", "", "not routed (worker failed)"]
+        elif r[3]:
+            err += 1
+            kind = r[3].split(":")[0]
+            errors[kind] = errors.get(kind, 0) + 1
+            row = [t[1], "", "", r[3]]
+        else:
+            ok += 1
+            lat.append(r[4])
+            cpu.append(r[5])
+            row = [t[1], repr(round(r[1], 3)), repr(round(r[2], 3)), ""]
+        h.update(",".join(row).encode() + b"\n")
+        if w:
+            w.writerow(row)
+    if f:
+        f.close()
+    lat.sort()
+    cpu.sort()
+
+    def pct(xs, q):
+        return round(xs[min(len(xs) - 1, int(q * len(xs)))], 3) if xs else None
+
+    coord = ledger.report()
+    reports = [coord] + worker_reports
+    return {
+        "engine": spec["engine"], "workers": workers, "trips": len(trips), "routed": ok, "errors": err,
+        "not_routed": missing, "error_kinds": errors, "fatal": fatal, "info": info,
+        "load_s": [round(x, 3) for x in loads], "route_wall_s": round(route_wall, 3),
+        "total_wall_s": round(time.perf_counter() - t_start, 3),
+        "latency_ms": {"mean": round(sum(lat) / len(lat), 3) if lat else None, "p50": pct(lat, 0.5),
+                       "p95": pct(lat, 0.95), "p99": pct(lat, 0.99), "max": lat[-1] if lat else None},
+        "cpu_ms_per_route": {"mean": round(sum(cpu) / len(cpu), 3) if cpu else None, "p50": pct(cpu, 0.5)},
+        "output_sha256": h.hexdigest(), "ledger": merge_reports(reports), "router_stats": stats,
+        "coordinator_process_memory": process_memory(),
+    }
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    spec = json.loads(Path(argv[0]).read_text())
+    try:
+        res = run(spec)
+        code = 0 if not res["fatal"] else 3
+    except MemoryError as e:
+        res, code = {"fatal": [f"MemoryError: {e}"]}, 4
+    Path(spec["result"]).write_text(json.dumps(res, indent=1, default=str))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

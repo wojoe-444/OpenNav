@@ -5,7 +5,8 @@ Times a whole batch command (process startup, input, snapping, routing, output),
 output CSV by streaming it against the input CSV, and reports hardware, throughput and, on Linux
 cgroup v2, whether the 2 CPU / 1,000,000,000 byte / no-swap limits were actually enforced.
 
-Standard library only. Memory use of the harness itself is O(1) in the row count.
+Standard library only (plus `opennav.measure.cgroup`, itself standard-library only). Memory use of the
+harness itself is O(1) in the row count.
 
     python benchmarks/batch_benchmark.py --synthetic --rows 2000          # portable smoke test
     python benchmarks/batch_benchmark.py --command "opennav batch {input} {output}" \
@@ -35,6 +36,12 @@ import time
 from datetime import datetime
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+# cgroup v2 readers live in the package (shared with `opennav tiles measure`); opennav.measure is
+# standard-library only, so this harness stays dependency-free. In a checkout, use the checkout's own copy.
+if (Path(__file__).resolve().parents[1] / "opennav" / "measure" / "cgroup.py").exists():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from opennav.measure.cgroup import _cgroup_dir, _cpu_limit, _cpuset_count, _kv, _read, cgroup_snapshot  # noqa: E402,F401
 
 INPUT_HEADER = ["id", "origin_lat", "origin_lon", "destination_lat", "destination_lon", "departure"]
 OUTPUT_HEADER = ["id", "distance_m", "duration_s", "error"]
@@ -291,13 +298,6 @@ def validate_output(input_path: Path, output_path: Path) -> Validation:
 
 # ---------------------------------------------------------------- environment / hardware
 
-def _read(path: str) -> str | None:
-    try:
-        return Path(path).read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-
-
 def hardware_report() -> dict:
     info: dict = {"platform": platform.platform(), "machine": platform.machine(),
                   "python": platform.python_version(), "logical_cpus": os.cpu_count()}
@@ -324,69 +324,6 @@ def dir_size_bytes(path: Path) -> int:
     if path.is_file():
         return path.stat().st_size
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
-
-
-def _cgroup_dir() -> Path | None:
-    """The cgroup v2 directory this process runs in, or None."""
-    line = _read("/proc/self/cgroup")
-    if not line or not Path("/sys/fs/cgroup/cgroup.controllers").exists():
-        return None
-    for entry in line.splitlines():
-        if entry.startswith("0::"):
-            return Path("/sys/fs/cgroup") / entry[3:].lstrip("/")
-    return None
-
-
-def _cpu_limit(cpu_max: str | None) -> float | None:
-    if not cpu_max:
-        return None
-    quota, _, period = cpu_max.partition(" ")
-    if quota == "max" or not period.strip().isdigit() or not quota.isdigit() or int(period) == 0:
-        return None
-    return int(quota) / int(period)
-
-
-def _cpuset_count(text: str | None) -> int | None:
-    """Number of CPUs in a cpuset list such as '0-1,4'; None when unreadable or empty."""
-    if not text:
-        return None
-    total = 0
-    try:
-        for part in text.split(","):
-            lo, _, hi = part.partition("-")
-            total += int(hi or lo) - int(lo) + 1
-    except ValueError:
-        return None
-    return total or None
-
-
-def _kv(cg: Path, name: str) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for line in (_read(str(cg / name)) or "").splitlines():
-        k, _, val = line.partition(" ")
-        if val.strip().isdigit():
-            out[k] = int(val)
-    return out
-
-
-def cgroup_snapshot(cg: Path | None = None) -> dict:
-    """Limits and counters of the cgroup we run in; every missing value is None, never guessed."""
-    cg = cg or _cgroup_dir()
-    if cg is None:
-        return {"available": False}
-
-    def num(name: str) -> int | None:
-        t = _read(str(cg / name))
-        return int(t) if t and t.isdigit() else None
-
-    cpu_stat = _kv(cg, "cpu.stat")
-    return {"available": True, "path": str(cg), "memory_max": _read(str(cg / "memory.max")),
-            "memory_swap_max": _read(str(cg / "memory.swap.max")), "cpu_max": _read(str(cg / "cpu.max")),
-            "cpuset_cpus": _read(str(cg / "cpuset.cpus.effective")),
-            "memory_peak": num("memory.peak"), "memory_current": num("memory.current"),
-            "memory_swap_current": num("memory.swap.current"),
-            "cpu_usage_usec": cpu_stat.get("usage_usec"), "cpu_throttled": cpu_stat.get("nr_throttled"),
-            "events": _kv(cg, "memory.events")}
 
 
 def enforcement_report(before: dict, after: dict, *, children_peak_rss: int | None = None,

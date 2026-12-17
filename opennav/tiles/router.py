@@ -27,6 +27,7 @@ import numpy as np
 from ..engine.graph import F_LINK, TRUNK
 from ..engine.profile import Params
 from ..engine.search import traversed_fractions
+from ..measure.ledger import active_ledger
 from .keys import NONE32, SearchLimitError, SnapError
 from .snap import SnapOrder, snap_oracle
 from .store import TileCache, TileStore
@@ -66,15 +67,17 @@ class TileRoute:
 class TileRouter:
     def __init__(self, store: TileStore, params: Params | None = None, *, cache_bytes: int = 150_000_000,
                  r_max_m: float = 2000.0, max_states: int = 5_000_000, snap_mode: str = "oracle",
-                 snap_order: bool | None = None):
-        """`snap_order`: None = use the package's sidecar if present, True = require it, False = ignore it."""
+                 snap_order: bool | None = None, ledger=None):
+        """`snap_order`: None = use the package's sidecar if present, True = require it, False = ignore it.
+        `ledger`: an `opennav.measure.Ledger` (default: the process's active one, normally none)."""
         if snap_mode not in ("oracle", "radius"):
             raise ValueError(f"snap_mode must be 'oracle' or 'radius', not {snap_mode!r}")
         self.snap_mode = snap_mode
         self.store = store
         self.params = params or Params.load()
         store.check_params(self.params)
-        self.cache = TileCache(store, cache_bytes)
+        self.ledger = ledger if ledger is not None else active_ledger()
+        self.cache = TileCache(store, cache_bytes, ledger=self.ledger)
         self.r_max_m = r_max_m
         self.max_states = max_states
         lat0 = store.proj_lat0
@@ -83,6 +86,15 @@ class TileRouter:
         self.snap_pages = None
         if snap_order or (snap_order is None and SnapOrder.exists(store)):
             self.snap_order = SnapOrder(store)
+        if self.ledger is not None:
+            self._register_ledger()
+
+    def _register_ledger(self) -> None:
+        led, key, store = self.ledger, id(self), self.store
+        led.set("skeleton", key, store.extents.nbytes + store.boundaries.nbytes
+                + (store.root / "manifest.json").stat().st_size, basis="nbytes+model(manifest file size)")
+        led.gauge("snap_index", (key, "order"), lambda: self.snap_order.bytes if self.snap_order else 0)
+        led.gauge("snap_index", (key, "pages"), lambda: self.snap_pages.resident if self.snap_pages else 0)
 
     # ------------------------------------------------------------------ snapping
     def snap(self, lat: float, lon: float, allow_highway: bool = False) -> TileSnap:

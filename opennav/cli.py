@@ -12,6 +12,7 @@
   opennav data build [--region atlanta]  download OSM road data (Overture) and build the graph
   opennav region list|inspect NAME|download NAME|update NAME|remove NAME --yes   manage local region data
   opennav serve [--port 8765]            local web app: official vs modeled routes, for visual review
+  opennav tiles build|verify|measure ... tile packages; `measure` runs routes under a memory meter (docs/measurement.md)
 """
 
 from __future__ import annotations
@@ -127,6 +128,9 @@ def main(argv: list[str] | None = None) -> int:
     from .manage import add_arguments as add_region_arguments
     add_region_arguments(sub)
 
+    tl = sub.add_parser("tiles", add_help=False, help="tile packages: build, verify, measure (see docs/measurement.md)")
+    tl.add_argument("tiles_args", nargs=argparse.REMAINDER)
+
     sv = sub.add_parser("serve", help="local web viewer: official vs modeled routes")
     sv.add_argument("--port", type=int, default=8765)
     sv.add_argument("--host", default="127.0.0.1", help="interface to bind (default: this machine only)")
@@ -134,6 +138,12 @@ def main(argv: list[str] | None = None) -> int:
     sv.add_argument("--warm", metavar="CASE", help="run the model for this case at startup")
 
     args = ap.parse_args(argv)
+    if args.cmd == "tiles":
+        if args.tiles_args[:1] == ["measure"]:  # standard-library launcher: no numpy outside the meter
+            from .measure.cli import main as measure_main
+            return measure_main(args.tiles_args[1:])
+        from .tiles.__main__ import main as tiles_main
+        return tiles_main(args.tiles_args)
     try:
         if args.cmd == "serve":
             from .viewer.server import serve
