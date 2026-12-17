@@ -105,7 +105,7 @@ laptop with 8 cores, using Python 3.12, one run per row unless stated. The base 
 |---|---|
 | car@1 vs the old `car_access`, synthetic corpus | 24,000 / 24,000 equal (100 %) |
 | car@1 vs the old `car_access`, every Atlanta directed piece | 1,083,348 evaluated, **0 mismatches**; 1,010,903 allowed |
-| Atlanta access digest, graph digest, ban digest vs base code | equal (`866e155e...`, `10c9107f...`, `3b9833fd...`; 4,209 bans) |
+| Atlanta access digest, graph digest, ban digest vs base code | equal (`866e155e...`, `10c9107f...`, `3b9833fd...`; 4,209 bans). Graph build 2 later moved node coordinates (docs/tile-gates.md, G2): the graph digest is now `62ea326a...`; access and ban digests unchanged |
 | Car view of the union package vs base `build_graph` | graph digest equal |
 | hgv view of the union package vs `build_graph(profile=HGV1)` | graph digest equal (`fa418626...`; 1,006,356 edges, 4,101 bans) |
 | **Car-denied, hgv-allowed directed pieces (group B)** | **2,556** |

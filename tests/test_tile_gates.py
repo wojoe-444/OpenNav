@@ -440,7 +440,9 @@ def test_runtime_path_guard_counts_checks_and_fails_closed(fx, monkeypatch):
     store, params = fx["store"], fx["params"]
     router = TileRouter(store, params, path_check="all")
     good = router.route(near("A"), near("H"), WHEN)
-    assert router.path_guard.stats() == {"mode": "all", "routes": 1, "checked": 1, "violations": 0}
+    stats = router.path_guard.stats()
+    assert {k: stats[k] for k in ("mode", "routes", "checked", "violations")} == \
+        {"mode": "all", "routes": 1, "checked": 1, "violations": 0} and stats["seconds"] >= 0
     # a corrupted unpack: drop an edge from the middle, so a turn that is not stored appears
     bad = type(good)(**{**good.__dict__, "edges": good.edges[:1] + good.edges[2:]})
     with pytest.raises(PathViolationError, match="not allowed"):
@@ -450,7 +452,8 @@ def test_runtime_path_guard_counts_checks_and_fails_closed(fx, monkeypatch):
     sampled = PathGuard(store, "sample:3")
     for _ in range(7):
         sampled(good)
-    assert sampled.stats() == {"mode": "sample:3", "routes": 7, "checked": 3, "violations": 0}
+    assert {k: sampled.stats()[k] for k in ("routes", "checked", "violations")} == \
+        {"routes": 7, "checked": 3, "violations": 0}
     off = PathGuard(store, "off")
     off(bad)
     assert off.stats()["checked"] == 0 and off.stats()["routes"] == 1
@@ -474,4 +477,5 @@ def test_native_router_runs_the_runtime_path_guard(grid, tmp_path):
             n += 1
         except SnapError:
             continue
-    assert n >= 20 and router.path_guard.stats() == {"mode": "all", "routes": n, "checked": n, "violations": 0}
+    st = router.path_guard.stats()
+    assert n >= 20 and (st["routes"], st["checked"], st["violations"]) == (n, n, 0)

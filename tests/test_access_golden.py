@@ -345,7 +345,8 @@ ATLANTA = {  # frozen with the code at c212efd on the local Atlanta segments (35
     "pieces": 1083348, "allowed": 1010903,
     "access_digest": "866e155e6b56ba231599498e14c79ee530142a9af7e635c1ddbd3271e7859b8c",
     "edges": 1010903, "bans": 4209,
-    "graph_digest": "10c9107f4a17f8673b35b932ccadf5a87e0fd2aa0aa21f300a206b766a252bcc",
+    # graph build 2 (node coordinates from the smallest piece end); graph build 1 at c212efd was 10c9107f...
+    "graph_digest": "62ea326a6be85d3f11782bea34940ceec04d04e04fec228097621c3a6bf83201",
     "banned_digest": "3b9833fd6668f7193f839d1506d5b356b594b472e0e2b8030e06f9dc52d23006",
 }
 

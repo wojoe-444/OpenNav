@@ -95,9 +95,9 @@ def car_access(rules, frac: float, direction: str) -> tuple[bool, int]:
 # one) whose meta["graph_build"] differs is stale and must be rebuilt.
 #   1: a connector's coordinates were those of the first piece end seen in file order (row-order dependent)
 #   2: they are those of its smallest (segment id, piece, end) piece end: order-independent, the same rule as
-#      the streaming tile builder's canonical order (opennav/tiles/stream.py, `_end_sort_cols`). Moved 87,304
-#      of 435,503 Atlanta nodes by a median 1.8 cm, at most 2.6 m (docs/tile-gates.md, G2). Edge geometry,
-#      lengths and keys are unchanged.
+#      the streaming tile builder's canonical order (opennav/tiles/stream.py, `_end_sort_cols`). Moved 87,126
+#      of 435,503 Atlanta nodes (measured): median 1.8 cm, p99 41 cm, max 2.98 m (docs/tile-gates.md, G2).
+#      Edge geometry, lengths, bearings and keys are unchanged.
 GRAPH_BUILD = 2
 NODE_COORDS = "smallest (segment id, piece, end)"
 

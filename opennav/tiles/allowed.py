@@ -14,6 +14,7 @@ check touches every tile on the route through the given cache.
 from __future__ import annotations
 
 import os
+from time import perf_counter
 
 from .keys import NONE32, TileIntegrityError
 from .store import TileCache, TileStore
@@ -111,6 +112,7 @@ class PathGuard:
         self._store, self._cache_bytes, self._ledger = store, cache_bytes, ledger
         self._checker = None
         self.routes = self.checked = self.violations = 0
+        self.seconds = 0.0                  # wall time spent checking
 
     def __call__(self, route):
         n = self.routes
@@ -119,11 +121,14 @@ class PathGuard:
             if self._checker is None:
                 self._checker = PathChecker(self._store, self._cache_bytes, ledger=self._ledger)
             self.checked += 1
+            t0 = perf_counter()
             bad = self._checker.violations(route.edges)
+            self.seconds += perf_counter() - t0
             if bad:
                 self.violations += 1
                 raise PathViolationError(f"route uses edges or turns not allowed for the profile: {bad[:3]}")
         return route
 
     def stats(self) -> dict:
-        return {"mode": self.mode, "routes": self.routes, "checked": self.checked, "violations": self.violations}
+        return {"mode": self.mode, "routes": self.routes, "checked": self.checked, "violations": self.violations,
+                "seconds": round(self.seconds, 6)}
