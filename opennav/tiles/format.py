@@ -67,8 +67,21 @@ def encode_tile(header: dict, columns: dict[str, np.ndarray]) -> bytes:
     return bytes(out)
 
 
-def decode_tile(buf: bytes) -> tuple[dict, dict[str, np.ndarray]]:
-    """Parse. Arrays are read-only views onto `buf` (which the caller must keep alive)."""
+_DTYPES: dict[str, np.dtype] = {}
+
+
+def _dtype(text: str) -> np.dtype:
+    dt = _DTYPES.get(text)
+    if dt is None:
+        dt = np.dtype(text)
+        if len(_DTYPES) < 256:
+            _DTYPES[text] = dt
+    return dt
+
+
+def tile_layout(buf: bytes) -> tuple[dict, dict[str, tuple[np.dtype, list, int, int]]]:
+    """Parse and check the header of `buf` without building arrays: (header, {column: (dtype, shape, offset,
+    count)}). Raises exactly what `decode_tile` raises for a bad header or column."""
     if len(buf) < 12 or buf[:8] != MAGIC:
         raise TileIntegrityError("not a tile file (bad magic)")
     (hlen,) = struct.unpack("<I", buf[8:12])
@@ -80,13 +93,31 @@ def decode_tile(buf: bytes) -> tuple[dict, dict[str, np.ndarray]]:
         raise TileIntegrityError(f"tile header is not valid JSON: {e}") from None
     if header.get("schema") != SCHEMA_VERSION:
         raise TileIntegrityError(f"unsupported tile schema {header.get('schema')!r} (this reader: {SCHEMA_VERSION})")
-    cols = {}
+    layout = {}
+    size = len(buf)
     for name, m in header["columns"].items():
-        dt = np.dtype(m["dtype"])
+        dt = _dtype(m["dtype"])
         if dt.byteorder == ">":
             raise TileIntegrityError(f"column {name} is big-endian")
-        count = math.prod(m["shape"]) if m["shape"] else 1
-        if m["offset"] < 0 or m["offset"] + count * dt.itemsize > len(buf) or count * dt.itemsize != m["nbytes"]:
+        shape = m["shape"]
+        count = (shape[0] if len(shape) == 1 else math.prod(shape)) if shape else 1
+        offset = m["offset"]
+        if offset < 0 or offset + count * dt.itemsize > size or count * dt.itemsize != m["nbytes"]:
             raise TileIntegrityError(f"column {name} lies outside the file")
-        cols[name] = np.frombuffer(buf, dtype=dt, count=count, offset=m["offset"]).reshape(m["shape"])
-    return header, cols
+        layout[name] = (dt, shape, offset, count)
+    return header, layout
+
+
+def layout_columns(buf: bytes, layout: dict) -> dict[str, np.ndarray]:
+    """The arrays of a `tile_layout`: read-only views onto `buf`."""
+    cols = {}
+    for name, (dt, shape, offset, count) in layout.items():
+        array = np.frombuffer(buf, dtype=dt, count=count, offset=offset)
+        cols[name] = array if len(shape) == 1 else array.reshape(shape)
+    return cols
+
+
+def decode_tile(buf: bytes) -> tuple[dict, dict[str, np.ndarray]]:
+    """Parse. Arrays are read-only views onto `buf` (which the caller must keep alive)."""
+    header, layout = tile_layout(buf)
+    return header, layout_columns(buf, layout)
