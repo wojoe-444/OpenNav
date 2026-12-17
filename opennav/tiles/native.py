@@ -315,8 +315,8 @@ class NativeTileRouter(TileRouter):
         if not (0 <= self.max_states <= NONE32 and store.n_tiles < NONE32 and self.cache.max_bytes >= 0):
             raise ValueError('invalid state limit, tile count or cache size')
         self.library = _library(library or tile_library_path())
-        self.prepared = (QueryPages(store, pages, self.params, self.page_budget, library=self.library)
-                         if pages is not None else None)
+        self.prepared = (QueryPages(store, pages, self.params, self.page_budget, library=self.library,
+                                    profile=self.profile) if pages is not None else None)
         if self.prepared and self.prepared.snap_entries is not None and self.snap_mode == 'oracle':
             from .snap_pages import SnapPages
             self.snap_pages = SnapPages(pages, self.prepared.snap_entries, store.n_tiles, raw_bytes)
