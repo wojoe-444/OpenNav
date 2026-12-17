@@ -457,5 +457,7 @@ def test_measure_real_cgroup_two_workers(grid, tmp_path):
     assert rep["checks"]["completed"]["ok"] and rep["checks"]["no_oom"]["ok"]
     assert m["pgmajfault"] is not None and m["steady"]["smaps"]["processes"] >= 1
     io = [s["file_io"] for s in rep["workload"]["router_stats"]]
-    assert all(s["policy"] == "pread + fadvise(DONTNEED)" and s["drops"] >= s["reads"] > 0 for s in io), io
+    # one 500-trip chunk: a worker may get no work, so only the sum of reads must be positive
+    assert all(s["policy"] == "pread + fadvise(DONTNEED)" and s["drops"] >= s["reads"] for s in io), io
+    assert sum(s["reads"] for s in io) > 0, io
     print(json.dumps({k: rep[k] for k in ("checks", "ledger_vs_meter")}, indent=1))
