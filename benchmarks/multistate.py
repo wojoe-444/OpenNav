@@ -1,0 +1,643 @@
+"""Multi-state package measurements: docs/national-tiles.md work-plan step 8 (G7a, G7b, G8, G6 proxy, P8).
+
+Results and commands are in docs/multistate-results.md. Every phase is offline and runs in its own process:
+
+    clip      SRC.parquet OUT.parquet --bbox W,S,E,N     rows whose bbox meets the box (the rows a region fetch
+                                                       keeps, and the rows an anchor replays)
+    prepare   PKG PAGES [--bounds-cell DEG ...]         native query sidecar: pages, snap blocks, transit cores,
+                                                       lower-bound graph (timed)
+    bounds    PKG PAGES --bounds-cell DEG               recompute only the lower-bound graph of a sidecar
+    trips     PKG OUT.csv --n N [--bbox ...]             trips stratified by great-circle length
+    native    PKG PAGES TRIPS.csv OUT.json              native tile router, one process; per-trip CPU, latency,
+                                                       logical and OS bytes read; failures counted
+    oracle    TRIPS.csv NATIVE.json OUT.json --parquet P | --graph G
+                                                       monolithic Router on a clip: independent snaps and
+                                                       replayed native snaps (matched)
+    compare   A.json B.json                             route signatures of two runs of the same trips
+    columns   PKG_A PKG_B [--bbox ...]                  P8 on stored columns: A's edges looked up in B by key
+    diskread  FILE                                      uncached random-read rate (Windows: FILE_FLAG_NO_BUFFERING)
+    workers   PKG PAGES TRIPS.csv OUT.json --workers 2   G6 proxy: two worker processes, tree working set
+
+Nothing here is a cgroup measurement: memory figures are Windows working sets (docs/national-tiles.md 8.2).
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+T_IMPORT = time.perf_counter()
+
+CLASSES = (("local", 0.0, 25.0), ("regional", 25.0, 150.0), ("long", 150.0, 5000.0))
+
+
+def _bbox(text):
+    w, s, e, n = (float(x) for x in text.split(","))
+    return w, s, e, n
+
+
+def haversine_km(a, b):
+    la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    return 2 * 6371.0088 * math.asin(math.sqrt(h))
+
+
+# ---------------------------------------------------------------------------------------------- clip
+def clip(args):
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    w, s, e, n = args.bbox
+    pf = pq.ParquetFile(args.src)
+    writer, rows = None, 0
+    t0 = time.perf_counter()
+    for i in range(pf.metadata.num_row_groups):
+        t = pf.read_row_group(i)
+        bb = t.column("bbox")
+        m = pc.and_(pc.and_(pc.less_equal(pc.struct_field(bb, "xmin"), e), pc.greater_equal(pc.struct_field(bb, "xmax"), w)),
+                    pc.and_(pc.less_equal(pc.struct_field(bb, "ymin"), n), pc.greater_equal(pc.struct_field(bb, "ymax"), s)))
+        t = t.filter(m)
+        if t.num_rows:
+            if writer is None:
+                writer = pq.ParquetWriter(args.out, t.schema)
+            writer.write_table(t, row_group_size=131_072)
+            rows += t.num_rows
+    if writer:
+        writer.close()
+    return dict(rows=rows, bbox=list(args.bbox), wall_s=time.perf_counter() - t0)
+
+
+# ---------------------------------------------------------------------------------------------- prepare
+def prepare(args):
+    import psutil
+    from opennav.tiles import TileStore
+    from opennav.tiles.native_pages import prepare_bounds, prepare_pages
+
+    proc = psutil.Process()
+    t0, c0 = time.perf_counter(), time.process_time()
+    store = TileStore(args.pkg)
+    limits = dict(max_tiles=args.max_tiles, max_ghosts=args.max_ghosts, max_groups=args.max_groups,
+                  max_arcs=args.max_arcs)
+    log = (lambda m: print(f"[{time.perf_counter() - t0:8.1f}s] {m}", flush=True))
+    if args.phase == "bounds":
+        stats = prepare_bounds(store, args.pages, cell_deg=args.bounds_cell, limits=limits, workers=args.workers,
+                               log=log)
+    else:
+        stats = prepare_pages(store, args.pages, fine_bounds=args.fine_bounds, snap_index=True, transit_core=True,
+                              bounds_cell_deg=args.bounds_cell, bounds_limits=limits, workers=args.workers, log=log)
+    files = {f.name: f.stat().st_size for f in Path(args.pages).iterdir()}
+    info = proc.memory_info()
+    return dict(wall_s=time.perf_counter() - t0, cpu_s=time.process_time() - c0, tiles=store.n_tiles,
+                edges=store.manifest["totals"]["edges"], package_bytes=sum(t["bytes"] for t in store.tiles),
+                sidecar_files=files, sidecar_bytes=sum(files.values()),
+                peak_wset_mb=getattr(info, "peak_wset", info.rss) / 1e6, **stats)
+
+
+# ---------------------------------------------------------------------------------------------- trips
+def trips(args):
+    import numpy as np
+    from opennav.tiles import TileStore
+
+    rng = np.random.default_rng(args.seed)
+    store = TileStore(args.pkg)
+    ext = store.extents                     # per tile: lat_min, lat_max, lon_min, lon_max
+    edges = np.array([t["edges"] for t in store.tiles], dtype=np.float64)
+    if args.bbox:
+        w, s, e, n = args.bbox
+        keep = (ext[:, 1] >= s) & (ext[:, 0] <= n) & (ext[:, 3] >= w) & (ext[:, 2] <= e)
+        edges = np.where(keep, edges, 0.0)
+    want = rng.multinomial(args.pool, edges / edges.sum())
+    pool = []
+    for t in np.flatnonzero(want):
+        tile = store.load(int(t))
+        lat, lon = tile.c["node_lat"], tile.c["node_lon"]
+        if args.bbox:
+            ok = np.flatnonzero((lat >= s) & (lat <= n) & (lon >= w) & (lon <= e))
+        else:
+            ok = np.arange(len(lat))
+        if not len(ok):
+            continue
+        for i in rng.choice(ok, size=int(want[t]), replace=True):
+            pool.append((round(float(lat[i]) + rng.uniform(-2e-4, 2e-4), 7),
+                         round(float(lon[i]) + rng.uniform(-2e-4, 2e-4), 7)))
+        del tile
+    pool = np.array(pool)
+    mix = [(name, lo, hi, share) for (name, lo, hi), share in zip(CLASSES, args.mix)]
+    counts = [int(round(args.n * m[3] / sum(args.mix))) for m in mix]
+    counts[-1] += args.n - sum(counts)
+    start = datetime.fromisoformat(args.start)
+    rows = []
+    for (name, lo, hi, _), count in zip(mix, counts):
+        got, tries = 0, 0
+        while got < count:
+            tries += 1
+            if tries > 2000 * max(1, count):
+                raise SystemExit(f"cannot draw {count} {name} trips from the pool")
+            a = pool[rng.integers(len(pool))]
+            # distance-targeted destination: try a few random pool points and keep the first in range
+            cand = pool[rng.integers(len(pool), size=256)]
+            d = np.array([haversine_km(a, b) for b in cand])
+            ok = np.flatnonzero((d >= lo) & (d < hi))
+            if not len(ok):
+                continue
+            b = cand[ok[0]]
+            minute = int(rng.integers(0, 7 * 1440)) if args.minutes == 0 else len(rows) % args.minutes
+            when = start + timedelta(minutes=minute)
+            rows.append((len(rows), float(a[0]), float(a[1]), float(b[0]), float(b[1]), when.isoformat(), name,
+                         round(float(d[ok[0]]), 3)))
+            got += 1
+    order = rng.permutation(len(rows))
+    with open(args.out, "w", newline="") as f:
+        wr = csv.writer(f)
+        # `opennav batch` input columns first, so `opennav tiles measure --trips` reads the same file
+        wr.writerow(("id", "origin_lat", "origin_lon", "destination_lat", "destination_lon", "departure", "class",
+                     "gc_km"))
+        for new, i in enumerate(order):
+            wr.writerow((new, *rows[i][1:]))
+    return dict(trips=len(rows), pool=len(pool), by_class=dict(zip([m[0] for m in mix], counts)))
+
+
+def read_trips(path, limit=None):
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    if limit:
+        rows = rows[:limit]
+    return [dict(id=int(r["id"]), o=(float(r["origin_lat"]), float(r["origin_lon"])),
+                 d=(float(r["destination_lat"]), float(r["destination_lon"])), when=datetime.fromisoformat(r["departure"]),
+                 cls=r.get("class", ""), gc_km=float(r.get("gc_km") or 0)) for r in rows]
+
+
+def signature(keys, cost, distance, duration):
+    digest = hashlib.sha256(b"".join(int(k).to_bytes(8, "little") for k in keys)).hexdigest()
+    return dict(path=digest, cost=cost, distance=distance, duration=duration)
+
+
+def quantise(when, keys):
+    """Nearest stored time key (same weekday class, minute of day), keys = minutes of day."""
+    m = when.hour * 60 + when.minute
+    best = min(keys, key=lambda k: (abs(k - m), k))
+    return when.replace(hour=best // 60, minute=best % 60, second=0, microsecond=0)
+
+
+def _percentiles(values, ps=(50, 90, 95, 99)):
+    import numpy as np
+    if not values:
+        return {}
+    return {f"p{p}": float(np.percentile(values, p)) for p in ps}
+
+
+# ---------------------------------------------------------------------------------------------- native
+def native(args):
+    import numpy as np
+    import psutil
+    from opennav.tiles import SearchLimitError, SnapError, TileStore
+    from opennav.tiles.native import NativeTileRouter
+
+    proc = psutil.Process()
+    born = proc.create_time()
+    t_ready0 = time.perf_counter()
+    store = TileStore(args.pkg)
+    router = NativeTileRouter(store, cache_bytes=args.cache_bytes, pages=args.pages, max_states=args.max_states)
+    ready_wall = time.time() - born            # process creation -> router ready (includes interpreter + imports)
+    load_s = time.perf_counter() - t_ready0
+    loaded_rss = proc.memory_info().rss
+    items = read_trips(args.trips, args.limit)
+    if args.only_class:
+        items = [t for t in items if t["cls"] == args.only_class]
+    keys = [int(k) for k in args.quantise.split(",")] if args.quantise else None
+    prepared, blocks = router.prepared, router.snap_pages
+    replay = None
+    if args.replay_snaps:
+        # route with another run's snaps (edge keys + fractions): isolates routing from snapping (projection R5)
+        from opennav.tiles.router import EdgeRef, TileSnap
+        replay = {r["id"]: r.get("snaps") for r in json.loads(Path(args.replay_snaps).read_text())["trips"]}
+        where = {}
+        wanted = {int(k) for snaps in replay.values() if snaps for s in snaps for k, _ in s}
+        for t in range(store.n_tiles):
+            ek = store.load(t).c["edge_key"]
+            for local in np.flatnonzero(np.isin(ek, np.fromiter(wanted, dtype=np.uint64))):
+                where[int(ek[local])] = (t, int(local))
+
+        def replayed(snap):
+            return TileSnap(lat=0.0, lon=0.0, dist_m=0.0, tie=False, piece_key=0,
+                            edges=[(EdgeRef(*where[int(k)], int(k)), float(f)) for k, f in snap])
+
+    def counters():
+        io = proc.io_counters()
+        return (router.cache.stats.get("bytes_read", 0), prepared.bytes_read if prepared else 0,
+                prepared.transit_bytes_read if prepared and prepared.transit_entries is not None else 0,
+                blocks.bytes_read if blocks is not None else 0, io.read_bytes, io.read_count)
+
+    results = []
+    first_query_s = None
+    t_all, c_all = time.perf_counter(), time.process_time()
+    for trip in items:
+        c0, w0, k0 = time.process_time(), time.perf_counter(), counters()
+        rec = dict(id=trip["id"], cls=trip["cls"], gc_km=trip["gc_km"])
+        try:
+            if replay is not None:
+                if not replay.get(trip["id"]):
+                    raise SnapError("no snaps to replay")
+                src, dst = (replayed(x) for x in replay[trip["id"]])
+            else:
+                src = router.snap(*trip["o"])
+                dst = router.snap(*trip["d"])
+            rec["snaps"] = [[[int(r.key), float(f)] for r, f in s.edges] for s in (src, dst)]
+            rec["tie"] = bool(src.tie or dst.tie)
+            when = quantise(trip["when"], keys) if keys else trip["when"]
+            route = router.search(src, dst, when)
+            rec.update(status="ok", **signature((e.key for e in route.edges), route.cost, route.distance_m,
+                                                 route.duration_s),
+                       tiles=route.tiles_touched, states=route.states, sweeps=router.last_sweeps,
+                       expansions=int(router.last_expansions), edges=len(route.edges))
+            if args.keep_keys:
+                rec["keys"] = [int(e.key) for e in route.edges]
+        except SnapError as e:
+            rec.update(status="no_route" if "no route" in str(e) else "snap_error", error=str(e)[:200])
+        except SearchLimitError as e:
+            rec.update(status="limit", error=str(e)[:200])
+        except Exception as e:                          # counted, never dropped
+            rec.update(status="error", error=f"{type(e).__name__}: {str(e)[:200]}")
+        k1 = counters()
+        rec["cpu_s"] = time.process_time() - c0
+        rec["wall_s"] = time.perf_counter() - w0
+        rec["raw_bytes"], rec["page_bytes"], rec["transit_bytes"], rec["snap_bytes"], rec["os_read_bytes"], \
+            rec["os_reads"] = (b - a for a, b in zip(k0, k1))
+        if first_query_s is None:
+            first_query_s = rec["wall_s"]
+        results.append(rec)
+        if args.progress and len(results) % args.progress == 0:
+            ok = sum(r["status"] == "ok" for r in results)
+            print(f"{len(results)}/{len(items)} ok={ok} cpu_mean_ms={1000 * sum(r['cpu_s'] for r in results) / len(results):.1f}",
+                  file=sys.stderr, flush=True)
+    wall, cpu = time.perf_counter() - t_all, time.process_time() - c_all
+    info = proc.memory_info()
+    summary = summarize(results)
+    summary.update(load_s=load_s, ready_since_process_start_s=ready_wall, first_query_s=first_query_s,
+                   loaded_rss_mb=loaded_rss / 1e6, peak_wset_mb=getattr(info, "peak_wset", info.rss) / 1e6,
+                   wall_s=wall, cpu_s=cpu, cache_bytes=args.cache_bytes, quantise=args.quantise,
+                   bounds_loaded=bool(prepared and prepared.bound_bytes), bound_bytes=prepared.bound_bytes if prepared else 0,
+                   transit_loaded=bool(prepared and prepared.transit_entries is not None),
+                   peak_page_bytes=router.peak_page_bytes, tiles=store.n_tiles,
+                   edges=store.manifest["totals"]["edges"])
+    out = dict(summary=summary, trips=results)
+    Path(args.out).write_text(json.dumps(out))
+    return summary
+
+
+def summarize(results):
+    import numpy as np
+    n = len(results)
+    if not n:
+        return dict(trips=0)
+    status = {}
+    for r in results:
+        status[r["status"]] = status.get(r["status"], 0) + 1
+    cpu = [r["cpu_s"] * 1000 for r in results]
+    lat = [r["wall_s"] * 1000 for r in results]
+    byts = [r["page_bytes"] + r["transit_bytes"] + r["snap_bytes"] + r["raw_bytes"] for r in results]
+    out = dict(trips=n, status=status, cpu_ms_mean=float(np.mean(cpu)), cpu_ms=_percentiles(cpu),
+               latency_ms_mean=float(np.mean(lat)), latency_ms=_percentiles(lat),
+               logical_bytes_per_trip_mean=float(np.mean(byts)), logical_bytes=_percentiles(byts),
+               os_read_bytes_per_trip_mean=float(np.mean([r["os_read_bytes"] for r in results])),
+               logical_mb_per_s=float(sum(byts) / 1e6 / max(1e-9, sum(r["wall_s"] for r in results))),
+               os_mb_per_s=float(sum(r["os_read_bytes"] for r in results) / 1e6 /
+                                 max(1e-9, sum(r["wall_s"] for r in results))))
+    by = {}
+    for name, _, _ in CLASSES:
+        sub = [r for r in results if r["cls"] == name]
+        if sub:
+            by[name] = dict(trips=len(sub), ok=sum(r["status"] == "ok" for r in sub),
+                            cpu_ms_mean=float(np.mean([r["cpu_s"] * 1000 for r in sub])),
+                            latency_ms=_percentiles([r["wall_s"] * 1000 for r in sub]),
+                            logical_bytes_mean=float(np.mean([r["page_bytes"] + r["transit_bytes"] + r["snap_bytes"]
+                                                              + r["raw_bytes"] for r in sub])),
+                            tiles_mean=float(np.mean([r.get("tiles", 0) for r in sub])),
+                            gc_km_mean=float(np.mean([r["gc_km"] for r in sub])))
+    out["by_class"] = by
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- oracle
+def oracle(args):
+    import numpy as np
+    import psutil
+    from opennav.engine.graph import RoadGraph, build_graph
+    from opennav.engine.search import Router, Snap, traversed_fractions
+    from opennav.tiles import edge_key
+
+    proc = psutil.Process()
+    t0 = time.perf_counter()
+    if args.graph:
+        graph = RoadGraph.load(args.graph)
+    else:
+        graph = build_graph(Path(args.parquet), log=lambda *a: None)
+    router = Router(graph)
+    load_s = time.perf_counter() - t0
+    keys = np.array([edge_key(graph.seg_ids[graph.seg_idx[i]], graph.piece_idx[i], graph.forward[i])
+                     for i in range(graph.n_edges)], dtype=np.uint64)
+    lookup = {int(k): i for i, k in enumerate(keys)}
+    nat = {r["id"]: r for r in json.loads(Path(args.native).read_text())["trips"]}
+    items = [t for t in read_trips(args.trips) if t["id"] in nat]
+
+    def route(src, dst, when):
+        (path,) = router.search(src, dst, when, alternatives=0)
+        times, turns = router.path_times(path)
+        fr = traversed_fractions(len(path.edges), path.start_frac, path.end_frac)
+        ks = [int(keys[e]) for e in path.edges]
+        sig = signature(ks, path.cost, float((graph.length_m[path.edges] * fr).sum()), float((times + turns).sum()))
+        return sig, ks
+
+    out = []
+    for t in items:
+        n = nat[t["id"]]
+        rec = dict(id=t["id"])
+        if "keys" in n:
+            rec["native_edges_outside_clip"] = sum(int(k) not in lookup for k in n["keys"])
+        try:
+            src, dst = router.snap(*t["o"]), router.snap(*t["d"])
+            rec["snaps"] = [[[int(keys[e]), float(f)] for e, f in s.edges] for s in (src, dst)]
+            rec["independent"], _ = route(src, dst, t["when"])
+        except Exception as e:
+            rec["independent_error"] = f"{type(e).__name__}: {str(e)[:160]}"
+        if n.get("snaps"):
+            try:
+                conv = [Snap(0.0, 0.0, 0.0, [(lookup[k], f) for k, f in s]) for s in n["snaps"]]
+                rec["matched"], ks = route(conv[0], conv[1], t["when"])
+                if args.keep_keys:
+                    rec["keys"] = ks
+            except KeyError:
+                rec["matched_error"] = "native snap edge not in the clip graph"
+            except Exception as e:
+                rec["matched_error"] = f"{type(e).__name__}: {str(e)[:160]}"
+        out.append(rec)
+    info = proc.memory_info()
+    res = dict(load_s=load_s, edges=int(graph.n_edges), trips=len(out),
+               peak_wset_mb=getattr(info, "peak_wset", info.rss) / 1e6, results=out)
+    Path(args.out).write_text(json.dumps(res))
+    return {k: v for k, v in res.items() if k != "results"}
+
+
+# ---------------------------------------------------------------------------------------------- columns (P8)
+def columns(args):
+    """P8 on stored data: every edge of package A (for example Atlanta alone) looked up by edge key in package
+    B (the multi-state package); per column, how many values are bit-identical."""
+    import numpy as np
+    from opennav.tiles import TileStore
+
+    names = ("urban", "inbound", "dist_core_km", "length_m", "speed_limit_kph", "cls", "flags", "bearing_start",
+             "bearing_end", "rev_key", "dst_node_key")
+
+    def gather(store, bbox=None):
+        cols = {n: [] for n in ("edge_key",) + names}
+        ext = store.extents
+        for t in range(store.n_tiles):
+            if bbox is not None:
+                w, s, e, n = bbox
+                if not (ext[t, 1] >= s and ext[t, 0] <= n and ext[t, 3] >= w and ext[t, 2] <= e):
+                    continue
+            tile = store.load(t)
+            for k in cols:
+                cols[k].append(np.asarray(tile.c[k]))
+        out = {k: np.concatenate(v) for k, v in cols.items()}
+        order = np.argsort(out["edge_key"])
+        return {k: v[order] for k, v in out.items()}
+
+    a = gather(TileStore(args.a))
+    b = gather(TileStore(args.b), args.bbox)
+    pos = np.searchsorted(b["edge_key"], a["edge_key"])
+    pos = np.minimum(pos, len(b["edge_key"]) - 1)
+    found = b["edge_key"][pos] == a["edge_key"]
+    rep = dict(a_edges=int(len(a["edge_key"])), found_in_b=int(found.sum()))
+    for n in names:
+        x, y = a[n][found], b[n][pos[found]]
+        same = (x.view(np.uint8).reshape(len(x), -1) == y.view(np.uint8).reshape(len(y), -1)).all(axis=1) \
+            if x.dtype == y.dtype else np.zeros(len(x), bool)
+        rep[n] = dict(bit_identical=int(same.sum()), differ=int((~same).sum()),
+                      max_abs_diff=float(np.max(np.abs(x.astype(np.float64) - y.astype(np.float64)))) if len(x) else 0.0)
+    return rep
+
+
+# ---------------------------------------------------------------------------------------------- compare
+def _close(a, b):
+    return all(math.isclose(a[k], b[k], rel_tol=1e-9, abs_tol=1e-6) for k in ("cost", "distance", "duration"))
+
+
+def _same_snaps(a, b):
+    """Same candidate edges per endpoint (order-free), fractions within 1e-9."""
+    for x, y in zip(a, b):
+        if len(x) != len(y):
+            return False
+        for (kx, fx), (ky, fy) in zip(sorted(x), sorted(y)):
+            if kx != ky or abs(fx - fy) > 1e-9:
+                return False
+    return len(a) == len(b)
+
+
+def compare(args):
+    """Native run (A) against an oracle (B, from `oracle`) or another native run (B)."""
+    a = {r["id"]: r for r in json.loads(Path(args.a).read_text())["trips"]}
+    braw = json.loads(Path(args.b).read_text())
+    b_is_oracle = "results" in braw
+    b = {r["id"]: r for r in (braw["results"] if b_is_oracle else braw["trips"])}
+    clip_keys = None
+    if args.clip_keys:
+        clip_keys = set(json.loads(Path(args.clip_keys).read_text()))
+    rep = dict(compared=0, identical=0, path_diff=0, numeric_diff=0, a_failed=0, b_failed=0, snap_diff=0,
+               snap_diff_with_tie_flag=0, compared_different_snaps=0, path_diff_leaving_clip=0, path_diff_cheaper_in_a=0, eta_rel=[], eta_rel_same_snaps=[], examples=[])
+    for i, ra in a.items():
+        rb = b.get(i)
+        if rb is None:
+            continue
+        same_snaps = True
+        if ra.get("snaps") and rb.get("snaps") and not _same_snaps(ra["snaps"], rb["snaps"]):
+            same_snaps = False
+            rep["snap_diff"] += 1
+            rep["snap_diff_with_tie_flag"] += int(bool(ra.get("tie")))
+        if b_is_oracle:
+            sb = rb.get("matched")         # the oracle replayed A's snaps
+        else:
+            sb = rb if rb.get("status") == "ok" else None
+            if not same_snaps:
+                rep["compared_different_snaps"] += 1
+        if ra.get("status") != "ok":
+            rep["a_failed"] += 1
+            continue
+        if sb is None:
+            rep["b_failed"] += 1
+            continue
+        rep["compared"] += 1
+        rep["eta_rel"].append(abs(ra["duration"] - sb["duration"]) / max(sb["duration"], 1e-9))
+        if same_snaps:
+            rep["eta_rel_same_snaps"].append(rep["eta_rel"][-1])
+        if ra["path"] == sb["path"] and _close(ra, sb):
+            rep["identical"] += 1
+        elif ra["path"] == sb["path"]:
+            rep["numeric_diff"] += 1
+            rep["examples"].append(dict(id=i, kind="numeric", a=ra["duration"], b=sb["duration"]))
+        else:
+            rep["path_diff"] += 1
+            ex = dict(id=i, kind="path", a_cost=ra["cost"], b_cost=sb["cost"], a_eta=ra["duration"],
+                      b_eta=sb["duration"], same_snaps=same_snaps)
+            if clip_keys is not None and "keys" in ra:
+                ex["a_edges_outside_clip"] = sum(int(k) not in clip_keys for k in ra["keys"])
+            if b_is_oracle and "native_edges_outside_clip" in rb:
+                ex["a_edges_outside_clip"] = rb["native_edges_outside_clip"]
+                rep["path_diff_leaving_clip"] += int(rb["native_edges_outside_clip"] > 0)
+                rep["path_diff_cheaper_in_a"] += int(ra["cost"] < sb["cost"] - 1e-6)
+            rep["examples"].append(ex)
+    import numpy as np
+    for name in ("eta_rel", "eta_rel_same_snaps"):
+        e = rep.pop(name)
+        rep[name + "_dev"] = dict(n=len(e), max=float(max(e)) if e else None, exact=int(sum(x == 0 for x in e)),
+                                  **({f"p{p}": float(np.percentile(e, p)) for p in (50, 95, 99)} if e else {}))
+    rep["examples"] = rep["examples"][:args.examples]
+    return rep
+
+
+# ---------------------------------------------------------------------------------------------- diskread
+def diskread(args):
+    """Random reads of `block` bytes at aligned random offsets, one outstanding read (QD1), bypassing the OS
+    file cache with FILE_FLAG_NO_BUFFERING on Windows (O_DIRECT is not attempted elsewhere)."""
+    import random
+    size = os.path.getsize(args.file)
+    rnd = random.Random(args.seed)
+    block = args.block
+    n = args.n
+    if sys.platform != "win32":
+        raise SystemExit("diskread: only the Windows unbuffered path is implemented")
+    import ctypes as ct
+    from ctypes import wintypes as wt
+    k32 = ct.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wt.HANDLE
+    k32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ct.c_void_p, wt.DWORD, wt.DWORD, wt.HANDLE]
+    k32.ReadFile.argtypes = [wt.HANDLE, ct.c_void_p, wt.DWORD, ct.POINTER(wt.DWORD), ct.c_void_p]
+    k32.SetFilePointerEx.argtypes = [wt.HANDLE, ct.c_longlong, ct.POINTER(ct.c_longlong), wt.DWORD]
+    GENERIC_READ, SHARE_READ, OPEN_EXISTING = 0x80000000, 1, 3
+    NO_BUFFERING = 0x20000000
+    h = k32.CreateFileW(str(args.file), GENERIC_READ, SHARE_READ, None, OPEN_EXISTING, NO_BUFFERING, None)
+    if h == wt.HANDLE(-1).value:
+        raise OSError(ct.get_last_error())
+    buf = ct.create_string_buffer(block + 4096)
+    addr = (ct.addressof(buf) + 4095) & ~4095
+    got = wt.DWORD()
+    t0 = time.perf_counter()
+    total = 0
+    lat = []
+    for _ in range(n):
+        off = rnd.randrange(0, (size - block) // 4096) * 4096
+        a = time.perf_counter()
+        k32.SetFilePointerEx(h, off, None, 0)
+        if not k32.ReadFile(h, addr, block, ct.byref(got), None):
+            raise OSError(ct.get_last_error())
+        lat.append(time.perf_counter() - a)
+        total += got.value
+    wall = time.perf_counter() - t0
+    k32.CloseHandle(h)
+    return dict(file=str(args.file), file_bytes=size, block=block, reads=n, mb_per_s=total / 1e6 / wall,
+                iops=n / wall, latency_ms=_percentiles([x * 1000 for x in lat]))
+
+
+# ---------------------------------------------------------------------------------------------- workers
+def workers(args):
+    """G6 proxy: split the trips over N `native` worker processes and meter the process tree."""
+    import subprocess
+    import psutil
+    from benchmarks.procmon import run as monitor
+
+    items = read_trips(args.trips, args.limit)
+    out = Path(args.out)
+    parts = []
+    with open(args.trips, newline="") as f:
+        header, *rows = list(csv.reader(f))
+    rows = rows[:len(items)]
+    cmds = []
+    for w in range(args.workers):
+        part = out.with_name(f"{out.stem}.w{w}.csv")
+        with open(part, "w", newline="") as f:
+            wr = csv.writer(f)
+            wr.writerow(header)
+            wr.writerows(rows[w::args.workers])
+        parts.append(part)
+        cmds.append([sys.executable, "-m", "benchmarks.multistate", "native", str(args.pkg), str(args.pages), str(part),
+                     str(out.with_name(f"{out.stem}.w{w}.json")), "--cache-bytes", str(args.cache_bytes)])
+    # one parent that spawns the workers, so the monitor sees one tree
+    launcher = ("import subprocess,sys,json;cmds=json.loads(sys.argv[1]);"
+                "ps=[subprocess.Popen(c) for c in cmds];sys.exit(max(p.wait() for p in ps))")
+    rep = monitor([sys.executable, "-c", launcher, json.dumps(cmds)], [], 0.1, 1e9, 0.0)
+    worker_summaries = [json.loads(out.with_name(f"{out.stem}.w{w}.json").read_text())["summary"]
+                        for w in range(args.workers)]
+    res = dict(workers=args.workers, cache_bytes=args.cache_bytes, tree=rep, worker_summaries=worker_summaries)
+    out.write_text(json.dumps(res, indent=1))
+    return dict(peak_tree_rss_mb=rep["peak_tree_rss_mb"], wall_s=rep["wall_s"],
+                per_worker_peak_wset_mb=[s["peak_wset_mb"] for s in worker_summaries],
+                status=[s["status"] for s in worker_summaries])
+
+
+def main(argv=None):
+    for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(name, "1")
+    ap = argparse.ArgumentParser(prog="python -m benchmarks.multistate", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="phase", required=True)
+    p = sub.add_parser("clip"); p.add_argument("src"); p.add_argument("out"); p.add_argument("--bbox", type=_bbox, required=True)
+    for name in ("prepare", "bounds"):
+        p = sub.add_parser(name)
+        p.add_argument("pkg"); p.add_argument("pages")
+        p.add_argument("--bounds-cell", type=float, default=None, required=(name == "bounds"))
+        p.add_argument("--fine-bounds", action="store_true")
+        p.add_argument("--max-tiles", type=int, default=8192)
+        p.add_argument("--max-ghosts", type=int, default=250_000)
+        p.add_argument("--max-groups", type=int, default=8192)
+        p.add_argument("--max-arcs", type=int, default=500_000)
+        p.add_argument("--workers", type=int, default=1)
+    p = sub.add_parser("trips")
+    p.add_argument("pkg"); p.add_argument("out")
+    p.add_argument("--n", type=int, default=2000)
+    p.add_argument("--pool", type=int, default=40_000)
+    p.add_argument("--seed", type=int, default=8)
+    p.add_argument("--bbox", type=_bbox)
+    p.add_argument("--mix", type=lambda s: [float(x) for x in s.split(",")], default=[0.35, 0.35, 0.30],
+                   help="shares of local (<25 km), regional (25-150 km), long (>=150 km) trips")
+    p.add_argument("--start", default="2026-11-16T00:00:00-05:00", help="Monday 00:00; departures over the week")
+    p.add_argument("--minutes", type=int, default=0, help="0: random minute of the week")
+    p = sub.add_parser("native")
+    p.add_argument("pkg"); p.add_argument("pages"); p.add_argument("trips"); p.add_argument("out")
+    p.add_argument("--cache-bytes", type=int, default=200_000_000)
+    p.add_argument("--max-states", type=int, default=20_000_000)
+    p.add_argument("--limit", type=int)
+    p.add_argument("--only-class")
+    p.add_argument("--quantise", help="comma-separated minutes of day: route at the nearest stored time key")
+    p.add_argument("--keep-keys", action="store_true")
+    p.add_argument("--replay-snaps", help="NATIVE.json of another run: use its snaps (edge keys must exist here)")
+    p.add_argument("--progress", type=int, default=0)
+    p = sub.add_parser("oracle")
+    p.add_argument("trips"); p.add_argument("native"); p.add_argument("out")
+    p.add_argument("--parquet"); p.add_argument("--graph")
+    p.add_argument("--keep-keys", action="store_true")
+    p = sub.add_parser("columns"); p.add_argument("a"); p.add_argument("b"); p.add_argument("--bbox", type=_bbox)
+    p = sub.add_parser("compare"); p.add_argument("a"); p.add_argument("b")
+    p.add_argument("--clip-keys"); p.add_argument("--examples", type=int, default=20)
+    p = sub.add_parser("diskread"); p.add_argument("file")
+    p.add_argument("--block", type=int, default=262_144); p.add_argument("--n", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=1)
+    p = sub.add_parser("workers")
+    p.add_argument("pkg"); p.add_argument("pages"); p.add_argument("trips"); p.add_argument("out")
+    p.add_argument("--workers", type=int, default=2); p.add_argument("--cache-bytes", type=int, default=150_000_000)
+    p.add_argument("--limit", type=int)
+    a = ap.parse_args(argv)
+    fn = {"clip": clip, "prepare": prepare, "bounds": prepare, "trips": trips, "native": native, "oracle": oracle,
+          "compare": compare, "columns": columns, "diskread": diskread, "workers": workers}[a.phase]
+    res = fn(a)
+    print(json.dumps(res, indent=1, default=str))
+
+
+if __name__ == "__main__":
+    main()

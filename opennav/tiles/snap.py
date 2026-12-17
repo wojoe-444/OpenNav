@@ -214,7 +214,9 @@ def snap_oracle(router, lat: float, lon: float, allow_highway: bool = False):
     r_max = router.r_max_m
     q = np.array([lat * k[0], lon * k[1]])
     tdist = box_distances(router.store.extents, q, k)
-    order = [int(t) for t in np.argsort(tdist, kind="stable") if np.isfinite(tdist[t]) and tdist[t] <= r_max]
+    # vectorised: a Python pass over every tile cost ~2 ms per snap at 1,667 tiles (and grows with the package)
+    order = np.argsort(tdist, kind="stable")
+    order = order[np.isfinite(tdist[order]) & (tdist[order] <= r_max)].tolist()
 
     pd = np.zeros(0)
     pt = np.zeros(0, dtype=np.int64)

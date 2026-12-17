@@ -227,13 +227,16 @@ class _QueryCache:
         self.record_peak()
         return unpack
 
-    def _make_room(self, needed):
+    def _make_room(self, needed, keep=None):
+        """Evict prepared entries (never this query's pages, nor `keep`, the page being admitted) until `needed`
+        more bytes fit in the page budget."""
         prepared = self.router.prepared
         budget = self.router.page_budget
+        pinned = self.pages if keep is None else {**self.pages, keep: None}
         while self._retained_prepared() + needed > budget:
             target = max(0, budget - self._query_extra_bytes() - needed)
             before = prepared.total_resident
-            prepared.trim(target, pinned=self.pages)
+            prepared.trim(target, pinned=pinned)
             if self._retained_prepared() + needed <= budget:
                 break
             if self.pages:
@@ -263,7 +266,10 @@ class _QueryCache:
             entry = _TurnPage(tile, weights, times, copy_columns=False, validated=use_native_reweight)
             min_needed = entry.weights_nbytes + (0 if owner in prepared.decoded else page_size)
             if min_needed <= router.page_budget:
-                self._make_room(min_needed)
+                # Keep the decoded page while making room for its weights: evicting it here made the page
+                # unretainable, so every later lookup in this query re-read it (seen at 1,667 tiles with the
+                # transit LRU filling the budget: up to 114 reads of one 1.1 MB page per query).
+                self._make_room(min_needed, keep=owner)
                 min_needed = entry.weights_nbytes + (0 if owner in prepared.decoded else page_size)
                 if self._retained_prepared() + min_needed <= router.page_budget:
                     self.pages[owner] = entry

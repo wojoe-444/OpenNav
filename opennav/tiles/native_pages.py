@@ -20,7 +20,7 @@ from .build import manifest_hash
 from .fileio import BoundedReader
 from .format import decode_tile, encode_tile
 from .keys import NONE32, TileIntegrityError, TileMismatchError, sha256_bytes
-from .snap_pages import write_snap_pages
+from .snap_pages import snap_page_parts, write_snap_parts
 
 
 class _CorePage(ct.Structure):
@@ -47,10 +47,16 @@ def _copy_view(ptr, count, dtype):
     return np.ctypeslib.as_array(ct.cast(ptr, ct.POINTER(ctype)), shape=(count,)).copy()
 
 
-def _groups(tile, fine):
+# Default bound-graph limits, sized for small (metro) packages. A larger package skips the bound graph
+# unless prepare_pages() is given a coarser `bounds_cell_deg` and higher limits (see native/tiles.md).
+BOUND_LIMITS = dict(max_tiles=8192, max_ghosts=250_000, max_groups=8192, max_arcs=500_000)
+
+
+def _groups(tile, fine, cell_deg=None):
     nodes = tile.c['ghost_dst_node']
     coords = np.column_stack((tile.c['node_lat'][nodes], tile.c['node_lon'][nodes]))
-    cells = np.floor(coords * (200 if fine else 100))
+    scale = (1.0 / cell_deg) if cell_deg else (200 if fine else 100)
+    cells = np.floor(coords * scale)
     return np.unique(cells, axis=0, return_inverse=True)[1].ravel().astype(np.int32)
 
 
@@ -93,8 +99,45 @@ def _traffic_hull(params):
     return np.ascontiguousarray(np.array(lower[:-1] + upper[:-1], dtype=np.float64))
 
 
-def _overlay(store, groups, directory, params, pages, stats):
+def _overlay_tile(columns, owner, ids, sizes, bases, lookup, params):
+    """Group-to-group lower bounds for one tile: (values, destination groups, source groups)."""
+    heads, slots = columns['dst_tile'], columns['dst_slot']
+    exits = np.flatnonzero((heads != owner) & (slots != NONE32))
+    empty = (np.zeros(0), np.zeros(0, np.int64), np.zeros(0, np.int64))
+    if not len(exits):
+        return [empty]
+    targets = heads[exits]
+    indices = bases[targets] + slots[exits] - sizes[targets, 0]
+    destinations, inverse = np.unique(lookup[indices], return_inverse=True)
+    length = int(sizes[owner].sum())
+    graph = csr_matrix((_floor(columns, params), columns['arc_out'], columns['arc_off']), shape=(length, length))
+    out = []
+    for group in np.unique(ids):
+        sources = np.flatnonzero(ids == group) + sizes[owner, 0]
+        distances = dijkstra(graph, indices=sources, min_only=True)[exits]
+        best = np.full(len(destinations), np.inf)
+        np.minimum.at(best, inverse, distances)
+        reachable = np.isfinite(best)
+        out.append((best[reachable], destinations[reachable].astype(np.int64),
+                    np.full(int(reachable.sum()), group, dtype=np.int64)))
+    return out
+
+
+def _overlay_task(task):
+    directory, owner, entry, ids, params = task
+    w = _WORKER
+    with BoundedReader(Path(directory) / 'pages.bin') as stream:
+        columns = _columns(stream, owner, {owner: entry})
+    return _overlay_tile(columns, owner, ids, w['sizes'], w['bases'], w['lookup'], params)
+
+
+def _overlay_init(sizes, bases, lookup):
+    _WORKER.update(sizes=sizes, bases=bases, lookup=lookup)
+
+
+def _overlay(store, groups, directory, params, pages, stats, limits=None, workers=1, log=None):
     """Collapse nearby entrances within a tile for a relaxed, directed lower bound only."""
+    limits = {**BOUND_LIMITS, **(limits or {})}
     sizes = np.array([(tile['edges'], tile['ghosts']) for tile in store.tiles], dtype=np.uint32)
     bases = np.cumsum(sizes[:, 1], dtype=np.int64) - sizes[:, 1]
     owners = []
@@ -102,149 +145,222 @@ def _overlay(store, groups, directory, params, pages, stats):
         count = int(ids.max(initial=-1)) + 1
         ids += len(owners)
         owners.extend([owner] * count)
-    if not owners or len(owners) > 8192:
+    stats['bound_groups'] = len(owners)
+    if not owners or len(owners) > limits['max_groups']:
+        stats['bounds_skipped'] = f'{len(owners)} groups > max_groups {limits["max_groups"]}'
         return None
     lookup = np.concatenate(groups)
     rows, cols, values = [], [], []
-    with BoundedReader(directory / 'pages.bin') as stream:
-        for owner, ids in enumerate(groups):
-            if not len(ids):
-                continue
-            columns = _columns(stream, owner, pages)
+    n_values = 0
+    todo = [owner for owner, ids in enumerate(groups) if len(ids)]
+    if workers > 1:
+        pool = _pool(workers, _overlay_init, (sizes, bases, lookup))
+        results = _ordered(pool, _overlay_task,
+                           ((str(directory), owner, pages[owner], groups[owner], params) for owner in todo), workers)
+    else:
+        pool = None
+        stream = BoundedReader(directory / 'pages.bin')
+        results = (_overlay_tile(_columns(stream, owner, pages), owner, groups[owner], sizes, bases, lookup, params)
+                   for owner in todo)
+    try:
+        for done, (owner, parts) in enumerate(zip(todo, results), start=1):
             stats['page_reads'] += 1
             stats['page_bytes_read'] += pages[owner][1]
-            heads, slots = columns['dst_tile'], columns['dst_slot']
-            exits = np.flatnonzero((heads != owner) & (slots != NONE32))
-            if not len(exits):
-                continue
-            targets = heads[exits]
-            indices = bases[targets] + slots[exits] - sizes[targets, 0]
-            destinations, inverse = np.unique(lookup[indices], return_inverse=True)
-            length = int(sizes[owner].sum())
-            graph = csr_matrix((_floor(columns, params), columns['arc_out'], columns['arc_off']),
-                               shape=(length, length))
-            for group in np.unique(ids):
-                sources = np.flatnonzero(ids == group) + sizes[owner, 0]
-                distances = dijkstra(graph, indices=sources, min_only=True)[exits]
-                best = np.full(len(destinations), np.inf)
-                np.minimum.at(best, inverse, distances)
-                reachable = np.isfinite(best)
-                values.extend(best[reachable])
-                rows.extend(destinations[reachable])
-                cols.extend([group] * int(reachable.sum()))
-                if len(values) > 500_000:
-                    return None
-    reverse = csr_matrix((values, (rows, cols)), shape=(len(owners), len(owners)))
+            for v, r, c in parts:
+                values.append(v)
+                rows.append(r)
+                cols.append(c)
+                n_values += len(v)
+            if n_values > limits['max_arcs']:
+                stats['bounds_skipped'] = f'more than max_arcs {limits["max_arcs"]} group arcs'
+                return None
+            if log and done % 200 == 0:
+                log(f'bounds: {done}/{len(todo)} tiles, {n_values} arcs')
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
+        else:
+            stream.close()
+    stats['bound_arcs'] = n_values
+    cat = (lambda parts, dtype: np.concatenate(parts).astype(dtype) if parts else np.zeros(0, dtype))
+    reverse = csr_matrix((cat(values, np.float64), (cat(rows, np.int64), cat(cols, np.int64))),
+                         shape=(len(owners), len(owners)))
     return encode_tile({}, dict(owners=np.array(owners, dtype=np.int32), lookup=lookup, sizes=sizes,
                                 data=reverse.data, indices=reverse.indices, indptr=reverse.indptr))
 
 
-def _build_transit_cores(store, directory, params, pages, stats, library=None):
-    """Build exact traffic-invariant affine transit cores (search chunk + unpack chunk) per tile."""
+# ---- process-parallel preparation (output is byte-identical to one process: results are written in tile order)
+_WORKER = {}
+
+
+def _pool(workers, initializer=None, initargs=()):
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+    return ProcessPoolExecutor(max_workers=workers, mp_context=get_context('spawn'), initializer=initializer,
+                               initargs=initargs)
+
+
+def _ordered(pool, fn, tasks, workers):
+    """Results of fn(task) in task order, with at most ~2 tasks per worker in flight (bounded memory)."""
+    from collections import deque
+    window = deque()
+    for task in tasks:
+        window.append(pool.submit(fn, task))
+        if len(window) >= 2 * workers + 1:
+            yield window.popleft().result()
+    while window:
+        yield window.popleft().result()
+
+
+def _worker_store(root):
+    from .store import TileStore
+    store = _WORKER.get(('store', root))
+    if store is None:
+        store = _WORKER[('store', root)] = TileStore(root)
+    return store
+
+
+def _transit_lib(library):
     from .native import tile_library_path
 
-    lib = ct.PyDLL(str(library or tile_library_path()))
-    lib.opennav_tiles_build_transit_v1.argtypes = [
-        ct.c_uint32, ct.c_size_t, ct.c_size_t, ct.c_size_t,
-        ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p,
-        ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p,
-        ct.c_void_p, ct.c_size_t,
-        ct.POINTER(ct.c_void_p), ct.POINTER(_TransitBuildView),
-    ]
-    lib.opennav_tiles_build_transit_v1.restype = ct.c_int32
-    lib.opennav_tiles_transit_result_free_v1.argtypes = [ct.c_void_p]
-    lib.opennav_tiles_transit_result_free_v1.restype = None
+    key = ('lib', str(library))
+    lib = _WORKER.get(key)
+    if lib is None:
+        lib = ct.PyDLL(str(library or tile_library_path()))
+        lib.opennav_tiles_build_transit_v1.argtypes = [
+            ct.c_uint32, ct.c_size_t, ct.c_size_t, ct.c_size_t,
+            ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p,
+            ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p,
+            ct.c_void_p, ct.c_size_t,
+            ct.POINTER(ct.c_void_p), ct.POINTER(_TransitBuildView),
+        ]
+        lib.opennav_tiles_build_transit_v1.restype = ct.c_int32
+        lib.opennav_tiles_transit_result_free_v1.argtypes = [ct.c_void_p]
+        lib.opennav_tiles_transit_result_free_v1.restype = None
+        _WORKER[key] = lib
+    return lib
 
-    hull = _traffic_hull(params)
-    cw_vec = _vec(params.class_weight)
+
+def _transit_blobs(lib, hull, cw_vec, columns, counts, owner, params):
+    """Encoded (core, unpack) chunks of one tile, or None when the tile keeps its full page."""
+    edges, ghosts, arcs = counts['edges'], counts['ghosts'], counts['arcs']
+    u_coeff = np.ascontiguousarray(cw_vec[columns['cls']] * columns['urban'], dtype=np.float64)
+    k_rad = np.ascontiguousarray(
+        params.dir_weight * columns['inbound'] * np.exp(-columns['dist_core_km'] / params.core_falloff_km),
+        dtype=np.float64,
+    )
+    route_turn = np.ascontiguousarray(columns['route'][columns['route_id']], dtype=np.float64)
+    eta_id_u16 = np.ascontiguousarray(columns['eta_id'], dtype=np.uint16)
+
+    handle = ct.c_void_p()
+    view = _TransitBuildView()
+    try:
+        rc = lib.opennav_tiles_build_transit_v1(
+            owner, edges, ghosts, arcs,
+            columns['arc_off'].ctypes.data, columns['arc_out'].ctypes.data,
+            columns['dst_tile'].ctypes.data, columns['dst_slot'].ctypes.data,
+            columns['free'].ctypes.data, u_coeff.ctypes.data, k_rad.ctypes.data,
+            route_turn.ctypes.data, eta_id_u16.ctypes.data,
+            hull.ctypes.data, len(hull),
+            ct.byref(handle), ct.byref(view),
+        )
+        if rc != 0:
+            raise TileIntegrityError(f'transit core build failed on tile {owner} (status {rc})')
+        if not view.ok:
+            return None
+        core_cols = dict(
+            arc_off=_copy_view(view.arc_off, view.core_edges + view.ghosts + 1, np.int64),
+            arc_out=_copy_view(view.arc_out, view.core_arcs, np.uint32),
+            c0=_copy_view(view.c0, view.core_arcs, np.float64),
+            ca=_copy_view(view.ca, view.core_arcs, np.float64),
+            cb=_copy_view(view.cb, view.core_arcs, np.float64),
+            dst_tile=_copy_view(view.dst_tile, view.core_edges, np.uint32),
+            dst_slot=_copy_view(view.dst_slot, view.core_edges, np.uint32),
+            orig_local=_copy_view(view.orig_local, view.core_edges, np.uint32),
+        )
+        t_local = _copy_view(view.t_local, view.n_tedges, np.uint32)
+        root_tree = _copy_view(view.root_tree, view.core_arcs, np.uint32)
+        tree_left = _copy_view(view.tree_left, view.n_tree, np.uint32)
+        tree_right = _copy_view(view.tree_right, view.n_tree, np.uint32)
+        leaf_edge = _copy_view(view.leaf_edge, view.n_leaf, np.uint32)
+        if max(view.n_tree, view.n_leaf, view.n_tedges) < 65535:
+            root_tree = root_tree.astype(np.uint16)
+            tree_left = np.where(tree_left == NONE32, 65535, tree_left).astype(np.uint16)
+            tree_right = tree_right.astype(np.uint16)
+            leaf_edge = leaf_edge.astype(np.uint16)
+        unpack_cols = dict(
+            root_tree=root_tree,
+            tree_left=tree_left,
+            tree_right=tree_right,
+            leaf_edge=leaf_edge,
+            leaf_eta_id=_copy_view(view.leaf_eta_id, view.n_leaf, np.uint16),
+            eta=np.ascontiguousarray(columns['eta'], dtype=np.float64),
+            t_local=t_local,
+            t_key=np.ascontiguousarray(columns['edge_key'][t_local], dtype=np.uint64),
+            t_length=np.ascontiguousarray(columns['length_m'][t_local], dtype=np.float64),
+            t_free=np.ascontiguousarray(columns['free'][t_local], dtype=np.float64),
+            t_u=np.ascontiguousarray(u_coeff[t_local], dtype=np.float64),
+            t_krad=np.ascontiguousarray(k_rad[t_local], dtype=np.float64),
+        )
+        core_edges = int(view.core_edges)
+    finally:
+        if handle.value:
+            lib.opennav_tiles_transit_result_free_v1(handle)
+    core_blob = encode_tile(
+        dict(tile_id=owner, kind='core', orig_edges=edges, core_edges=core_edges, ghosts=ghosts),
+        core_cols,
+    )
+    unpack_blob = encode_tile(dict(tile_id=owner, kind='unpack'), unpack_cols)
+    return core_blob, unpack_blob
+
+
+def _transit_task(task):
+    directory, owner, entry, counts, params, library = task
+    with BoundedReader(Path(directory) / 'pages.bin') as stream:
+        columns = _columns(stream, owner, {owner: entry})
+    return _transit_blobs(_transit_lib(library), _traffic_hull(params), _vec(params.class_weight), columns, counts,
+                          owner, params)
+
+
+def _build_transit_cores(store, directory, params, pages, stats, library=None, log=None, workers=1):
+    """Build exact traffic-invariant affine transit cores (search chunk + unpack chunk) per tile."""
     entries = []
     core_bytes = unpack_bytes = built_tiles = 0
-
-    with BoundedReader(directory / 'pages.bin') as stream, (directory / 'transit.bin').open('xb') as out:
-        for owner in range(store.n_tiles):
-            columns = _columns(stream, owner, pages)
-            stats['page_reads'] += 1
-            stats['page_bytes_read'] += pages[owner][1]
-            counts = store.tiles[owner]
-            edges, ghosts, arcs = counts['edges'], counts['ghosts'], counts['arcs']
-
-            u_coeff = np.ascontiguousarray(cw_vec[columns['cls']] * columns['urban'], dtype=np.float64)
-            k_rad = np.ascontiguousarray(
-                params.dir_weight * columns['inbound'] * np.exp(-columns['dist_core_km'] / params.core_falloff_km),
-                dtype=np.float64,
-            )
-            route_turn = np.ascontiguousarray(columns['route'][columns['route_id']], dtype=np.float64)
-            eta_id_u16 = np.ascontiguousarray(columns['eta_id'], dtype=np.uint16)
-
-            handle = ct.c_void_p()
-            view = _TransitBuildView()
-            try:
-                rc = lib.opennav_tiles_build_transit_v1(
-                    owner, edges, ghosts, arcs,
-                    columns['arc_off'].ctypes.data, columns['arc_out'].ctypes.data,
-                    columns['dst_tile'].ctypes.data, columns['dst_slot'].ctypes.data,
-                    columns['free'].ctypes.data, u_coeff.ctypes.data, k_rad.ctypes.data,
-                    route_turn.ctypes.data, eta_id_u16.ctypes.data,
-                    hull.ctypes.data, len(hull),
-                    ct.byref(handle), ct.byref(view),
-                )
-                if rc != 0:
-                    raise TileIntegrityError(f'transit core build failed on tile {owner} (status {rc})')
-                if not view.ok:
+    if workers > 1:
+        pool = _pool(workers)
+        results = _ordered(pool, _transit_task, ((str(directory), owner, pages[owner], store.tiles[owner], params,
+                                                  library) for owner in range(store.n_tiles)), workers)
+    else:
+        pool = None
+        lib, hull, cw_vec = _transit_lib(library), _traffic_hull(params), _vec(params.class_weight)
+        stream = BoundedReader(directory / 'pages.bin')
+        results = (_transit_blobs(lib, hull, cw_vec, _columns(stream, owner, pages), store.tiles[owner], owner, params)
+                   for owner in range(store.n_tiles))
+    try:
+        with (directory / 'transit.bin').open('xb') as out:
+            for owner, blobs in enumerate(results):
+                stats['page_reads'] += 1
+                stats['page_bytes_read'] += pages[owner][1]
+                if blobs is None:
                     entries.append(None)
                     continue
-                core_cols = dict(
-                    arc_off=_copy_view(view.arc_off, view.core_edges + view.ghosts + 1, np.int64),
-                    arc_out=_copy_view(view.arc_out, view.core_arcs, np.uint32),
-                    c0=_copy_view(view.c0, view.core_arcs, np.float64),
-                    ca=_copy_view(view.ca, view.core_arcs, np.float64),
-                    cb=_copy_view(view.cb, view.core_arcs, np.float64),
-                    dst_tile=_copy_view(view.dst_tile, view.core_edges, np.uint32),
-                    dst_slot=_copy_view(view.dst_slot, view.core_edges, np.uint32),
-                    orig_local=_copy_view(view.orig_local, view.core_edges, np.uint32),
-                )
-                t_local = _copy_view(view.t_local, view.n_tedges, np.uint32)
-                root_tree = _copy_view(view.root_tree, view.core_arcs, np.uint32)
-                tree_left = _copy_view(view.tree_left, view.n_tree, np.uint32)
-                tree_right = _copy_view(view.tree_right, view.n_tree, np.uint32)
-                leaf_edge = _copy_view(view.leaf_edge, view.n_leaf, np.uint32)
-                if max(view.n_tree, view.n_leaf, view.n_tedges) < 65535:
-                    root_tree = root_tree.astype(np.uint16)
-                    tree_left = np.where(tree_left == NONE32, 65535, tree_left).astype(np.uint16)
-                    tree_right = tree_right.astype(np.uint16)
-                    leaf_edge = leaf_edge.astype(np.uint16)
-                unpack_cols = dict(
-                    root_tree=root_tree,
-                    tree_left=tree_left,
-                    tree_right=tree_right,
-                    leaf_edge=leaf_edge,
-                    leaf_eta_id=_copy_view(view.leaf_eta_id, view.n_leaf, np.uint16),
-                    eta=np.ascontiguousarray(columns['eta'], dtype=np.float64),
-                    t_local=t_local,
-                    t_key=np.ascontiguousarray(columns['edge_key'][t_local], dtype=np.uint64),
-                    t_length=np.ascontiguousarray(columns['length_m'][t_local], dtype=np.float64),
-                    t_free=np.ascontiguousarray(columns['free'][t_local], dtype=np.float64),
-                    t_u=np.ascontiguousarray(u_coeff[t_local], dtype=np.float64),
-                    t_krad=np.ascontiguousarray(k_rad[t_local], dtype=np.float64),
-                )
-            finally:
-                if handle.value:
-                    lib.opennav_tiles_transit_result_free_v1(handle)
-
-            core_blob = encode_tile(
-                dict(tile_id=owner, kind='core', orig_edges=edges, core_edges=int(view.core_edges), ghosts=ghosts),
-                core_cols,
-            )
-            core_entry = [out.tell(), len(core_blob), sha256_bytes(core_blob)]
-            out.write(core_blob)
-            unpack_blob = encode_tile(dict(tile_id=owner, kind='unpack'), unpack_cols)
-            unpack_entry = [out.tell(), len(unpack_blob), sha256_bytes(unpack_blob)]
-            out.write(unpack_blob)
-            entries.append([core_entry, unpack_entry])
-            core_bytes += len(core_blob)
-            unpack_bytes += len(unpack_blob)
-            built_tiles += 1
-            del columns, core_cols, unpack_cols, core_blob, unpack_blob
+                core_blob, unpack_blob = blobs
+                core_entry = [out.tell(), len(core_blob), sha256_bytes(core_blob)]
+                out.write(core_blob)
+                unpack_entry = [out.tell(), len(unpack_blob), sha256_bytes(unpack_blob)]
+                out.write(unpack_blob)
+                entries.append([core_entry, unpack_entry])
+                core_bytes += len(core_blob)
+                unpack_bytes += len(unpack_blob)
+                built_tiles += 1
+                del blobs, core_blob, unpack_blob
+                if log and (owner + 1) % 100 == 0:
+                    log(f'transit: {owner + 1}/{store.n_tiles}')
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
+        else:
+            stream.close()
 
     stats['transit_tiles'] = built_tiles
     stats['transit_core_bytes'] = core_bytes
@@ -335,9 +451,41 @@ def _encode(tile, params):
     return encode_tile(dict(tile_id=tile.id), columns)
 
 
+def _bounds_wanted(store, limits):
+    limits = {**BOUND_LIMITS, **(limits or {})}
+    return (store.n_tiles <= limits['max_tiles']
+            and sum(tile['ghosts'] for tile in store.tiles) <= limits['max_ghosts'])
+
+
+def _tile_parts(store, owner, params, fine_bounds, cell_deg, snap_index, want_groups):
+    tile = store.load(owner)
+    snap = snap_page_parts(tile) if snap_index else None
+    groups = _groups(tile, fine_bounds, cell_deg) if want_groups else None
+    return _encode(tile, params), snap, groups
+
+
+def _tile_parts_task(task):
+    root, owner, *rest = task
+    return _tile_parts(_worker_store(root), owner, *rest)
+
+
+def _groups_task(task):
+    root, owner, cell_deg = task
+    return _groups(_worker_store(root).load(owner), False, cell_deg)
+
+
 def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_index=False,
-                  transit_core=False, library=None):
-    """Write a new immutable sidecar directory, publishing its index last."""
+                  transit_core=False, library=None, bounds_cell_deg=None, bounds_limits=None, workers=1, log=None):
+    """Write a new immutable sidecar directory, publishing its index last.
+
+    The optional lower-bound graph groups each tile's incoming ghosts by geographic cells of 0.01 degree
+    (0.005 with `fine_bounds`) and is skipped above `BOUND_LIMITS`. For multi-state packages pass a coarser
+    `bounds_cell_deg` (for example 0.05) and higher `bounds_limits`; `stats` reports the group and arc counts
+    and why a bound graph was skipped. The cells only change how tight the (always valid) bound is.
+
+    `workers > 1` spreads the per-tile work over that many processes (each opens the package itself, so
+    `store` must be an unmodified package on disk). Files are written in tile order: the sidecar is
+    byte-identical to `workers=1`."""
     params = params or Params.load()
     store.check_params(params)
     if not store.check_tiles:
@@ -347,31 +495,91 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
     index = _identity(store, params)
     index['validity'] = validity_key(store, params)
     index['pages'] = []
-    groups = [] if store.n_tiles <= 8192 and sum(tile['ghosts'] for tile in store.tiles) <= 250_000 else None
+    groups = [] if _bounds_wanted(store, bounds_limits) else None
     if snap_index:
         index['snap_blocks_v1'] = []
+    args = (params, fine_bounds, bounds_cell_deg, snap_index, groups is not None)
+    pool = _pool(workers) if workers > 1 else None
+    if pool is not None:
+        parts = _ordered(pool, _tile_parts_task, ((str(store.root), owner, *args) for owner in range(store.n_tiles)),
+                         workers)
+    else:
+        parts = (_tile_parts(store, owner, *args) for owner in range(store.n_tiles))
     snap_file = (directory / 'snap.bin').open('xb') if snap_index else nullcontext()
-    with snap_file as blocks, (directory / 'pages.bin').open('xb') as stream:
-        for owner in range(store.n_tiles):
-            tile = store.load(owner)
-            if blocks is not None:
-                index['snap_blocks_v1'].append(write_snap_pages(tile, blocks))
-            if groups is not None:
-                groups.append(_groups(tile, fine_bounds))
-            data = _encode(tile, params)
-            index['pages'].append([stream.tell(), len(data), sha256_bytes(data)])
-            stream.write(data)
-            del tile, data
+    try:
+        with snap_file as blocks, (directory / 'pages.bin').open('xb') as stream:
+            for owner, (data, snap, tile_groups) in enumerate(parts):
+                if blocks is not None:
+                    index['snap_blocks_v1'].append(write_snap_parts(owner, *snap, blocks))
+                if groups is not None:
+                    groups.append(tile_groups)
+                index['pages'].append([stream.tell(), len(data), sha256_bytes(data)])
+                stream.write(data)
+                del data, snap
+                if log and (owner + 1) % 100 == 0:
+                    log(f'pages: {owner + 1}/{store.n_tiles}')
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
     stats = dict(page_reads=0, page_bytes_read=0)
-    if groups is not None:
-        overlay = _overlay(store, groups, directory, params, index['pages'], stats)
+    if groups is None:
+        stats['bounds_skipped'] = 'tile or ghost count above limits'
+    else:
+        overlay = _overlay(store, groups, directory, params, index['pages'], stats, bounds_limits, workers, log)
         if overlay:
             (directory / 'bounds.bin').write_bytes(overlay)
             index['bounds'] = [len(overlay), sha256_bytes(overlay)]
+            if bounds_cell_deg:
+                index['bounds_cell_deg'] = bounds_cell_deg
+        if log:
+            log(f"bounds: {stats.get('bound_groups')} groups, {stats.get('bound_arcs')} arcs, "
+                f"skipped: {stats.get('bounds_skipped')}")
     if transit_core:
-        index['transit_core_v1'] = _build_transit_cores(store, directory, params, index['pages'], stats, library)
+        index['transit_core_v1'] = _build_transit_cores(store, directory, params, index['pages'], stats, library,
+                                                         log=log, workers=workers)
     index['manifest_hash'] = manifest_hash(index)
     (directory / 'index.json').write_text(json.dumps(index, sort_keys=True))
+    return stats
+
+
+def prepare_bounds(store, directory, params=None, *, cell_deg, limits=None, workers=1, log=None):
+    """Recompute only the lower-bound graph of an existing sidecar with another cell size (offline; no router
+    may have the sidecar open). Pages, snap blocks and transit cores are untouched; the index is re-hashed
+    and replaced atomically. Returns the same statistics as `prepare_pages`."""
+    params = params or Params.load()
+    directory = Path(directory)
+    index = json.loads((directory / 'index.json').read_text())
+    if index['manifest_hash'] != manifest_hash(index) or len(index['pages']) != store.n_tiles:
+        raise TileIntegrityError('invalid native page index')
+    if any(index[key] != value for key, value in _identity(store, params).items()):
+        raise TileMismatchError('rebuild native pages for this package and profile')
+    stats = dict(page_reads=0, page_bytes_read=0)
+    index.pop('bounds', None)
+    index.pop('bounds_cell_deg', None)
+    (directory / 'bounds.bin').unlink(missing_ok=True)
+    if _bounds_wanted(store, limits):
+        if workers > 1:
+            pool = _pool(workers)
+            try:
+                groups = list(_ordered(pool, _groups_task,
+                                       ((str(store.root), owner, cell_deg) for owner in range(store.n_tiles)), workers))
+            finally:
+                pool.shutdown(cancel_futures=True)
+        else:
+            groups = [_groups(store.load(owner), False, cell_deg) for owner in range(store.n_tiles)]
+        if log:
+            log(f'bounds: grouped {store.n_tiles} tiles')
+        overlay = _overlay(store, groups, directory, params, index['pages'], stats, limits, workers, log)
+        if overlay:
+            (directory / 'bounds.bin').write_bytes(overlay)
+            index['bounds'] = [len(overlay), sha256_bytes(overlay)]
+            index['bounds_cell_deg'] = cell_deg
+    else:
+        stats['bounds_skipped'] = 'tile or ghost count above limits'
+    index['manifest_hash'] = manifest_hash(index)
+    tmp = directory / 'index.json.tmp'
+    tmp.write_text(json.dumps(index, sort_keys=True))
+    tmp.replace(directory / 'index.json')
     return stats
 
 

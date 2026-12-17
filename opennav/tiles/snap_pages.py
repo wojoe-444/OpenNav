@@ -26,9 +26,10 @@ def _blocks(tile):
             yield indices[start:start + BLOCK_EDGES]
 
 
-def write_snap_pages(tile, stream):
-    """Write full-precision vertices for selection, original polylines for projection, then a directory."""
-    bounds, locations, hashes = [], [], []
+def snap_page_parts(tile):
+    """Encode one tile's snap blocks (full-precision vertices for selection, original polylines for
+    projection) without writing them: `(bounds, blocks)`, blocks = [(bytes, sha256 hex)]."""
+    bounds, blocks = [], []
     for indices in _blocks(tile):
         boxes = tile.bbox()[indices]
         bounds.append([boxes[:, 0].min(), boxes[:, 1].max(), boxes[:, 2].min(), boxes[:, 3].max()])
@@ -40,16 +41,29 @@ def write_snap_pages(tile, stream):
                        vertices=np.concatenate(vertices),
                        rows=np.repeat(np.arange(len(indices), dtype=np.uint16), list(map(len, vertices))))
         data = encode_tile({'tile_id': tile.id}, columns)
+        blocks.append((data, sha256_bytes(data)))
+    return bounds, blocks
+
+
+def write_snap_parts(tile_id, bounds, blocks, stream):
+    """Write encoded blocks at the stream's position, then their directory; return its index entry."""
+    locations, hashes = [], []
+    for data, digest in blocks:
         locations.append((stream.tell(), len(data)))
-        hashes.append(bytes.fromhex(sha256_bytes(data)))
+        hashes.append(bytes.fromhex(digest))
         stream.write(data)
-    directory = encode_tile({'tile_id': tile.id}, dict(
+    directory = encode_tile({'tile_id': tile_id}, dict(
         bounds=np.asarray(bounds, dtype=np.float64).reshape(-1, 4),
         locations=np.asarray(locations, dtype=np.uint64).reshape(-1, 2),
         hashes=np.frombuffer(b''.join(hashes), dtype=np.uint8).reshape(-1, 32)))
     entry = [stream.tell(), len(directory), sha256_bytes(directory)]
     stream.write(directory)
     return entry
+
+
+def write_snap_pages(tile, stream):
+    """Write full-precision vertices for selection, original polylines for projection, then a directory."""
+    return write_snap_parts(tile.id, *snap_page_parts(tile), stream)
 
 
 class SnapPages:

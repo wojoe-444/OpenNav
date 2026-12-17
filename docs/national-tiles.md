@@ -662,6 +662,10 @@ All gates are measured, reported with the commit, host, kernel, disk class, and 
    cut ([tile-gates.md](tile-gates.md)). Open: a runtime allowed-edge assertion, and hgv.
 8. Query kernel + multi-state package, G6/G7/G8 measurements (needs data download: **separate,
    approved step**, see 14).
+   *Status:* measured on a 24,998,416-edge, 1,667-tile package (GA, AL, SC, TN, NC and fringes) in
+   [multistate-results.md](multistate-results.md). These gates pass: G7a p99 latency, G7a cold start and G8 (narrowly,
+   on this host's NVMe). G7a mean CPU per trip fails (71 ms against 50). The G6 proxy is Windows only, so it is
+   not a gate result. G7b is reported as a linear extrapolation.
 9. Batch CLI, package verify/diff tools, then #52's national run.
 
 ---

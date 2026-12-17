@@ -387,3 +387,108 @@ def test_transit_core_one_way_return_loop_and_integrity_fail_closed(tmp_path):
     path.write_bytes(original[:-1])
     with pytest.raises(TileIntegrityError, match='size'):
         NativeTileRouter(store, Params(), pages=pages)
+
+
+def test_coarse_bounds_limits_and_rebuild_keep_routes_exact(tmp_path):
+    """Multi-state packages need a coarser bound graph (bounds_cell_deg) and higher limits. Coarser cells only
+    loosen the lower bound: routes stay identical to the oracle, with the bounds rebuilt in place too."""
+    from opennav.tiles.native_pages import prepare_bounds
+
+    rng = random.Random(23)
+    rows, _ = grid_rows(rng, nx=10, ny=8)
+    graph = build_graph(write_parquet(rows, tmp_path / 'grid.parquet'))
+    params = Params()
+    fixture = dict(g=graph, oracle=Router(graph, CostModel(graph, params)))
+    root = tmp_path / 'pkg'
+    build_tiles(graph, root, params=params, tile_target_edges=25)
+    store = TileStore(root)
+    pages = tmp_path / 'pages'
+    skipped = prepare_pages(store, pages, params, transit_core=True, bounds_limits=dict(max_groups=1))
+    assert 'max_groups' in skipped['bounds_skipped'] and not (pages / 'bounds.bin').exists()
+    stats = prepare_bounds(store, pages, params, cell_deg=0.02)
+    assert stats['bound_groups'] >= 1 and (pages / 'bounds.bin').exists()
+    coarse = NativeTileRouter(store, params, pages=pages, cache_bytes=4_000_000)
+    assert coarse.prepared.bound_bytes
+    fine_pages = tmp_path / 'pages-fine'
+    fine_stats = prepare_pages(store, fine_pages, params, fine_bounds=True, transit_core=True)
+    assert fine_stats['bound_groups'] > stats['bound_groups']
+    fine = NativeTileRouter(store, params, pages=fine_pages, cache_bytes=4_000_000)
+    compared = 0
+    for index in range(30):
+        origin = 33 + rng.uniform(0, 0.036), -0.018 + rng.uniform(0, 0.044)
+        destination = 33 + rng.uniform(0, 0.036), -0.018 + rng.uniform(0, 0.044)
+        when = WHEN + timedelta(minutes=index * 41)
+        source, target = fine.snap(*origin), fine.snap(*destination)
+        if source.tie or target.tie:
+            continue
+        try:
+            want = oracle_route(fixture, origin, destination, when, True)
+        except ValueError:
+            continue
+        for router in (coarse, fine):
+            actual = router.search(source, target, when)
+            assert [ref.key for ref in actual.edges] == want['keys']
+            assert actual.duration_s == pytest.approx(want['dur'], rel=1e-9, abs=1e-6)
+        compared += 1
+    assert compared >= 10
+
+
+def test_parallel_preparation_is_byte_identical(tmp_path):
+    """workers > 1 writes pages, snap blocks, bounds and transit cores in tile order: same bytes as one process."""
+    from opennav.tiles.native_pages import prepare_bounds
+
+    rows, _ = grid_rows(random.Random(5), nx=10, ny=8)
+    graph = build_graph(write_parquet(rows, tmp_path / 'grid.parquet'))
+    params = Params()
+    root = tmp_path / 'pkg'
+    build_tiles(graph, root, params=params, tile_target_edges=25)
+    store = TileStore(root)
+    one, two = tmp_path / 'one', tmp_path / 'two'
+    stats = [prepare_pages(store, d, params, fine_bounds=True, snap_index=True, transit_core=True, workers=w)
+             for d, w in ((one, 1), (two, 2))]
+    assert stats[0] == stats[1] and stats[0]['bound_groups'] and stats[0]['transit_tiles']
+    names = sorted(f.name for f in one.iterdir())
+    assert names == sorted(f.name for f in two.iterdir())
+    assert all((one / n).read_bytes() == (two / n).read_bytes() for n in names)
+    assert prepare_bounds(store, one, params, cell_deg=0.02) == prepare_bounds(store, two, params, cell_deg=0.02,
+                                                                                workers=2)
+    assert all((one / n).read_bytes() == (two / n).read_bytes() for n in names)
+
+
+def test_full_page_read_once_per_query_when_transit_lru_fills_budget(tmp_path):
+    """Admitting a page's weights must not evict the page itself: with the transit LRU filling the budget, that made
+    the page unretainable and every later lookup in the same query re-read it (found on the multi-state package:
+    up to 114 reads of one page per query). Without the fix, 5 of these 40 queries re-read a page."""
+    rows, _ = grid_rows(random.Random(29), nx=10, ny=8)
+    graph = build_graph(write_parquet(rows, tmp_path / 'grid.parquet'))
+    params = Params()
+    root = tmp_path / 'pkg'
+    build_tiles(graph, root, params=params, tile_target_edges=25)
+    store = TileStore(root)
+    pages = tmp_path / 'pages'
+    prepare_pages(store, pages, params, transit_core=True)
+    router = NativeTileRouter(store, params, pages=pages, cache_bytes=60_000)
+    prepared = router.prepared
+    load = prepared.load
+    reads = []
+
+    def counting(stream, owner, available, pinned=()):
+        if owner not in prepared.decoded:
+            reads.append(owner)
+        return load(stream, owner, available, pinned)
+
+    prepared.load = counting
+    rng = random.Random(3)
+    routed = 0
+    for index in range(40):
+        origin = 33 + rng.uniform(0, 0.036), -0.018 + rng.uniform(0, 0.044)
+        destination = 33 + rng.uniform(0, 0.036), -0.018 + rng.uniform(0, 0.044)
+        source, target = router.snap(*origin), router.snap(*destination)
+        reads.clear()
+        try:
+            router.search(source, target, WHEN + timedelta(minutes=index))
+        except SnapError:
+            continue
+        assert len(reads) == len(set(reads)), reads
+        routed += 1
+    assert routed >= 30 and prepared.transit_evictions
