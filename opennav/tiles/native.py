@@ -201,10 +201,10 @@ class _QueryCache:
 
     def record_peak(self):
         router = self.router
-        if router.prepared is not None:
-            router.peak_page_bytes = max(router.peak_page_bytes, self._retained_prepared())
-        else:
-            router.peak_page_bytes = max(router.peak_page_bytes, self.resident)
+        now = self._retained_prepared() if router.prepared is not None else self.resident
+        router.peak_page_bytes = max(router.peak_page_bytes, now)
+        if router.ledger is not None:
+            router.ledger.set('pages', id(router), now)
 
     def load_core(self, owner):
         prepared = self.router.prepared
@@ -321,9 +321,22 @@ class NativeTileRouter(TileRouter):
                                                             ct.c_void_p, ct.c_size_t]
             self.library.opennav_tiles_bounds_v1.restype = ct.c_int32
         self._use_v2 = bool(self.prepared is not None and hasattr(self.library, 'opennav_tiles_v2_begin_v1'))
+        if self.ledger is not None:
+            self._register_native_ledger()
         self._unpack_buf = np.empty(1024, dtype=np.uint32)
         self.last_sweeps = self.last_expansions = 0
         self.peak_page_bytes = self.page_misses = 0
+
+    def _register_native_ledger(self):
+        led, key, prepared = self.ledger, id(self), self.prepared
+        led.gauge('snap_index', (key, 'pages'), lambda: self.snap_pages.resident if self.snap_pages else 0)
+        if prepared is not None:
+            led.set('pages', key, prepared.total_resident)
+            if prepared.bound_bytes:
+                # Python keeps the decoded bounds buffer (its columns are views of it); Rust keeps its own
+                # copy of the graph (`BoundsGraph`), modelled as the same size.
+                rust = prepared.bound_bytes if prepared.bounds_handle else 0
+                led.set('overlay', key, prepared.bound_bytes + rust, basis='nbytes+model(rust bounds copy)')
 
     def _run(self, handle, report, cache):
         touched = set()
@@ -379,9 +392,13 @@ class NativeTileRouter(TileRouter):
         if traffic and departure is None:
             departure = datetime.now()
         cache = _QueryCache(self, None, departure, traffic)
-        if self._use_v2:
-            return self._search_v2(src, dst, cache)
-        return self._search(src, dst, cache)
+        try:
+            if self._use_v2:
+                return self._search_v2(src, dst, cache)
+            return self._search(src, dst, cache)
+        finally:
+            if self.ledger is not None:  # query-local weighted pages are dropped with `cache`
+                self.ledger.set('pages', id(self), self.prepared.total_resident if self.prepared else 0)
 
     def _search_v2(self, src, dst, cache):
         starts = self._endpoints(src, cache)

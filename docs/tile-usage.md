@@ -242,7 +242,9 @@ oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the
 * **No overlay/shortcuts** (design 7.2-7.5) and no validity keys: the router is a plain heap Dijkstra in Python.
   It is a correctness reference, not a speed path. No 50 ms/trip claim, no 100,000-trip run.
 * **No memory certification.** The cache bound is a byte count of this process's tile bytes and derived arrays, not
-  a cgroup figure; the dev host is Windows. No `Ledger`/`CgroupMeter`; G6/G9 are unevaluated.
+  a cgroup figure. `Ledger`, `CgroupMeter` and `opennav tiles measure` now exist; see [measurement.md](measurement.md)
+  for measured G0/G6 numbers. G6 as written is not met yet: the uncapped `memory.peak` is 416 MB on Linux, because
+  page cache is not bounded. G9 is unevaluated.
 * One departure/time key per call; weights are recomputed per tile on first touch for each key.
 * Traffic model (design R4): the default is the oracle's single normaliser and core over the whole input. That is
   right for one metro and wrong nationally. `--national` replays it per anchor metro and stores no traffic
