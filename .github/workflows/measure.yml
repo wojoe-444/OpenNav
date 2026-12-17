@@ -71,12 +71,14 @@ jobs:
     timeout-minutes: 120
     env:
       OPENNAV_NATIVE: "off"
-      OPENNAV_DATA_DIR: ${{ runner.temp }}/opennav-data
-      W: ${{ runner.temp }}/measure
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Paths under the runner's temp directory
+        run: |
+          echo "OPENNAV_DATA_DIR=$RUNNER_TEMP/opennav-data" >> "$GITHUB_ENV"
+          echo "W=$RUNNER_TEMP/measure" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
