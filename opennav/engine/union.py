@@ -38,7 +38,7 @@ from . import access as A
 from .graph import RoadGraph, _build
 
 FORMAT = "opennav-union"
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3   # 3: graph build 2 node coordinates (engine.graph.GRAPH_BUILD); v2 packages fail closed
 EDGE_COLS = ("src", "dst", "length_m", "cls", "flags", "speed_limit_kph", "name_idx", "ref_idx", "seg_idx",
              "piece_idx", "forward", "bearing_start", "bearing_end")
 

@@ -418,7 +418,9 @@ def build_region(sources, out: Path, *, bounds, name: str, attribution: str | No
     src_list = [d for _, d in pairs]
     src_paths = [next(s for s, d in zip(sources, descs) if d["sha256"] == sha) for sha, _ in pairs]
     params = params or Params.load()
-    recipe = {"builder": BUILDER, "schema_version": SCHEMA_VERSION, "name": name, "bounds": bounds.as_list(),
+    from ..engine.graph import GRAPH_BUILD
+    recipe = {"builder": BUILDER, "schema_version": SCHEMA_VERSION, "graph_build": GRAPH_BUILD,
+              "name": name, "bounds": bounds.as_list(),
               "sources": [d["sha256"] for d in src_list], "tile_target_edges": tile_target_edges,
               "snap_order": bool(snap_order), "params_sha256": _sha(asdict(params))}
     recipe_hash = _sha(recipe)
