@@ -52,6 +52,7 @@ from pathlib import Path
 import numpy as np
 
 from ..engine.graph import F_LINK, TRUNK
+from .fileio import read_file
 from .keys import SnapError, TileIntegrityError, edge_key
 
 SNAP_HYSTERESIS_M = 0.05
@@ -137,7 +138,7 @@ class SnapOrder:
             return arr
         m = self.tiles[tile]
         try:
-            blob = (self.root / m["file"]).read_bytes()
+            blob = read_file(self.root / m["file"])
         except OSError as error:
             raise TileIntegrityError(f"cannot read snap-order tile {tile}") from error
         if len(blob) != m["bytes"] or hashlib.sha256(blob).hexdigest() != m["sha256"]:

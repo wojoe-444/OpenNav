@@ -104,6 +104,9 @@ def _library(path):
         library.opennav_tiles_v2_step_full_v1.restype = ct.c_int32
         library.opennav_tiles_v2_free_v1.argtypes = [ct.c_void_p]
         library.opennav_tiles_v2_free_v1.restype = None
+    if hasattr(library, 'opennav_tiles_v2_scratch_bytes_v1'):
+        library.opennav_tiles_v2_scratch_bytes_v1.argtypes = [ct.c_void_p]
+        library.opennav_tiles_v2_scratch_bytes_v1.restype = ct.c_uint64
     if hasattr(library, 'opennav_tiles_unpack_core_v1'):
         library.opennav_tiles_unpack_core_v1.argtypes = [
             ct.c_uint32, ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_uint32,
@@ -290,6 +293,9 @@ class _QueryCache:
                     incoming, outgoing, routing=False)
 
 
+_SCRATCH_BASIS = 'nbytes (native search-state capacities, high-water per process; unpack buffer)'
+
+
 def _check(status, limit):
     if status == -2:
         raise SearchLimitError(f'query exceeded {limit} states')
@@ -326,6 +332,9 @@ class NativeTileRouter(TileRouter):
         self._unpack_buf = np.empty(1024, dtype=np.uint32)
         self.last_sweeps = self.last_expansions = 0
         self.peak_page_bytes = self.page_misses = 0
+        self.last_scratch_bytes = self.peak_scratch_bytes = 0
+        if self.ledger is not None:
+            self.ledger.gauge('scratch', (id(self), 'unpack_buf'), lambda: self._unpack_buf.nbytes, basis=_SCRATCH_BASIS)
 
     def _register_native_ledger(self):
         led, key, prepared = self.ledger, id(self), self.prepared
@@ -367,6 +376,19 @@ class NativeTileRouter(TileRouter):
                 del entry
             self.last_sweeps += 1
         return len(touched)
+
+    def _note_scratch(self, handle):
+        '''Native search state of the query about to be freed. The ledger line holds the high-water mark: the
+        allocator keeps freed blocks for reuse, so the process stays charged for the largest query so far.'''
+        fn = getattr(self.library, 'opennav_tiles_v2_scratch_bytes_v1', None)
+        if fn is None:
+            return
+        now = int(fn(handle))
+        self.last_scratch_bytes = now
+        if now > self.peak_scratch_bytes:
+            self.peak_scratch_bytes = now
+            if self.ledger is not None:
+                self.ledger.set('scratch', (id(self), 'native'), now, basis=_SCRATCH_BASIS)
 
     def _endpoints(self, snap, cache):
         if not snap.edges:
@@ -449,6 +471,7 @@ class NativeTileRouter(TileRouter):
             states = report.states
         finally:
             if handle.value:
+                self._note_scratch(handle)
                 lib.opennav_tiles_v2_free_v1(handle)
         start = next(point.fraction for point in starts if steps[0][:2] == (point.tile, point.local))
         end = next(point.fraction for point in targets if steps[-1][:2] == (point.tile, point.local))

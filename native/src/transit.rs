@@ -2292,6 +2292,47 @@ unsafe extern "C" fn opennav_tiles_v2_free_v1(handle: *mut QueryV2) {
     }
 }
 
+fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity() * std::mem::size_of::<T>()
+}
+
+impl QueryV2 {
+    /// Heap bytes this search state holds now (capacities, not lengths): labels, per-tile heaps and id maps,
+    /// goal/start tile tables, the bounds vector and the path. Temporaries inside one call are not included.
+    fn scratch_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            + vec_bytes(&self.work)
+            + vec_bytes(&self.labels)
+            + vec_bytes(&self.starts)
+            + vec_bytes(&self.targets)
+            + vec_bytes(&self.goal_tiles)
+            + vec_bytes(&self.goal_index)
+            + vec_bytes(&self.start_tiles)
+            + vec_bytes(&self.group_dist)
+            + vec_bytes(&self.path);
+        for w in &self.work {
+            total += w.queue.capacity() * std::mem::size_of::<Item>() + vec_bytes(&w.ids) + vec_bytes(&w.best_ghost);
+        }
+        for g in &self.goal_tiles {
+            total += vec_bytes(&g.ghost_dist) + vec_bytes(&g.local_dist) + vec_bytes(&g.next_edge) + vec_bytes(&g.slots);
+        }
+        for s in &self.start_tiles {
+            total += vec_bytes(&s.pred_edge) + vec_bytes(&s.pred_start) + vec_bytes(&s.slots);
+        }
+        total
+    }
+}
+
+/// Search-state bytes of a live query (for the memory ledger's `scratch` line); 0 for a null handle.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_scratch_bytes_v1(handle: *const QueryV2) -> u64 {
+    if handle.is_null() {
+        0
+    } else {
+        (&*handle).scratch_bytes() as u64
+    }
+}
+
 /// Expand one contracted transit-core arc into its ordered sequence of leaf indices.
 /// Supports compact u16 trees (`tree_width == 2`, leaf sentinel `u16::MAX`) or u32 trees
 /// (`tree_width == 4`, leaf sentinel `u32::MAX`). Returns the leaf count written, or negative

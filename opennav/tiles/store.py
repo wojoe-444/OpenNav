@@ -10,6 +10,7 @@ import numpy as np
 
 from ..measure.ledger import active_ledger
 from .build import MANIFEST, manifest_hash
+from .fileio import read_file
 from .format import SCHEMA_VERSION, decode_tile
 from .keys import TileIntegrityError, TileMismatchError, morton, sha256_bytes
 
@@ -63,7 +64,7 @@ class TileStore:
 
     def read_bytes(self, tile_id: int, check: bool | None = None) -> bytes:
         t = self.tiles[tile_id]
-        buf = (self.root / t["file"]).read_bytes()
+        buf = read_file(self.root / t["file"])  # page cache dropped after the read (8.3)
         if (self.check_tiles if check is None else check) and sha256_bytes(buf) != t["sha256"]:
             raise TileIntegrityError(f"{t['file']}: SHA-256 does not match the manifest")
         return buf

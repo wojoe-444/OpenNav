@@ -9,7 +9,7 @@ Tests: `tests/test_measure.py`. CI: `.github/workflows/measure.yml`.
 | Piece | Kind | Qualifies for a gate? |
 |---|---|---|
 | `Ledger` | in-process byte accounting of the design's budget lines (8.4), per process | no: a control loop and a cross-check |
-| `CgroupMeter` | Linux cgroup v2 group with `memory.max`, `memory.swap.max=0`, `cpu.max` 2 CPUs (+ `cpuset` 0-1); reads `memory.peak`, `memory.events`, `memory.stat`, `cpu.stat` | **yes** (when the limits read back as requested) |
+| `CgroupMeter` | Linux cgroup v2 group with `memory.max`, `memory.swap.max=0`, `cpu.max` 2 CPUs (+ `cpuset` 0-1); reads `memory.peak`, `memory.events`, `memory.stat` (sampled split; end-of-run counters incl. `pgmajfault`, `pgfault`, file refaults, `pgscan`/`pgsteal`), `cpu.stat`, and `smaps_rollup` of every process at the steady reading (design 8.2's diagnostic SmapsMeter, `meter.steady.smaps`) | **yes** (when the limits read back as requested) |
 | `JobObjectMeter` | **Windows proxy, not a cgroup.** Job Object with a committed-memory limit and a 2-CPU affinity (or hard rate) cap; reads `PeakJobMemoryUsed`, limit-hit notifications, CPU time | never |
 | `ObserveMeter` (`--meter none`) | no limits; largest child RSS | never |
 
@@ -17,7 +17,10 @@ Tests: `tests/test_measure.py`. CI: `.github/workflows/measure.yml`.
 data), `graph` / `cost_model` / `router` (monolith arrays), `skeleton`, `tile_cache` (TileCache: raw tiles + derived
 weights, updated on every load/eviction), `pages` (native weighted pages + prepared LRU, updated at the router's own
 peak points), `overlay` (lower-bound graph; the Rust copy is modelled as equal to the encoded size), `snap_index`
-(snap ranks + spatial blocks), `scratch`, `io_buffers`. Each line states its basis (`os`, `nbytes`, `model`).
+(snap ranks + spatial blocks), `scratch` (native search state: `opennav_tiles_v2_scratch_bytes_v1` reports the
+capacities of a live query's labels, per-tile heaps, id maps, goal/start tables and path; the line keeps the
+per-process high-water mark, because the allocator keeps freed blocks; plus the unpack buffer), `io_buffers`. Each
+line states its basis (`os`, `nbytes`, `model`).
 Off by default: components take `ledger=` or use `opennav.measure.activate()`; with neither, nothing changes.
 
 **Ledger vs meter** (design 8.2: within 15 % after warm-up). After its last route each process stays alive and
@@ -31,6 +34,28 @@ the workload asks the meter for a reading (`steady.json` / `steady.ack` in the r
   like-for-like figure. `file_mapped` and `file` are still reported.
 
 The peak-vs-peak comparison is reported too. For the monolith it is meaningless: the peak is a load-time transient.
+
+**Page cache (design 8.3).** A cgroup charges clean file pages to the group that first read them, so every byte of
+`pages.bin`, `transit.bin`, `snap.bin`, `bounds.bin` and tile files a run reads stays in `memory.peak` until the
+kernel reclaims it. All runtime reads of package files go through `opennav/tiles/fileio.py` `BoundedReader`
+(`TileStore`, `PackedTileStore`, `SnapOrder`, `QueryPages` pages/transit/bounds, `SnapPages`): `posix_fadvise(RANDOM)`
+at open (no readahead), one `pread` of exactly the requested range into a fresh buffer that the ledger already
+counts, then `posix_fadvise(DONTNEED)` on the page-aligned range. The charged cache of package files is then bounded
+by one read in flight (largest Atlanta page about 1-2 MB). Cost: a page read twice is read from disk twice.
+`OPENNAV_FILE_CACHE=keep` turns it off for A/B runs; the report's `router_stats[].file_io` states the policy and
+counts. **Windows and macOS: no-op** (no `posix_fadvise`; plain unbuffered seek + read, same bytes). On Windows that
+is by design: the system file cache is not charged to the Job Object's committed memory that `JobObjectMeter`
+reads. Not covered: Python modules and shared libraries (about 39 MB `file_mapped` + about 35 MB unmapped `.pyc`
+and library reads on the CI runner, charged once per group).
+
+**Batch scheduling (design 9.2).** With `--workers N`, trips are sorted by the Morton code of their origin point,
+which orders them by origin tile. Each worker owns a contiguous run of that order. Pieces are guided: at most
+`--chunk` trips and at most half of what is left in the run, so runs end in small pieces. A worker whose run is
+empty steals half (at most `--chunk`) of the largest remaining run, from its far end. One piece is in flight per
+worker. Results are written back by trip index, so the output does not depend on the schedule (CI checks the
+SHA-256). `--schedule input` restores the old shared input-order queue of fixed chunks. The report has
+`workload.schedule` (per worker: pieces, stolen pieces and trips, CPU ms, distinct origin tiles) and
+`workload.balance` (route CPU seconds and page bytes read per worker, as max/mean).
 
 ## Run it
 
@@ -87,8 +112,8 @@ measurement on `workflow_dispatch` or when a PR gets the `measure-atlanta` label
 * `gate_evidence` says `pass (qualifying cgroup v2 measurement)` only for a cgroup run in which every check passed.
   A Job Object run says `proxy evidence only, not a gate pass`.
 * `meter.limit_binding`: `memory.peak` reached the cap and the kernel reclaimed (`memory.events max` grew). The run
-  then fits under the cap, but the peak is the cap, not the demand. Look at `max_sampled_anon` and rerun with a
-  higher cap.
+  then fits under the cap, but the peak is the cap, not the demand. Since #113 this fails the check
+  `limit_not_binding`, so such a run cannot pass a peak gate. Look at `max_sampled_anon` and rerun with a higher cap.
 * Windows: after a limit hit, `PeakJobMemoryUsed` includes the rejected request, so it can exceed the limit.
   Measured on Windows 11 with a 150 MB limit: one rejected 10 MB request gave a peak of ~160 MB.
 * Windows CPU time per route has 15.6 ms resolution (`process_time`), so its p50 reads 31.25 ms.
@@ -127,14 +152,58 @@ Hosts:
 | ledger vs meter after warm-up | -15.6 % (587 vs 696 MB) | -34.9 % (549 vs 842 MB) |
 
 * **590 B/edge reproduced on Windows** (595 / 587). The design's figure came from the same host class. **Not
-  reproduced on Linux**: 778 B/edge anon. The extra ~190 B/edge was not investigated. Glibc heap retention after
-  unpickling (VmHWM 1,058 MB) and the different Overture release are candidates, not findings.
+  reproduced on Linux**: 778 B/edge anon. Partly explained (measured on Linux CI runs 50030214388 at `265747a` and
+  50032499124 at `6e9c678`, same result):
+  the same G0 with glibc's mmap threshold pinned (`MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072`, so
+  large freed blocks return to the OS) reads **724-725 B/edge** vs 778-779 B/edge in the default run of the same job. So
+  about 55 B/edge is glibc retaining freed memory after the load transient (VmHWM 1,059 MB) and the first route
+  (+96 MB by default, +47 MB pinned). After load and before any route it is 683 vs 678 B/edge, so the allocator
+  setting barely matters there. The remaining ~130 B/edge vs Windows is **not explained**. Commit is not RSS; the
+  different Overture build (+0.4 % edges) is too small. It was not pursued further.
 * The monolith ledger counts numpy arrays only. Python objects (strings, dicts, ban sets), the cKDTree internals
   (modelled) and per-query CSR scratch are missing, so it fails the 15 % rule on both hosts. That is expected: the
   monolith is not a ledger-accounted engine.
 * The Windows wall latency is about 3.6x its CPU time (contended host). On Linux wall ≈ CPU.
 
-### G6 proxy: Atlanta as 64 tiles, batch mode, 2 workers (`NativeTileRouter`, prepared pages with transit cores, 32 MB cache per worker)
+### G6 after page-cache bounding and origin scheduling (#113)
+
+Linux CI, GitHub-hosted `ubuntu-latest`. This was **a different runner type from #109's**: 4 vCPU Intel Xeon 6975P-C,
+16.5 GB RAM, kernel 7.0.0-1021-aws, glibc 2.43, disk class `ssd` (dm-0, virtual). Cgroup v2 with `cpu.max 200000
+100000`, `cpuset 0-1`, `memory.swap.max 0`, page cache dropped before each run. **Run 50032499124, commit
+`6e9c678`.** Compare within this table only: its "before" column is the in-job baseline. Same command as before: 64 tiles, 2 workers, `--chunk 10`, `--cache-bytes 32000000`, 100 trips. The
+"before" column comes from the same job with `OPENNAV_FILE_CACHE=keep --schedule input`, which is the pre-#113
+behaviour, at a 1 GB cap.
+
+| | 350 MB cap, 3 runs | 1 GB cap, 1 run | before (same job), 1 GB cap |
+|---|---:|---:|---:|
+| routed / trips | 99 / 100 each (row 92 unreachable) | 99 / 100 | 99 / 100 |
+| `memory.peak` | **280.9 / 282.2 / 282.1 MB** | **281.7 MB** | 419.0 MB |
+| at the highest sample: anon / file (of which file_mapped) | 200.3 / 75.0 (39.1) MB; 202.5 / 74.4 (38.6); 203.1 / 73.9 (38.7) | 202.5 / 73.8 (38.9) MB | 203.5 / 210.3 (38.9) MB |
+| `memory.events max` (reclaim at the cap) / binding | **0 / no**, each run | 0 / no | 0 / no |
+| `oom_kill`, swap | 0, 0 | 0, 0 | 0, 0 |
+| `pgmajfault` (whole run) | 667 / 662 / 664 | 670 | 668 |
+| ledger vs `anon` after warm-up | **-3.4 / -4.5 / -4.8 %** | -4.5 % | -4.4 % |
+| ledger `scratch` line (sum of 2 workers) | 4.9 MB | same | same |
+| route phase wall / per-route p50, p95 | 1.44-1.46 s / 14-15 ms, 82-84 ms | 1.48 s / 15 ms, 84 ms | 1.62 s / 16 ms, 103 ms |
+| route CPU per worker (s) / max ÷ mean | 0.66 + 0.96 / **1.18** | 0.66 + 0.95 / 1.18 | 1.21 + 1.54 / 1.12 |
+| page + transit bytes read per worker | 167 + 522 MB (max ÷ mean 1.52) | same | 1,052 + 1,226 MB |
+| trips / pieces / stolen trips, worker 0 and 1 | 45 / 5 / 0 and 55 / 11 / 5 | same | 60 / 6 / 0 and 40 / 4 / 0 |
+| distinct origin tiles per worker / shared | 22 and 29 / 0 shared | same | 40 and 30 / 20 shared |
+| gate evidence | `pass (qualifying cgroup v2 measurement)` | pass | FAIL: peak_within_target |
+
+Output SHA-256 of the CSV is `45b706df…c0ca7` for **all five runs**, equal to #109's runs (determinism). An
+intermediate run (50030214388, commit `265747a`, fixed 10-trip chunks, no guided tail) gave the same peaks
+(280.5-281.4 MB, 0 reclaim). Its balance was worse: route CPU 0.58 + 1.21 s (max ÷ mean 1.35), 0 trips stolen,
+because the costly trips sat in one worker's last fixed chunk. That is why pieces are now guided.
+
+**G6 verdict (Linux CI, qualifying): met on this run.** `memory.peak` was 281-282 MB, at most 282.2 MB against the
+350 MB target. That is the same with the 1 GB cap, and there was no reclaim at either cap, so the cap was not the
+binding limit. `oom_kill` was 0 and the ledger was within 5 % after warm-up. The page-cache share fell from 210 MB to
+74 MB, of which 39 MB is mapped libraries. What it does not show: the Windows proxy was not re-measured (its file
+reads are a no-op change; its schedule changed). Atlanta is 1.0 M edges and 100 trips. The worker balance is
+1.18 max ÷ mean of CPU at this size; with 100 trips a few costly trips decide it.
+
+### G6 before #113: Atlanta as 64 tiles, batch mode, 2 workers (`NativeTileRouter`, prepared pages with transit cores, 32 MB cache per worker)
 
 | | Windows (Job Object), 3 runs, 350 MB limit | Linux (cgroup), 3 runs, 350 MB limit | Linux (cgroup), 1 run, 1 GB limit |
 |---|---:|---:|---:|
@@ -147,7 +216,7 @@ Hosts:
 | route phase wall / per-route p50, p95 | 12.4-16.2 s / 167-225 ms, 573-903 ms | 2.6 s / 33 ms, 152-155 ms | 2.6 s / 32 ms, 152 ms |
 | output identical across runs | yes (SHA-256 equal) | yes, including the 1 GB run | |
 
-**G6 verdict, stated plainly:**
+**G6 verdict before #113, stated plainly:**
 
 * Windows (proxy, not qualifying): peak 292 MB of job commit, no limit hits, ledger within 7 %. This shows the
   accounting works; it is not a gate pass.
@@ -166,9 +235,12 @@ Hosts:
 
 ## What this does not do yet
 
-* No `SmapsMeter` (design 8.2 item 3) and no `pgmajfault` reporting.
-* The ledger has no `scratch` entries: native search labels, heaps and Rust allocations are invisible to it. The
-  ~5-7 % gap on G6 is mostly that, plus allocator overhead.
+* smaps is read once per run, at the steady reading, not sampled.
+* The `scratch` line covers the persistent native search state (high-water). Temporaries inside one native call,
+  numpy temporaries and allocator overhead are not in it: the remaining 3-5 % gap on G6.
+* Python modules and shared libraries are ordinary cached file reads (~74 MB `file` on G6, charged once per group).
+* With page-cache dropping, every repeated page read is a disk read. G6 read 688 MB of pages for 100 trips;
+  `pgmajfault` does not count `pread`. The read volume per trip at national scale is G8's question.
 * Worker processes are spawned (Windows) or forked from a numpy-free coordinator (Linux default), so the
   interpreter is not shared between workers (runtime line about 54 MB anon per worker on Linux, 93 MB commit on Windows).
 * No disk-throughput measurement: disk class is reported, not speed (G8 needs it).

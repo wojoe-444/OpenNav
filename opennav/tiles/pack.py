@@ -44,6 +44,7 @@ from pathlib import Path
 import numpy as np
 
 from .build import MANIFEST, manifest_hash
+from .fileio import BoundedReader
 from .format import SCHEMA_VERSION
 from .keys import TileError, TileIntegrityError
 from .store import TileStore
@@ -450,7 +451,7 @@ class PackedTileStore(TileStore):
         self.path = Path(path)
         self.root = self.path  # a file, so no directory sidecar is ever found under it
         self._hdr = read_header(self.path)
-        self._f = open(self.path, "rb")
+        self._f = BoundedReader(self.path)  # page cache dropped after each read (8.3)
         self._lock = threading.Lock()
         try:
             m = _manifest_from_pack(self._f, self._hdr, str(self.path))

@@ -78,6 +78,32 @@ def _kv(cg: Path, name: str) -> dict[str, int]:
     return out
 
 
+#: memory.stat counters reported at the end of a run (cumulative over the group's life: the group is fresh)
+STAT_COUNTERS = ("anon", "file", "file_mapped", "active_file", "inactive_file", "pgfault", "pgmajfault",
+                 "workingset_refault_anon", "workingset_refault_file", "pgscan", "pgsteal")
+
+
+def smaps_rollup(pids) -> dict:
+    """Sum of /proc/<pid>/smaps_rollup over `pids` (design 8.2's diagnostic SmapsMeter: Pss counts a shared
+    page once across the processes; page cache that nobody maps is not in it). Values in bytes; processes that
+    exited or cannot be read are counted in `unreadable`."""
+    want = ("Rss", "Pss", "Pss_Anon", "Pss_File", "Pss_Shmem", "Private_Dirty", "Swap")
+    out = {k: 0 for k in want}
+    out["processes"] = out["unreadable"] = 0
+    for pid in pids:
+        text = _read(f"/proc/{pid}/smaps_rollup")
+        if text is None:
+            out["unreadable"] += 1
+            continue
+        out["processes"] += 1
+        for line in text.splitlines():
+            k, _, rest = line.partition(":")
+            parts = rest.split()
+            if k in want and parts and parts[0].isdigit():
+                out[k] += int(parts[0]) * 1024  # kB
+    return out
+
+
 def cgroup_snapshot(cg: Path | None = None) -> dict:
     """Limits and counters of a cgroup (default: the one we run in); missing values are None."""
     cg = cg or _cgroup_dir()
@@ -223,8 +249,10 @@ class CgroupMeter:
             return
         cur = _read(self.path / "memory.current")
         st = _kv(self.path, "memory.stat")
+        pids = [p for p in (_read(self.path / "cgroup.procs") or "").split() if p.isdigit()]
         self.steady = {"memory_current": int(cur) if cur and cur.isdigit() else None, "anon": st.get("anon"),
                        "file": st.get("file"), "file_mapped": st.get("file_mapped"),
+                       "smaps": smaps_rollup(pids),
                        "comparable_bytes": st.get("anon"),
                        "comparable_source": "anon (memory.stat) after warm-up",
                        "t": round(time.monotonic() - self._t0, 3)}
@@ -282,6 +310,8 @@ class CgroupMeter:
         comparable = ms.get("anon")
         peak = after.get("memory_peak")
         reclaim = ev_a.get("max", 0) - ev_b.get("max", 0)
+        st = _kv(self.path, "memory.stat") if self.path is not None else {}
+        stat_end = {k: st.get(k) for k in STAT_COUNTERS}
         binding = peak is not None and (peak >= self.memory_max - (1 << 20) or reclaim > 0)
         return {
             "meter": self.kind, "qualifying": not problems, "mode": self.mode, "cgroup": str(self.path),
@@ -301,6 +331,7 @@ class CgroupMeter:
                              f"{reclaim}): the run fits under the limit, but the peak is the cap, not the "
                              "unconstrained demand; see max_sampled_anon and an uncapped run") if binding else None, "sample_hz": round(1 / self.interval, 1),
             "oom_kills": oom_kills, "memory_events": ev_a, "memory_events_before": ev_b,
+            "memory_stat_end": stat_end, "pgmajfault": stat_end.get("pgmajfault"),
             "swap_current": after.get("memory_swap_current"),
             "cpu_seconds": cpu_s, "avg_cpus": (cpu_s / wall) if cpu_s is not None and wall else None,
             "cpu_throttled_periods": (after["cpu_throttled"] - before["cpu_throttled"])
