@@ -267,7 +267,7 @@ ETAs on the 5,000 P2 pairs (all routed in `alone`):
 | Against `alone` | Snaps | Compared | Identical (path, ETA, distance) | Path differs | ETA differs | Max relative ETA diff |
 |---|---|---:|---:|---:|---:|---:|
 | both | `alone`'s snaps, moved by edge key | 5,000 | **5,000** | 0 | 0 | 0 |
-| both | snapped independently | 5,000 | 108 | 0 | 4,892 (4,896 snaps differ) | 1.95e-5 |
+| both | snapped independently (R5) | 5,000 | **5,000** | 0 | 0 (0 snaps differ) | 0 |
 | both-global | `alone`'s snaps, moved by edge key (first 1,000) | 1,000 | 504 | 0 | 496 | 6.4e-2 |
 | both-global | snapped independently (first 1,000) | 1,000 | 14 | 0 | 986 | 6.4e-2 |
 
@@ -308,10 +308,12 @@ Bitwise, 86,466 latitudes and 86,684 longitudes changed. Edge geometry, lengths 
 (they come from the segment geometry, not the node), and the median latitude (the router's `_k`) is
 33.818113 before and after. In the monolithic engine node positions enter only that median and the native
 engine's landmark seed choice (search speed, not results). In tiles they enter the Morton partition (tile
-cuts move) and the keys of nodes without a car edge, which hash coordinates. Version keys bumped: `GRAPH_BUILD` (region recipe `graph_build`, so region
-packages rebuild), union `FORMAT_VERSION` 3 (v2 union packages fail closed), and every `graph.pkl` cache
-is rebuilt because `engine/graph.py` changed (`code_mtime`). The car-access golden graph digest was
-re-frozen; on the golden corpus only `meta` changed.
+cuts move) and the keys of nodes without a car edge, which hash coordinates.
+
+Version keys bumped: `GRAPH_BUILD` (region recipe `graph_build`, so region packages rebuild), union `FORMAT_VERSION` 3 (v2 union packages fail closed), and every `graph.pkl` cache
+is rebuilt because `engine/graph.py` changed (`code_mtime`). The golden graph digests were re-frozen: on
+the offline golden corpus only `meta` changed; the opt-in Atlanta graph digest is now `62ea326a...` (was
+`10c9107f...`), with the access and ban digests unchanged.
 
 | Comparison | Tiles identical | Manifest hash |
 |---|---:|---|
