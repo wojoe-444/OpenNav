@@ -18,7 +18,7 @@ from scipy.sparse.csgraph import dijkstra
 from ..engine.profile import CostModel, Params, _vec
 from .build import manifest_hash
 from .fileio import BoundedReader
-from .format import decode_tile, encode_tile
+from .format import decode_tile, encode_tile, layout_columns, tile_layout
 from .keys import NONE32, TileIntegrityError, TileMismatchError, sha256_bytes
 from .snap_pages import snap_page_parts, write_snap_parts
 
@@ -40,34 +40,55 @@ class _UnpackChunk(ct.Structure):
                 ('t_free', ct.c_void_p), ('t_u', ct.c_void_p), ('t_krad', ct.c_void_p)]
 
 
-class _UnpackColumns(dict):
-    """The columns of an unpack chunk, plus `native`: their `_UnpackChunk` (None if the layout is not the
-    expected one; the Python unpacking path then serves it)."""
-    __slots__ = ('native',)
+def _buffer_address(data):
+    """Address of the first byte of `data` (bytes), which the caller keeps alive while the address is used."""
+    return np.frombuffer(data, dtype=np.uint8).ctypes.data if len(data) else 0
 
-    def __init__(self, columns):
-        super().__init__(columns)
+
+def _column_address(base, layout, name, dtype, count=None):
+    """Address of a 1-D, aligned column of `dtype` (with `count` items, if given) in a chunk `layout`, or None."""
+    dt, shape, offset, n = layout[name]
+    if dt != dtype or len(shape) != 1 or (count is not None and n != count) or (base + offset) % dt.alignment:
+        return None
+    return base + offset if n else 0
+
+
+class _UnpackColumns:
+    """The columns of an unpack chunk. `native` is its `_UnpackChunk` (None if the layout is not the expected
+    one; the Python unpacking path then serves it). Arrays are built only when a column is indexed."""
+    __slots__ = ('native', '_data', '_layout', '_columns')
+
+    _WANTED = dict(leaf_eta_id=np.uint16, eta=np.float64, t_local=np.uint32, t_key=np.uint64,
+                   t_length=np.float64, t_free=np.float64, t_u=np.float64, t_krad=np.float64)
+
+    def __init__(self, data, layout):
+        self._data = data
+        self._layout = layout
+        self._columns = None
         self.native = None
         try:
-            tree = [columns[k] for k in ('root_tree', 'tree_left', 'tree_right', 'leaf_edge')]
-            width = tree[0].dtype.itemsize
-            wanted = dict(leaf_eta_id=np.uint16, eta=np.float64, t_local=np.uint32, t_key=np.uint64,
-                          t_length=np.float64, t_free=np.float64, t_u=np.float64, t_krad=np.float64)
-            n_tedges = len(columns['t_local'])
-            if (width not in (2, 4) or any(a.dtype != np.dtype(f'<u{width}') or a.ndim != 1 for a in tree)
-                    or any(columns[k].dtype != v or columns[k].ndim != 1 for k, v in wanted.items())
-                    or len(columns['leaf_eta_id']) != len(tree[3])
-                    or len(tree[1]) != len(tree[2])
-                    or any(len(columns[k]) != n_tedges for k in ('t_key', 't_length', 't_free', 't_u', 't_krad'))
-                    or not all(a.flags.c_contiguous and a.flags.aligned for a in self.values())):
+            names = ('root_tree', 'tree_left', 'tree_right', 'leaf_edge')
+            width = layout['root_tree'][0].itemsize
+            if width not in (2, 4):
                 return
-            address = (lambda a: a.ctypes.data if len(a) else 0)
-            self.native = _UnpackChunk(
-                width, len(tree[0]), len(tree[1]), len(tree[3]), n_tedges, len(columns['eta']),
-                *(address(a) for a in tree), address(columns['leaf_eta_id']), address(columns['eta']),
-                *(address(columns[k]) for k in ('t_local', 't_key', 't_length', 't_free', 't_u', 't_krad')))
+            base = _buffer_address(data)
+            n = {k: layout[k][3] for k in (*names, *self._WANTED)}
+            tree = [_column_address(base, layout, k, np.dtype(f'<u{width}')) for k in names]
+            rest = [_column_address(base, layout, k, np.dtype(v)) for k, v in self._WANTED.items()]
+            n_tedges = n['t_local']
+            if (any(x is None for x in (*tree, *rest))
+                    or n['leaf_eta_id'] != n['leaf_edge'] or n['tree_left'] != n['tree_right']
+                    or any(n[k] != n_tedges for k in ('t_key', 't_length', 't_free', 't_u', 't_krad'))):
+                return
+            self.native = _UnpackChunk(width, n['root_tree'], n['tree_left'], n['leaf_edge'], n_tedges, n['eta'],
+                                       *tree, *rest)
         except (KeyError, AttributeError, TypeError):
             self.native = None
+
+    def __getitem__(self, name):
+        if self._columns is None:
+            self._columns = layout_columns(self._data, self._layout)
+        return self._columns[name]
 
 
 class _TransitBuildView(ct.Structure):
@@ -623,31 +644,35 @@ def prepare_bounds(store, directory, params=None, *, cell_deg, limits=None, work
     return stats
 
 
-def _addr_opt(array, dtype, size):
-    if (array.dtype != dtype or array.shape != (size,) or not array.flags.c_contiguous
-            or not array.flags.aligned or not 0 <= size <= NONE32):
-        raise TileIntegrityError('invalid transit core column')
-    return array.ctypes.data if size else 0
-
-
 class _TransitCoreEntry:
-    __slots__ = ('columns', 'page', 'size')
+    __slots__ = ('data', 'page', 'size')
 
-    def __init__(self, header, columns, size):
-        self.columns = columns
+    def __init__(self, header, data, layout, size):
+        self.data = data
         self.size = size
         core_edges = int(header['core_edges'])
         ghosts = int(header['ghosts'])
-        core_arcs = len(columns['arc_out'])
+        shape = layout['arc_out'][1]
+        if len(shape) != 1:
+            raise TileIntegrityError('invalid transit core column')
+        core_arcs = shape[0]
+        base = _buffer_address(data)
+
+        def address(name, dtype, count):
+            addr = _column_address(base, layout, name, np.dtype(dtype), count)
+            if addr is None or not 0 <= count <= NONE32:
+                raise TileIntegrityError('invalid transit core column')
+            return addr
+
         self.page = _CorePage(
             int(header['tile_id']), int(header['orig_edges']), core_edges, ghosts, core_arcs,
-            _addr_opt(columns['arc_off'], np.int64, core_edges + ghosts + 1),
-            _addr_opt(columns['arc_out'], np.uint32, core_arcs),
-            _addr_opt(columns['c0'], np.float64, core_arcs),
-            _addr_opt(columns['ca'], np.float64, core_arcs),
-            _addr_opt(columns['cb'], np.float64, core_arcs),
-            _addr_opt(columns['dst_tile'], np.uint32, core_edges),
-            _addr_opt(columns['dst_slot'], np.uint32, core_edges),
+            address('arc_off', np.int64, core_edges + ghosts + 1),
+            address('arc_out', np.uint32, core_arcs),
+            address('c0', np.float64, core_arcs),
+            address('ca', np.float64, core_arcs),
+            address('cb', np.float64, core_arcs),
+            address('dst_tile', np.uint32, core_edges),
+            address('dst_slot', np.uint32, core_edges),
         )
 
 
@@ -834,12 +859,12 @@ class QueryPages:
         data = stream.read(size)
         if len(data) != size or sha256_bytes(data) != digest:
             raise TileIntegrityError(f'transit {kind} {owner}: SHA-256 does not match the index')
-        header, columns = decode_tile(data)
+        header, layout = tile_layout(data)
         if header.get('tile_id') != owner or header.get('kind') != kind:
             raise TileIntegrityError(f'incorrect transit {kind} header for tile {owner}')
         self.transit_reads += 1
         self.transit_bytes_read += size
-        obj = _TransitCoreEntry(header, columns, size) if kind == 'core' else _UnpackColumns(columns)
+        obj = _TransitCoreEntry(header, data, layout, size) if kind == 'core' else _UnpackColumns(data, layout)
         if size <= available:
             self.trim(available - size, pinned=pinned)
             if self.resident + self.transit_resident + size <= available:
