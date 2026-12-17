@@ -154,7 +154,8 @@ def test_cgroup_meter_report_counts_oom_kills_during_the_run(tmp_path):
     rep = m._report(before, cg.cgroup_snapshot(m.path), 0, 2.0, False)
     assert rep["oom_kills"] == 1 and rep["cpu_seconds"] == 4.0 and rep["avg_cpus"] == 2.0
     assert rep["cpu_throttled_periods"] == 4 and rep["peak_bytes"] == 123456789
-    assert rep["comparable_peak_bytes"] == 85_000_000  # anon + file_mapped at the highest sample
+    assert rep["comparable_peak_bytes"] == 80_000_000  # anon at the highest sample
+    assert rep["at_max_sample"]["file_mapped"] == 5_000_000  # reported, not compared
     assert rep["qualifying"] is True and rep["limit_problems"] == []
 
 

@@ -224,9 +224,8 @@ class CgroupMeter:
         st = _kv(self.path, "memory.stat")
         self.steady = {"memory_current": int(cur) if cur and cur.isdigit() else None, "anon": st.get("anon"),
                        "file": st.get("file"), "file_mapped": st.get("file_mapped"),
-                       "comparable_bytes": (st.get("anon") or 0) + (st.get("file_mapped") or 0)
-                       if st.get("anon") is not None else None,
-                       "comparable_source": "anon + file_mapped (memory.stat) after warm-up",
+                       "comparable_bytes": st.get("anon"),
+                       "comparable_source": "anon (memory.stat) after warm-up",
                        "t": round(time.monotonic() - self._t0, 3)}
         (self.sync_dir / "steady.ack").write_text("1")
 
@@ -278,7 +277,7 @@ class CgroupMeter:
         cpu_s = (u1 - u0) / 1e6 if u0 is not None and u1 is not None else None
         problems = limits_check(after, self.memory_max, self.cpus)
         ms = self.max_sample
-        comparable = (ms.get("anon") or 0) + (ms.get("file_mapped") or 0) if ms.get("anon") is not None else None
+        comparable = ms.get("anon")
         return {
             "meter": self.kind, "qualifying": not problems, "mode": self.mode, "cgroup": str(self.path),
             "limits_requested": {"memory_max": self.memory_max, "swap_max": 0, "cpus": self.cpus},
@@ -288,7 +287,9 @@ class CgroupMeter:
             "returncode": rc, "timed_out": timed_out, "wall_s": round(wall, 3),
             "peak_bytes": after.get("memory_peak"), "peak_source": "memory.peak (whole group, incl. file cache)",
             "comparable_peak_bytes": comparable,
-            "comparable_source": "anon + file_mapped from memory.stat at the highest sampled memory.current",
+            "comparable_source": "anon (memory.stat) at the highest sampled memory.current; file_mapped is reported "
+                                 "but not compared (shared pages are charged once per group, RSS counts them per "
+                                 "process)",
             "at_max_sample": ms, "steady": self.steady, "samples": self.samples, "sample_hz": round(1 / self.interval, 1),
             "oom_kills": oom_kills, "memory_events": ev_a, "memory_events_before": ev_b,
             "swap_current": after.get("memory_swap_current"),

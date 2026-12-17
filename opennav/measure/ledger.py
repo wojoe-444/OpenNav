@@ -147,9 +147,11 @@ def merge_reports(reports: list[dict]) -> dict:
 
 # -------------------------------------------------------------------- OS process memory
 def process_memory(pid: int | None = None) -> dict:
-    """This process's memory as the OS reports it. `charged` is the figure comparable with the meter:
-    Windows: private commit (`PrivateUsage`, what a Job Object limits); Linux: resident set (`VmRSS` =
-    anon + file-backed + shmem, comparable with cgroup anon + file_mapped). Missing values are omitted."""
+    """This process's memory as the OS reports it. `charged` is the per-process figure that sums to the meter's
+    comparable figure: Windows: private commit (`PrivateUsage`, what a Job Object limits and sums); Linux:
+    anonymous resident memory (`RssAnon`, which sums to cgroup `memory.stat anon`). File-backed pages (shared
+    libraries, mapped files) are excluded on purpose: RSS counts them once per process, while a cgroup charges
+    each page at most once, and only if this group faulted it in first. Missing values are omitted."""
     if sys.platform == "win32":
         return _win_process_memory(pid)
     out: dict = {}
@@ -161,8 +163,8 @@ def process_memory(pid: int | None = None) -> dict:
                     out[k] = int(v.split()[0]) * 1024
     except OSError:
         return out
-    if "VmRSS" in out:
-        out["charged"] = out["VmRSS"]
+    if "RssAnon" in out:
+        out["charged"] = out["RssAnon"]
     return out
 
 
