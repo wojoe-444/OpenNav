@@ -92,6 +92,10 @@ measurement on `workflow_dispatch` or when a PR gets the `measure-atlanta` label
 * Windows: after a limit hit, `PeakJobMemoryUsed` includes the rejected request, so it can exceed the limit.
   Measured on Windows 11 with a 150 MB limit: one rejected 10 MB request gave a peak of ~160 MB.
 * Windows CPU time per route has 15.6 ms resolution (`process_time`), so its p50 reads 31.25 ms.
+* Job notifications are asynchronous. The meter waits up to 3 s for the job's `active_process_zero` before it
+  counts limit hits. Before this fix, 3 of 15 over-limit probes reported 0 hits; after it, 0 of 25 did. The Windows
+  runs below predate the fix, but they cannot have hit their limits: their peaks were 292 MB against 350 MB and
+  1,047 MB against 2,000 MB, and they exited 0.
 
 ## Measured on Atlanta
 

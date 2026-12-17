@@ -161,11 +161,19 @@ class JobObjectMeter:
         k.SetInformationJobObject(self.job, 7, ct.byref(assoc), ct.sizeof(assoc)) or _err("completion port")
 
     # ------------------------------------------------------------ sampling
-    def _drain_messages(self):
+    def _drain_messages(self, until_idle: float = 0.0):
+        """Read queued job notifications. With `until_idle`, keep waiting (up to that many seconds) for the
+        job's `active_process_zero`: notifications are posted asynchronously and can trail the exit."""
         n, key, ov = wt.DWORD(), ct.c_size_t(), ct.c_void_p()
-        while self.k32.GetQueuedCompletionStatus(self.port, ct.byref(n), ct.byref(key), ct.byref(ov), 0):
+        end = time.monotonic() + until_idle
+        while True:
+            wait = 0 if not until_idle else max(0, int((end - time.monotonic()) * 1000))
+            if not self.k32.GetQueuedCompletionStatus(self.port, ct.byref(n), ct.byref(key), ct.byref(ov), wait):
+                return
             name = MSG_NAMES.get(n.value, f"msg_{n.value}")
             self.messages[name] = self.messages.get(name, 0) + 1
+            if until_idle and name == "active_process_zero":
+                until_idle = 0.0
 
     def _pids(self) -> list[int]:
         class _List(ct.Structure):
@@ -249,7 +257,7 @@ class JobObjectMeter:
                 break
             self._sample()
             time.sleep(0.05)
-        self._drain_messages()
+        self._drain_messages(until_idle=3.0)
         ext = _Extended()
         self.k32.QueryInformationJobObject(self.job, 9, ct.byref(ext), ct.sizeof(ext), None)
         cpu_s = (acc.TotalUserTime + acc.TotalKernelTime) / 1e7
