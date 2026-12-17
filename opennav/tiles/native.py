@@ -211,6 +211,11 @@ class _QueryCache:
 
     def load_core(self, owner):
         prepared = self.router.prepared
+        hit = prepared.transit_cache.get(('core', owner))
+        if hit is not None:  # resident: nothing is admitted or evicted, so the peak and ledger are unchanged
+            prepared.transit_cache.move_to_end(('core', owner))
+            prepared.transit_hits += 1
+            return hit[1]
         size = prepared.transit_entries[owner][0][1]
         if ('core', owner) not in prepared.transit_cache and size <= self.router.page_budget:
             self._make_room(size)
@@ -472,99 +477,102 @@ class NativeTileRouter(TileRouter):
                 touched.update(start_tiles)
                 touched.update(goal_tiles)
             self.last_expansions = report.expansions
-            steps = [(s.tile, s.local, s.slot, s.kind) for s in report.path[:report.length]]
+            # (tile, local, slot, kind) per step, copied out before the handle (which owns the path) is freed
+            steps = np.ctypeslib.as_array(ct.cast(report.path, ct.POINTER(ct.c_uint32)),
+                                          shape=(report.length * 4,)).reshape(-1, 4).copy()
             cost = report.cost
             states = report.states
         finally:
             if handle.value:
                 self._note_scratch(handle)
                 lib.opennav_tiles_v2_free_v1(handle)
-        start = next(point.fraction for point in starts if steps[0][:2] == (point.tile, point.local))
-        end = next(point.fraction for point in targets if steps[-1][:2] == (point.tile, point.local))
+        first, last = (int(steps[0, 0]), int(steps[0, 1])), (int(steps[-1, 0]), int(steps[-1, 1]))
+        start = next(point.fraction for point in starts if first == (point.tile, point.local))
+        end = next(point.fraction for point in targets if last == (point.tile, point.local))
         refs, distance, duration = self._unpack_v2(steps, start, end, cache, alpha, beta, has_traffic)
         return TileRoute(distance, duration, cost, refs, start, end, len(touched), states)
 
     def _unpack_v2(self, steps, start, end, cache, alpha, beta, has_traffic):
+        """Expand the path one run of consecutive same-tile, same-kind steps at a time. Per-edge values and
+        their order are exactly those of a step-by-step expansion, so the sums are bit-identical."""
         lib = self.library
         has_native_unpack = hasattr(lib, 'opennav_tiles_unpack_core_v1')
         refs = []
         len_chunks = []
         time_chunks = []
         turn_chunks = []
-        prev_slot = NONE32
         unpack_local_cache = {}
+        n = len(steps)
+        tiles, kinds = steps[:, 0], steps[:, 3]
+        cuts = np.flatnonzero((tiles[1:] != tiles[:-1]) | (kinds[1:] != kinds[:-1])) + 1
+        bounds = [0, *cuts.tolist(), n]
 
-        for index, (owner, local, slot, kind) in enumerate(steps):
-            if kind == 0:
+        for a, b in zip(bounds[:-1], bounds[1:]):
+            owner = int(tiles[a])
+            locs = steps[a:b, 1].astype(np.int64)
+            if kinds[a] == 0:
                 entry = cache.page(owner)
                 cols = entry.c
-                refs.append(EdgeRef(owner, int(local), int(cols['edge_key'][local])))
-                len_chunks.append(np.array((cols['length_m'][local],), dtype=np.float64))
-                time_chunks.append(np.array((cols['edge_time'][local],), dtype=np.float64))
-                turn_chunks.append(np.array((0.0 if index == 0 else entry.real_turn_one(prev_slot, local),),
-                                            dtype=np.float64))
-                prev_slot = slot
+                keys = cols['edge_key'][locs]
+                refs.extend(EdgeRef(owner, l, k) for l, k in zip(locs.tolist(), keys.tolist()))
+                len_chunks.append(cols['length_m'][locs].astype(np.float64))
+                time_chunks.append(cols['edge_time'][locs].astype(np.float64))
+                turns = np.empty(b - a, dtype=np.float64)
+                prev = steps[a - 1:b - 1, 2].tolist() if a else [NONE32, *steps[a:b - 1, 2].tolist()]
+                for j, (slot, local) in enumerate(zip(prev, locs.tolist())):
+                    turns[j] = 0.0 if a + j == 0 else entry.real_turn_one(slot, local)
+                turn_chunks.append(turns)
             else:
                 ucols = unpack_local_cache.get(owner)
                 if ucols is None:
                     ucols = cache.load_unpack(owner)
                     unpack_local_cache[owner] = ucols
-                root_tree = ucols['root_tree']
                 tree_left = ucols['tree_left']
                 tree_right = ucols['tree_right']
-                leaf_edge = ucols['leaf_edge']
-                leaf_eta_id = ucols['leaf_eta_id']
-                eta = ucols['eta']
-                t_local = ucols['t_local']
-                t_key = ucols['t_key']
-                t_length = ucols['t_length']
-                t_free = ucols['t_free']
-                t_u = ucols['t_u']
-                t_krad = ucols['t_krad']
-
-                root = int(root_tree[local])
+                roots = ucols['root_tree'][locs].tolist()
                 if has_native_unpack:
-                    tw = tree_left.dtype.itemsize
-                    nt = len(tree_left)
-                    nl = len(leaf_edge)
-                    while True:
-                        buf = self._unpack_buf
-                        n = lib.opennav_tiles_unpack_core_v1(
-                            root, tree_left.ctypes.data, tree_right.ctypes.data,
-                            nt, tw, nl, buf.ctypes.data, len(buf),
-                        )
-                        if n == -4:
-                            self._unpack_buf = np.empty(len(buf) * 2, dtype=np.uint32)
-                            continue
-                        if n < 0:
-                            raise TileIntegrityError(f'invalid transit unpack tree (status {n})')
-                        leaves = buf[:n]
-                        break
+                    tw, nt, nl = tree_left.dtype.itemsize, len(tree_left), len(ucols['leaf_edge'])
+                    parts = []
+                    for root in roots:
+                        while True:
+                            buf = self._unpack_buf
+                            got = lib.opennav_tiles_unpack_core_v1(
+                                root, tree_left.ctypes.data, tree_right.ctypes.data, nt, tw, nl,
+                                buf.ctypes.data, len(buf))
+                            if got == -4:
+                                self._unpack_buf = np.empty(len(buf) * 2, dtype=np.uint32)
+                                continue
+                            if got < 0:
+                                raise TileIntegrityError(f'invalid transit unpack tree (status {got})')
+                            parts.append(buf[:got].copy())
+                            break
+                    leaves = np.concatenate(parts) if len(parts) > 1 else parts[0]
                 else:
                     sentinel = 65535 if tree_left.dtype == np.uint16 else NONE32
                     out = []
-                    stack = [root]
-                    while stack:
-                        tid = stack.pop()
-                        left = int(tree_left[tid])
-                        right = int(tree_right[tid])
-                        if left == sentinel:
-                            out.append(right)
-                        else:
-                            stack.append(right)
-                            stack.append(left)
+                    for root in roots:
+                        stack = [root]
+                        while stack:
+                            tid = stack.pop()
+                            left = int(tree_left[tid])
+                            right = int(tree_right[tid])
+                            if left == sentinel:
+                                out.append(right)
+                            else:
+                                stack.append(right)
+                                stack.append(left)
                     leaves = np.asarray(out, dtype=np.uint32)
 
-                te = leaf_edge[leaves]
-                refs.extend(EdgeRef(owner, l, k) for l, k in zip(t_local[te].tolist(), t_key[te].tolist()))
-                len_chunks.append(t_length[te])
+                te = ucols['leaf_edge'][leaves]
+                refs.extend(EdgeRef(owner, l, k) for l, k in zip(ucols['t_local'][te].tolist(),
+                                                                 ucols['t_key'][te].tolist()))
+                len_chunks.append(ucols['t_length'][te])
                 if has_traffic:
-                    f = np.clip(1.0 + t_u[te] * (alpha + t_krad[te] * beta), 0.8, 4.0)
-                    time_chunks.append(t_free[te] * f)
+                    f = np.clip(1.0 + ucols['t_u'][te] * (alpha + ucols['t_krad'][te] * beta), 0.8, 4.0)
+                    time_chunks.append(ucols['t_free'][te] * f)
                 else:
-                    time_chunks.append(t_free[te])
-                turn_chunks.append(eta[leaf_eta_id[leaves]])
-                prev_slot = slot
+                    time_chunks.append(ucols['t_free'][te])
+                turn_chunks.append(ucols['eta'][ucols['leaf_eta_id'][leaves]])
 
         count = len(refs)
         fractions = traversed_fractions(count, start, end)
