@@ -1,0 +1,851 @@
+"""Atlanta tile parity tests and gates (docs/national-tiles.md sections 11-12): P1-P6, P8, G2-G5.
+
+Offline: uses the local Atlanta `graph.pkl` / `segments.parquet` and packages built by
+`benchmarks.native_tiles_atlanta build` (one directory per cut: ROOT/t16, ROOT/t64, ROOT/t256, each with a
+prepared sidecar ROOT/tN-pages). Every phase runs in its own process and writes JSON under ROOT/gates/.
+
+    python -m benchmarks.tile_gates corpus ROOT            # P2/G4 trips, P3 turn cases, P4 points
+    python -m benchmarks.tile_gates oracle ROOT --shard 0/2  # monolithic Router (resumable shards)
+    python -m benchmarks.tile_gates native ROOT --tiles 64   # tiled routes + allowed-edge checks + snaps
+    python -m benchmarks.tile_gates matched ROOT            # oracle on tile snaps where snaps differed
+    python -m benchmarks.tile_gates p1 ROOT --tiles 64
+    python -m benchmarks.tile_gates p6 ROOT                 # 1 vs 2 workers, cache sizes, order (G5)
+    python -m benchmarks.tile_gates p8 ROOT                 # second synthetic metro in the same package
+    python -m benchmarks.tile_gates g2 ROOT                 # rebuild from shuffled parquet, byte-identical
+    python -m benchmarks.tile_gates report ROOT
+
+Nothing is dropped from a denominator: no-road endpoints, unreachable pairs, snap differences, equal-cost
+alternatives and checks that were not run are all counted and reported.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+from datetime import datetime, timedelta
+from pathlib import Path
+from time import perf_counter, process_time
+
+COST_TOL = 1e-3      # P2: routing cost, and ETA for equal-cost alternatives (seconds)
+REL_TOL = 1e-9       # P5 (f64 test build): ETA and distance, relative
+FRAC_TOL = 1e-6      # P4: snap fractions
+CUTS = (16, 64, 256)
+STRATA = ("0", "1", "2", "3+")
+
+
+# --------------------------------------------------------------------------- shared helpers (also used by tests)
+def path_hash(keys) -> str:
+    return hashlib.sha256(b"".join(int(k).to_bytes(8, "little") for k in keys)).hexdigest()
+
+
+def crossings(edges) -> int:
+    """Number of tile changes along a path of `EdgeRef`s (0 = the route stays in one tile)."""
+    return sum(a.tile != b.tile for a, b in zip(edges, edges[1:]))
+
+
+def stratum(n: int) -> str:
+    return str(n) if n < 3 else "3+"
+
+
+def offset_point(lat, lon, d_m, theta):
+    return (lat + d_m * math.sin(theta) / 110540.0,
+            lon + d_m * math.cos(theta) / (111320.0 * math.cos(math.radians(lat))))
+
+
+def near_cut(store, lat, lon, d_m) -> bool:
+    """True only if some point within `d_m` (8 directions, at d and d/2) lies in another tile, i.e. a
+    tile boundary is provably within `d_m`. Points it rejects may still be near a cut (thin slivers)."""
+    home = store.tile_of_point(lat, lon)
+    for k in range(8):
+        for d in (d_m, d_m / 2):
+            if store.tile_of_point(*offset_point(lat, lon, d, k * math.pi / 4)) != home:
+                return True
+    return False
+
+
+def departure_for(rng, index):
+    """Alternate free flow and traffic; traffic minutes cover a weekday and a Saturday."""
+    if index % 2 == 0:
+        return None, False
+    day = datetime.fromisoformat("2026-11-18T00:00:00-05:00" if rng.random() < 0.8 else "2026-11-21T00:00:00-05:00")
+    return (day + timedelta(minutes=rng.randrange(5 * 60, 22 * 60))).isoformat(), True
+
+
+def snap_sig(snap, key_of=None):
+    """[[edge_key, fraction], ...] sorted by key; `key_of` maps oracle edge ids to keys."""
+    pairs = [[int(key_of(e) if key_of else e.key), float(f)] for e, f in snap.edges]
+    return sorted(pairs)
+
+
+def same_snap(a, b, tol=FRAC_TOL) -> bool:
+    return [k for k, _ in a] == [k for k, _ in b] and all(abs(x - y) <= tol for (_, x), (_, y) in zip(a, b))
+
+
+def classify(tile, oracle):
+    """P2/P3 verdict for one pair. Both sides: {status, path, cost, distance_m, duration_s}."""
+    if tile["status"] != oracle["status"]:
+        return "outcome-mismatch"
+    if tile["status"] != "ok":
+        return "same-failure"
+    dcost = abs(tile["cost"] - oracle["cost"])
+    if tile["path"] == oracle["path"]:
+        if dcost <= COST_TOL and _rel(tile["duration_s"], oracle["duration_s"]) <= REL_TOL \
+                and _rel(tile["distance_m"], oracle["distance_m"]) <= REL_TOL:
+            return "match"
+        return "metric-mismatch"
+    if dcost <= COST_TOL and abs(tile["duration_s"] - oracle["duration_s"]) <= COST_TOL:
+        return "equal-cost-alternative"  # listed, not asserted: the second-best gap is <= 1e-3 s here
+    return "path-mismatch"
+
+
+def _rel(a, b):
+    return abs(a - b) / max(abs(a), abs(b), 1e-12)
+
+
+def mono_index(graph):
+    """Sorted edge keys and sorted (edge_key, edge_key) turn arcs of the monolithic car graph."""
+    import numpy as np
+    from opennav.engine.search import Router
+    from opennav.tiles import edge_key
+    keys = np.array([edge_key(graph.seg_ids[graph.seg_idx[e]], int(graph.piece_idx[e]), bool(graph.forward[e]))
+                     for e in range(graph.n_edges)], dtype=np.uint64)
+    router = Router.__new__(Router)
+    router.g = graph
+    from opennav.engine.profile import CostModel, Params
+    router.model = CostModel(graph, Params.load())
+    router._build_turns()
+    arcs = np.stack([keys[router.t_in], keys[router.t_out]], axis=1)
+    arcs = arcs[np.lexsort((arcs[:, 1], arcs[:, 0]))]
+    return np.sort(keys), arcs, keys
+
+
+class MonoChecker:
+    """Independent G4 check against the monolithic car graph: every edge and every turn must exist there."""
+
+    def __init__(self, edge_keys, arcs):
+        self.edge_keys, self.arcs = edge_keys, arcs
+
+    def violations(self, keys) -> int:
+        import numpy as np
+        k = np.asarray(keys, dtype=np.uint64)
+        bad = 0
+        pos = np.searchsorted(self.edge_keys, k)
+        bad += int(((pos >= len(self.edge_keys)) | (self.edge_keys[np.minimum(pos, len(self.edge_keys) - 1)] != k)).sum())
+        for a, b in zip(k[:-1], k[1:]):
+            lo = np.searchsorted(self.arcs[:, 0], a, side="left")
+            hi = np.searchsorted(self.arcs[:, 0], a, side="right")
+            if b not in self.arcs[lo:hi, 1]:
+                bad += 1
+        return bad
+
+
+def tile_result(router, src, dst, departure, traffic):
+    from opennav.tiles import SnapError
+    when = None if departure is None else datetime.fromisoformat(departure)
+    try:
+        route = router.search(src, dst, when, traffic)
+    except SnapError:
+        return dict(status="unreachable"), None
+    keys = [int(e.key) for e in route.edges]
+    return dict(status="ok", path=path_hash(keys), n=len(keys), cost=route.cost, distance_m=route.distance_m,
+                duration_s=route.duration_s, crossings=crossings(route.edges), tiles=route.tiles_touched), route
+
+
+def oracle_result(router, src, dst, departure, traffic):
+    from opennav.engine.search import traversed_fractions
+    from opennav.tiles import edge_key
+    g = router.g
+    when = None if departure is None else datetime.fromisoformat(departure)
+    try:
+        (path,) = router.search(src, dst, when, traffic=traffic, alternatives=0)
+    except ValueError:
+        return dict(status="unreachable")
+    times, turns = router.path_times(path)
+    frac = traversed_fractions(len(path.edges), path.start_frac, path.end_frac)
+    keys = [edge_key(g.seg_ids[g.seg_idx[e]], int(g.piece_idx[e]), bool(g.forward[e])) for e in path.edges]
+    return dict(status="ok", path=path_hash(keys), n=len(keys), cost=float(path.cost),
+                distance_m=float((g.length_m[path.edges] * frac).sum()), duration_s=float((times + turns).sum()))
+
+
+# --------------------------------------------------------------------------- phases
+def _gates(root):
+    d = Path(root) / "gates"
+    d.mkdir(exist_ok=True)
+    return d
+
+
+def _graph():
+    from opennav.engine.graph import RoadGraph
+    from opennav.engine.native import region_dir
+    return RoadGraph.load(region_dir("atlanta") / "graph.pkl")
+
+
+def _native(root, cut, cache_bytes=64_000_000):
+    from opennav.tiles import TileStore
+    from opennav.tiles.native import NativeTileRouter
+    store = TileStore(Path(root) / f"t{cut}")
+    return NativeTileRouter(store, cache_bytes=cache_bytes, pages=Path(root) / f"t{cut}-pages")
+
+
+def _points(rng, graph, bbox, n):
+    west, south, east, north = bbox
+    out = []
+    while len(out) < n:
+        node = rng.randrange(graph.n_nodes)
+        lat = float(graph.node_lat[node]) + rng.uniform(-0.0002, 0.0002)
+        lon = float(graph.node_lon[node]) + rng.uniform(-0.0002, 0.0002)
+        if south <= lat <= north and west <= lon <= east:
+            out.append((round(lat, 8), round(lon, 8)))
+    return out
+
+
+def corpus(args):
+    """P2: 1,000 pairs per stratum of cut crossings on the 64-tile cut + 1,000 pairs with an endpoint within 50 m
+    of a cut; G4: 5,000 more random pairs; P3: every ban and every ghost restricted entry crossing a cut (all
+    cuts); P4: 18,000 random points + 2,000 within 10 m of a cut, per cut."""
+    import numpy as np
+    from opennav.data.regions import REGIONS
+    from opennav.engine.graph import F_RESTRICTED
+    from opennav.tiles import SnapError, TileStore, morton
+    rng = random.Random(args.seed)
+    graph = _graph()
+    bbox = REGIONS["atlanta"]
+    out = _gates(args.root)
+    t0 = perf_counter()
+    sorted_keys, arcs, keys = mono_index(graph)
+    np.save(out / "mono_edge_keys.npy", sorted_keys)
+    np.save(out / "mono_arcs.npy", arcs)
+    router = _native(args.root, 64)
+    gen = dict(candidates=0, no_road=0, unreachable=0, stratum_full=0)
+    buckets = {s: [] for s in STRATA}
+    n_per = args.per_stratum
+
+    def try_pair(origin, destination, index):
+        departure, traffic = departure_for(rng, index)
+        gen["candidates"] += 1
+        try:
+            src, dst = router.snap(*origin), router.snap(*destination)
+        except SnapError:
+            gen["no_road"] += 1
+            return None
+        res, _ = tile_result(router, src, dst, departure, traffic)
+        if res["status"] != "ok":
+            gen["unreachable"] += 1
+            return None
+        return dict(o=origin, d=destination, departure=departure, traffic=traffic, crossings64=res["crossings"])
+
+    while any(len(b) < n_per for b in buckets.values()):
+        (origin,) = _points(rng, graph, bbox, 1)
+        dist = math.exp(rng.uniform(math.log(150), math.log(40_000)))
+        destination = offset_point(*origin, dist, rng.uniform(0, 2 * math.pi))
+        if not (bbox[1] <= destination[0] <= bbox[3] and bbox[0] <= destination[1] <= bbox[2]):
+            continue
+        trip = try_pair(origin, destination, gen["candidates"])
+        if trip is None:
+            continue
+        b = buckets[stratum(trip["crossings64"])]
+        if len(b) < n_per:
+            b.append(trip)
+        else:
+            gen["stratum_full"] += 1
+    store64 = TileStore(Path(args.root) / "t64")
+    near = []
+    near_tries = 0
+    while len(near) < args.near_cut:
+        (origin,) = _points(rng, graph, bbox, 1)
+        near_tries += 1
+        if not near_cut(store64, *origin, 50.0):
+            continue
+        dist = math.exp(rng.uniform(math.log(150), math.log(40_000)))
+        destination = offset_point(*origin, dist, rng.uniform(0, 2 * math.pi))
+        if rng.random() < 0.5:
+            origin, destination = destination, origin
+        trip = try_pair(origin, destination, gen["candidates"])
+        if trip is not None:
+            near.append(trip)
+    p2 = [dict(t, set=f"stratum-{s}") for s in STRATA for t in buckets[s]] + [dict(t, set="near-cut-50m") for t in near]
+    g4 = []
+    pts = _points(rng, graph, bbox, 2 * args.g4_extra)
+    for i in range(args.g4_extra):
+        departure, traffic = departure_for(rng, i)
+        g4.append(dict(o=pts[2 * i], d=pts[2 * i + 1], departure=departure, traffic=traffic, set="g4-random"))
+    # P3: turn cases whose two edges are owned by different tiles, per cut
+    p3 = {}
+    ncode = morton(graph.node_lat, graph.node_lon)
+    t_in, t_out = _turns(graph)
+    restricted = (graph.flags & F_RESTRICTED) > 0
+    for cut in CUTS:
+        st = TileStore(Path(args.root) / f"t{cut}")
+        tile_of_node = np.searchsorted(st.boundaries, ncode, side="right")
+        own = tile_of_node[graph.src]
+        bans = sorted((int(f), int(t)) for f, t in graph.banned if own[f] != own[t])
+        cross = own[t_in] != own[t_out]
+        entry = cross & restricted[t_out] & ~restricted[t_in]
+        p3[str(cut)] = dict(bans=[[int(keys[f]), int(keys[t])] for f, t in bans],
+                            restricted_entries=[[int(keys[f]), int(keys[t])] for f, t in zip(t_in[entry], t_out[entry])],
+                            all_bans=len(graph.banned), cross_arcs=int(cross.sum()))
+    p3_cases = sorted({tuple(c) for cut in p3.values() for kind in ("bans", "restricted_entries") for c in cut[kind]})
+    p3_items = []
+    for i, (fk, tk) in enumerate(p3_cases):
+        departure, traffic = departure_for(rng, i)
+        p3_items.append(dict(fe=fk, te=tk, departure=departure, traffic=traffic))
+    # P4 points
+    p4_random = _points(rng, graph, bbox, args.p4_random)
+    p4_near = {}
+    for cut in CUTS:
+        st = TileStore(Path(args.root) / f"t{cut}")
+        pts, tries = [], 0
+        while len(pts) < args.p4_near:
+            (p,) = _points(rng, graph, bbox, 1)
+            tries += 1
+            if near_cut(st, *p, 10.0):
+                pts.append(p)
+        p4_near[str(cut)] = dict(points=pts, tries=tries)
+    doc = dict(seed=args.seed, generation=gen, near_cut_tries=near_tries, p2=p2, g4=g4, p3=p3, p3_items=p3_items,
+               p4_random=p4_random, p4_near=p4_near, seconds=perf_counter() - t0)
+    (out / "corpus.json").write_text(json.dumps(doc))
+    return dict(p2=len(p2), g4=len(g4), p3_items=len(p3_items), generation=gen, near_cut_tries=near_tries,
+                p3_counts={c: dict(bans=len(v["bans"]), restricted_entries=len(v["restricted_entries"]),
+                                   cross_arcs=v["cross_arcs"]) for c, v in p3.items()},
+                seconds=perf_counter() - t0)
+
+
+def _turns(graph):
+    from opennav.engine.profile import CostModel, Params
+    from opennav.engine.search import Router
+    r = Router.__new__(Router)
+    r.g, r.model = graph, CostModel(graph, Params.load())
+    r._build_turns()
+    return r.t_in, r.t_out
+
+
+def _items(doc):
+    """Every routed item, with a stable id: P2 pairs, G4 pairs, P3 turn cases."""
+    return ([("p2", i, t) for i, t in enumerate(doc["p2"])] + [("g4", i, t) for i, t in enumerate(doc["g4"])]
+            + [("p3", i, t) for i, t in enumerate(doc["p3_items"])])
+
+
+def oracle(args):
+    """Monolithic `Router` on the P2 pairs and P3 turn cases (G4 extras need no oracle), plus P4 snaps."""
+    import numpy as np
+    from opennav.engine.search import Router, Snap
+    from opennav.tiles import edge_key
+    out = _gates(args.root)
+    doc = json.loads((out / "corpus.json").read_text())
+    shard, n_shards = (int(x) for x in args.shard.split("/"))
+    path = out / f"oracle-{shard}of{n_shards}.jsonl"
+    done = set()
+    if path.exists():
+        done = {json.loads(line)["id"] for line in path.read_text().splitlines() if line.strip()}
+    t0 = perf_counter()
+    graph = _graph()
+    router = Router(graph)
+    keys = np.array([edge_key(graph.seg_ids[graph.seg_idx[e]], int(graph.piece_idx[e]), bool(graph.forward[e]))
+                     for e in range(graph.n_edges)], dtype=np.uint64)
+    index = {int(k): e for e, k in enumerate(keys)}
+    key_of = lambda e: int(keys[e])  # noqa: E731
+    load_s = perf_counter() - t0
+    routes = [(kind, i, t) for kind, i, t in _items(doc) if kind in ("p2", "p3")]
+    todo = [x for j, x in enumerate(routes) if j % n_shards == shard]
+    if shard == 0:  # P4 snaps are cheap: one shard does them all
+        todo += [("p4", i, p) for i, p in enumerate(doc["p4_random"])]
+        todo += [(f"p4n{cut}", i, p) for cut in CUTS for i, p in enumerate(doc["p4_near"][str(cut)]["points"])]
+    t1, n = perf_counter(), 0
+    with path.open("a") as stream:
+        for kind, i, item in todo:
+            rid = f"{kind}:{i}"
+            if rid in done:
+                continue
+            rec = dict(id=rid)
+            if kind.startswith("p4"):
+                try:
+                    s = router.snap(*item)
+                    rec.update(status="ok", snap=snap_sig(s, key_of), dist_m=s.dist_m)
+                except ValueError:
+                    rec.update(status="no-road")
+            elif kind == "p3":
+                fe, te = index[item["fe"]], index[item["te"]]
+                src = Snap(0.0, 0.0, 0.0, [(fe, 0.5)])
+                dst = Snap(0.0, 0.0, 0.0, [(te, 0.5)])
+                rec.update(oracle_result(router, src, dst, item["departure"], item["traffic"]))
+            else:
+                try:
+                    src, dst = router.snap(*item["o"]), router.snap(*item["d"])
+                except ValueError:
+                    rec.update(status="no-road")
+                else:
+                    rec.update(oracle_result(router, src, dst, item["departure"], item["traffic"]),
+                               snaps=[snap_sig(src, key_of), snap_sig(dst, key_of)])
+            stream.write(json.dumps(rec) + "\n")
+            stream.flush()
+            n += 1
+    return dict(shard=args.shard, new=n, load_s=load_s, seconds=perf_counter() - t1)
+
+
+def native(args):
+    """Tiled routes for every item on one cut, with both allowed-edge checks (package and monolith)."""
+    import numpy as np
+    import psutil
+    from opennav.tiles import SnapError, TileStore
+    from opennav.tiles.allowed import PathChecker
+    from opennav.tiles.router import EdgeRef, TileSnap
+    out = _gates(args.root)
+    doc = json.loads((out / "corpus.json").read_text())
+    cut = args.tiles
+    t0 = perf_counter()
+    router = _native(args.root, cut, args.cache_bytes)
+    store = router.store
+    checker = PathChecker(TileStore(store.root), cache_bytes=400_000_000)
+    mono = MonoChecker(np.load(out / "mono_edge_keys.npy"), np.load(out / "mono_arcs.npy"))
+    where = {}
+    for t in range(store.n_tiles):
+        for local, k in enumerate(store.load(t).c["edge_key"].tolist()):
+            where[k] = (t, local)
+    load_s = perf_counter() - t0
+    results = {}
+    viol = dict(routes=0, package=0, monolith=0, examples=[])
+    t1, cpu1 = perf_counter(), process_time()
+    route_s = 0.0
+    for kind, i, item in _items(doc):
+        rid = f"{kind}:{i}"
+        b = perf_counter()
+        if kind == "p3":
+            fe, te = where[item["fe"]], where[item["te"]]
+            src = TileSnap(0.0, 0.0, 0.0, [(EdgeRef(*fe, item["fe"]), 0.5)])
+            dst = TileSnap(0.0, 0.0, 0.0, [(EdgeRef(*te, item["te"]), 0.5)])
+            snaps = None
+        else:
+            try:
+                src, dst = router.snap(*item["o"]), router.snap(*item["d"])
+            except SnapError:
+                results[rid] = dict(status="no-road")
+                continue
+            snaps = [snap_sig(src), snap_sig(dst)]
+        res, route = tile_result(router, src, dst, item["departure"], item["traffic"])
+        route_s += perf_counter() - b
+        if snaps is not None:
+            res.update(snaps=snaps, tie=bool(src.tie or dst.tie))
+        if route is not None:
+            viol["routes"] += 1
+            pv = checker.violations(route.edges)
+            mv = mono.violations([e.key for e in route.edges])
+            viol["package"] += bool(pv)
+            viol["monolith"] += bool(mv)
+            if (pv or mv) and len(viol["examples"]) < 20:
+                viol["examples"].append(dict(id=rid, package=pv[:3], monolith=mv))
+        results[rid] = res
+    wall, cpu = perf_counter() - t1, process_time() - cpu1
+    snaps = {}
+    for kind, pts in [("p4", doc["p4_random"]), (f"p4n{cut}", doc["p4_near"][str(cut)]["points"])]:
+        for i, p in enumerate(pts):
+            try:
+                s = router.snap(*p)
+                snaps[f"{kind}:{i}"] = dict(status="ok", snap=snap_sig(s), tie=bool(s.tie), dist_m=s.dist_m)
+            except SnapError:
+                snaps[f"{kind}:{i}"] = dict(status="no-road")
+    proc = psutil.Process()
+    rep = dict(cut=cut, tiles=store.n_tiles, load_s=load_s, wall_s=wall, cpu_s=cpu, route_s=route_s,
+               items=len(results), allowed=viol, peak_rss=getattr(proc.memory_info(), "peak_wset", None),
+               cache_bytes=args.cache_bytes)
+    (out / f"native-t{cut}.json").write_text(json.dumps(dict(report=rep, results=results, snaps=snaps)))
+    return rep
+
+
+def _oracle_records(out):
+    recs = {}
+    for p in sorted(out.glob("oracle-*of*.jsonl")):
+        for line in p.read_text().splitlines():
+            if line.strip():
+                r = json.loads(line)
+                recs[r["id"]] = r
+    return recs
+
+
+def matched(args):
+    """Oracle routes on the *tile* snaps for P2 pairs whose snaps differ from the oracle's (any cut)."""
+    from opennav.engine.search import Router, Snap
+    from opennav.tiles import edge_key
+    out = _gates(args.root)
+    doc = json.loads((out / "corpus.json").read_text())
+    orc = _oracle_records(out)
+    need = {}
+    for cut in CUTS:
+        p = out / f"native-t{cut}.json"
+        if not p.exists():
+            continue
+        for rid, r in json.loads(p.read_text())["results"].items():
+            o = orc.get(rid)
+            if rid.startswith("p2") and r.get("snaps") and o and o.get("snaps") and not all(
+                    same_snap(a, b) for a, b in zip(r["snaps"], o["snaps"])):
+                need[(rid, json.dumps(r["snaps"]))] = r["snaps"]
+    path = out / "matched.json"
+    have = json.loads(path.read_text()) if path.exists() else {}
+    todo = {k: v for k, v in need.items() if f"{k[0]}|{k[1]}" not in have}
+    if todo:
+        graph = _graph()
+        router = Router(graph)
+        keys = [edge_key(graph.seg_ids[graph.seg_idx[e]], int(graph.piece_idx[e]), bool(graph.forward[e]))
+                for e in range(graph.n_edges)]
+        index = {int(k): e for e, k in enumerate(keys)}
+        for (rid, sig), snaps in todo.items():
+            item = doc["p2"][int(rid.split(":")[1])]
+            src, dst = (Snap(0.0, 0.0, 0.0, [(index[k], f) for k, f in s]) for s in snaps)
+            have[f"{rid}|{sig}"] = oracle_result(router, src, dst, item["departure"], item["traffic"])
+        path.write_text(json.dumps(have))
+    return dict(needed=len(need), computed=len(todo))
+
+
+def p1(args):
+    from opennav.tiles import TileStore, check_build_parity, parity_ok
+    t0 = perf_counter()
+    graph = _graph()
+    store = TileStore(Path(args.root) / f"t{args.tiles}", verify="full")
+    rep = check_build_parity(store, graph)
+    rep.update(cut=args.tiles, tiles=store.n_tiles, ok=parity_ok(rep), seconds=perf_counter() - t0)
+    (_gates(args.root) / f"p1-t{args.tiles}.json").write_text(json.dumps(rep))
+    return rep
+
+
+def p6(args):
+    """G5: identical bits for 1 vs 2 workers, raw cache 0 vs large, tile vs input vs random order (64 tiles)."""
+    from opennav.tiles.batch import digest, route_trips
+    out = _gates(args.root)
+    doc = json.loads((out / "corpus.json").read_text())
+    trips = [(tuple(t["o"]), tuple(t["d"]), t["departure"], t["traffic"]) for t in doc["p2"] + doc["g4"]]
+    if args.limit:
+        trips = trips[:args.limit]
+    root, pages = Path(args.root) / "t64", Path(args.root) / "t64-pages"
+    configs = [("1 worker, 64 MB, tile order", dict(workers=1, cache_bytes=64_000_000)),
+               ("2 workers, 64 MB, tile order", dict(workers=2, cache_bytes=64_000_000)),
+               ("1 worker, 0 B cache", dict(workers=1, cache_bytes=0)),
+               ("1 worker, 2 GB cache (unbounded)", dict(workers=1, cache_bytes=2_000_000_000)),
+               ("1 worker, 64 MB, random order", dict(workers=1, cache_bytes=64_000_000, order="random", seed=5)),
+               ("2 workers, 64 MB, input order, chunk 97", dict(workers=2, cache_bytes=64_000_000, order="input",
+                                                                 chunk=97))]
+    runs = []
+    base = None
+    for name, kw in configs:
+        t0 = perf_counter()
+        res = route_trips(root, trips, pages=pages, **kw)
+        d = digest(res)
+        base = base or res
+        diff = sum(a != b for a, b in zip(base, res))
+        runs.append(dict(config=name, digest=d, seconds=perf_counter() - t0, trips=len(res), differing_trips=diff,
+                         statuses={s: sum(r["status"] == s for r in res) for s in ("ok", "no-road", "unreachable")}))
+    rep = dict(trips=len(trips), runs=runs, bitwise_equal=len({r["digest"] for r in runs}) == 1)
+    (out / "p6.json").write_text(json.dumps(rep))
+    return rep
+
+
+def synthetic_metro(lat0=33.75, lon0=-82.30, n=50, step_m=100.0):
+    """A dense grid of primary roads (denser than any Atlanta cell), as Overture-shaped rows."""
+    import struct
+
+    def wkb(coords):
+        return struct.pack("<BII", 1, 2, len(coords)) + b"".join(struct.pack("<dd", x, y) for x, y in coords)
+
+    dlat = step_m / 110540.0
+    dlon = step_m / (111320.0 * math.cos(math.radians(lat0)))
+    pt = lambda i, j: (lon0 + i * dlon, lat0 + j * dlat)  # noqa: E731
+    rows = []
+    for j in range(n):
+        for i in range(n):
+            for di, dj, tag in ((1, 0, "h"), (0, 1, "v")):
+                if i + di >= n or j + dj >= n:
+                    continue
+                a, b = f"syn-n{i}_{j}", f"syn-n{i + di}_{j + dj}"
+                rows.append({"id": f"syn-{tag}{i}_{j}", "names": {"primary": f"Syn {tag}{j if tag == 'h' else i}"},
+                             "class": "primary" if (i + j) % 2 == 0 else "secondary", "subclass": None,
+                             "connectors": [{"connector_id": a, "at": 0.0}, {"connector_id": b, "at": 1.0}],
+                             "road_flags": None, "access_restrictions": None, "speed_limits": None,
+                             "prohibited_transitions": None, "routes": None, "destinations": None,
+                             "geometry": wkb([pt(i, j), pt(i + di, j + dj)])})
+    return rows
+
+
+def p8(args):
+    """Atlanta inside a package that also holds a second (synthetic, denser) metro: Atlanta's stored traffic
+    columns and ETAs, with per-metro columns (`metros=`) and, for contrast, with whole-graph columns."""
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from opennav.engine.graph import build_graph
+    from opennav.tiles import TileStore, build_tiles
+    from opennav.tiles.metro import concat_graphs
+    from opennav.tiles.native import NativeTileRouter
+    from opennav.tiles.native_pages import prepare_pages
+    from opennav.tiles.snap import write_snap_order
+    out = _gates(args.root)
+    doc = json.loads((out / "corpus.json").read_text())
+    work = Path(args.root) / "p8"
+    work.mkdir(exist_ok=True)
+    t0 = perf_counter()
+    atl = _graph()
+    syn_pq = work / "synthetic.parquet"
+    pq.write_table(pa.Table.from_pylist(synthetic_metro()), syn_pq)
+    syn = build_graph(syn_pq, log=lambda *_: None)
+    both = concat_graphs(atl, syn)
+    pad = 1e-9
+    atl_box = (float(atl.node_lon.min()) - pad, float(atl.node_lat.min()) - pad,
+               float(atl.node_lon.max()) + pad, float(atl.node_lat.max()) + pad)
+    syn_box = (float(syn.node_lon.min()) - pad, float(syn.node_lat.min()) - pad,
+               float(syn.node_lon.max()) + pad, float(syn.node_lat.max()) + pad)
+    metros = [("atlanta", atl_box), ("synthetic", syn_box)]
+    pkgs = {"per-metro": work / "both-per-metro", "whole-graph": work / "both-whole-graph"}
+    rep = dict(synthetic_edges=syn.n_edges, synthetic_nodes=syn.n_nodes, atlanta_box=atl_box, synthetic_box=syn_box)
+    for name, root in pkgs.items():
+        if not (root / "manifest.json").exists():
+            build_tiles(both, root, tile_target_edges=16_000, metros=metros if name == "per-metro" else None,
+                        log=lambda *_: None)
+            write_snap_order(both, root)
+        if not (work / f"{name}-pages" / "index.json").exists():
+            prepare_pages(TileStore(root), work / f"{name}-pages", fine_bounds=True, snap_index=True, transit_core=True)
+    del both, syn
+    # 1) stored columns of every Atlanta edge, by key
+    ref = _columns_by_key(TileStore(Path(args.root) / "t64"))
+    for name, root in pkgs.items():
+        got = _columns_by_key(TileStore(root))
+        diffs = {c: int(sum(1 for k, v in ref[c].items() if got[c].get(k, np.float64(np.nan)).tobytes() != v.tobytes()))
+                 for c in ref}
+        rep[f"columns-{name}"] = dict(atlanta_edges=len(ref["urban"]), differing=diffs,
+                                      proj_lat0=TileStore(root).proj_lat0)
+    rep["proj_lat0_atlanta_alone"] = TileStore(Path(args.root) / "t64").proj_lat0
+    # 2) ETAs: P2 pairs, independently snapped in each package, and on Atlanta-alone snaps translated by key
+    trips = doc["p2"][:args.limit] if args.limit else doc["p2"]
+    alone = NativeTileRouter(TileStore(Path(args.root) / "t64"), cache_bytes=64_000_000,
+                             pages=Path(args.root) / "t64-pages")
+    base = []
+    for t in trips:
+        base.append(_eta(alone, t))
+    for name, root in pkgs.items():
+        r = NativeTileRouter(TileStore(root), cache_bytes=64_000_000, pages=work / f"{name}-pages")
+        where = {}
+        for tid in range(r.store.n_tiles):
+            for local, k in enumerate(r.store.load(tid).c["edge_key"].tolist()):
+                where[k] = (tid, local)
+        indep = dict(compared=0, identical=0, eta_differs=0, snap_differs=0, max_rel_eta=0.0, status_differs=0)
+        matched_ = dict(compared=0, identical=0, eta_differs=0, max_rel_eta=0.0)
+        for t, b in zip(trips, base):
+            got = _eta(r, t)
+            if got["status"] != b["status"]:
+                indep["status_differs"] += 1
+                continue
+            if b["status"] != "ok":
+                continue
+            indep["compared"] += 1
+            if got["snaps"] != b["snaps"]:
+                indep["snap_differs"] += 1
+            same = (got["path"], got["duration_s"], got["distance_m"]) == (b["path"], b["duration_s"], b["distance_m"])
+            indep["identical"] += same
+            indep["eta_differs"] += got["duration_s"] != b["duration_s"]
+            indep["max_rel_eta"] = max(indep["max_rel_eta"], _rel(got["duration_s"], b["duration_s"]))
+            m = _eta(r, t, snaps=b["snap_objs"], where=where)
+            matched_["compared"] += 1
+            matched_["identical"] += (m["path"], m["duration_s"], m["distance_m"]) == \
+                (b["path"], b["duration_s"], b["distance_m"])
+            matched_["eta_differs"] += m["duration_s"] != b["duration_s"]
+            matched_["max_rel_eta"] = max(matched_["max_rel_eta"], _rel(m["duration_s"], b["duration_s"]))
+        rep[f"eta-{name}"] = dict(independent_snaps=indep, atlanta_snaps=matched_)
+    rep.update(trips=len(trips), base_status={s: sum(b["status"] == s for b in base) for s in ("ok", "no-road",
+                                                                                                "unreachable")},
+               seconds=perf_counter() - t0)
+    (out / "p8.json").write_text(json.dumps(rep))
+    return rep
+
+
+def _columns_by_key(store):
+    out = {c: {} for c in ("urban", "inbound", "dist_core_km")}
+    for t in range(store.n_tiles):
+        tile = store.load(t)
+        for c in out:
+            for k, v in zip(tile.c["edge_key"].tolist(), tile.c[c]):
+                out[c][k] = v
+    return out
+
+
+def _eta(router, t, snaps=None, where=None):
+    from opennav.tiles import SnapError
+    from opennav.tiles.router import EdgeRef, TileSnap
+    if snaps is None:
+        try:
+            src, dst = router.snap(*t["o"]), router.snap(*t["d"])
+        except SnapError:
+            return dict(status="no-road")
+    else:
+        src, dst = (TileSnap(s.lat, s.lon, s.dist_m, [(EdgeRef(*where[e.key], e.key), f) for e, f in s.edges])
+                    for s in snaps)
+    res, _ = tile_result(router, src, dst, t["departure"], t["traffic"])
+    res.update(snaps=[snap_sig(src), snap_sig(dst)], snap_objs=(src, dst))
+    return res
+
+
+def g2(args):
+    """Build from the Atlanta parquet twice (original and shuffled row order): tiles must be byte-identical."""
+    import pyarrow.parquet as pq
+    import numpy as np
+    from opennav.engine.native import region_dir
+    from opennav.tiles import build_tiles_from_parquet
+    work = Path(args.root) / "g2"
+    work.mkdir(exist_ok=True)
+    src = region_dir("atlanta") / "segments.parquet"
+    shuffled = work / "shuffled.parquet"
+    if not shuffled.exists():
+        table = pq.read_table(src)
+        perm = np.random.default_rng(args.seed).permutation(table.num_rows)
+        pq.write_table(table.take(perm), shuffled)
+        del table
+    rep = {}
+    for name, pqt in (("original", src), ("shuffled", shuffled)):
+        root = work / name
+        if not (root / "manifest.json").exists():
+            t0 = perf_counter()
+            build_tiles_from_parquet(pqt, root, tile_target_edges=16_000, data_version="atlanta-g2",
+                                     log=lambda *_: None)
+            rep[f"{name}_build_s"] = perf_counter() - t0
+    ma, mb = (json.loads((work / n / "manifest.json").read_text()) for n in ("original", "shuffled"))
+    sa, sb = [t["sha256"] for t in ma["tiles"]], [t["sha256"] for t in mb["tiles"]]
+    rep.update(tiles=len(sa), tiles_b=len(sb), identical_tiles=sum(a == b for a, b in zip(sa, sb)),
+               differing_tiles=[i for i, (a, b) in enumerate(zip(sa, sb)) if a != b],
+               manifest_hash_equal=ma["manifest_hash"] == mb["manifest_hash"], totals=ma["totals"],
+               byte_identical=sa == sb)
+    (_gates(args.root) / "g2.json").write_text(json.dumps(rep))
+    return rep
+
+
+def report(args):
+    """Merge every phase into the gate table (counts, never dropped denominators)."""
+    out = _gates(args.root)
+    doc = json.loads((out / "corpus.json").read_text())
+    orc = _oracle_records(out)
+    matched_ = json.loads((out / "matched.json").read_text()) if (out / "matched.json").exists() else {}
+    rep = dict(corpus=dict(p2=len(doc["p2"]), g4=len(doc["g4"]), p3_items=len(doc["p3_items"]),
+                           generation=doc["generation"], near_cut_tries=doc["near_cut_tries"]))
+    for cut in CUTS:
+        p = out / f"native-t{cut}.json"
+        if not p.exists():
+            rep[f"t{cut}"] = "not run"
+            continue
+        nat = json.loads(p.read_text())
+        res, snaps = nat["results"], nat["snaps"]
+        c = dict(native=nat["report"])
+        # P2 per set
+        p2 = {}
+        for i, item in enumerate(doc["p2"]):
+            rid = f"p2:{i}"
+            t, o = res.get(rid), orc.get(rid)
+            s = p2.setdefault(item["set"], dict(n=0, missing_oracle=0, snap_differs=0, crossings={}))
+            s["n"] += 1
+            if o is None:
+                s["missing_oracle"] += 1
+                continue
+            if t["status"] == "no-road" or o["status"] == "no-road":
+                v = "same-no-road" if t["status"] == o["status"] else "outcome-mismatch"
+            elif not all(same_snap(a, b) for a, b in zip(t["snaps"], o["snaps"])):
+                s["snap_differs"] += 1
+                m = matched_.get(f"{rid}|{json.dumps(t['snaps'])}")
+                v = ("snap-differs:" + classify(t, m)) if m else "snap-differs:not-matched"
+            else:
+                v = classify(t, o)
+            s[v] = s.get(v, 0) + 1
+            if t.get("status") == "ok":
+                k = stratum(t["crossings"])
+                s["crossings"][k] = s["crossings"].get(k, 0) + 1
+            if v not in ("match", "same-failure", "same-no-road"):
+                s.setdefault("examples", []).append(rid) if len(s.get("examples", [])) < 10 else None
+        c["P2"] = p2
+        c["P5"] = _p5(doc, res, orc)
+        # P3
+        p3 = dict(bans=len(doc["p3"][str(cut)]["bans"]), restricted_entries=len(doc["p3"][str(cut)]["restricted_entries"]))
+        mine = {tuple(x) for kind in ("bans", "restricted_entries") for x in doc["p3"][str(cut)][kind]}
+        verdicts = {}
+        for i, item in enumerate(doc["p3_items"]):
+            if (item["fe"], item["te"]) not in mine:
+                continue
+            rid = f"p3:{i}"
+            o = orc.get(rid)
+            v = "missing-oracle" if o is None else classify(res[rid], o)
+            verdicts[v] = verdicts.get(v, 0) + 1
+        p3["verdicts"] = verdicts
+        c["P3"] = p3
+        # P4
+        p4 = {}
+        for kind in ("p4", f"p4n{cut}"):
+            s = dict(n=0, identical=0, tie_flagged=0, differs=0, same_no_road=0, outcome_differs=0, missing_oracle=0,
+                     differing=[])
+            for rid, t in snaps.items():
+                if not rid.startswith(kind + ":"):
+                    continue
+                s["n"] += 1
+                o = orc.get(rid)
+                if o is None:
+                    s["missing_oracle"] += 1
+                    continue
+                if t["status"] != "ok" or o["status"] != "ok":
+                    s["same_no_road" if t["status"] == o["status"] else "outcome_differs"] += 1
+                    continue
+                if same_snap(t["snap"], o["snap"]):
+                    s["identical"] += 1
+                elif t["tie"]:
+                    s["tie_flagged"] += 1
+                    s["differing"].append(rid)
+                else:
+                    s["differs"] += 1
+                    s["differing"].append(rid)
+            s["differing"] = s["differing"][:20]
+            p4["random" if kind == "p4" else "within-10m-of-cut"] = s
+        c["P4"] = p4
+        for name in ("p1",):
+            q = out / f"{name}-t{cut}.json"
+            c["P1"] = json.loads(q.read_text()) if q.exists() else "not run"
+        rep[f"t{cut}"] = c
+    for name in ("p6", "p8", "g2"):
+        q = out / f"{name}.json"
+        rep[name] = json.loads(q.read_text()) if q.exists() else "not run"
+    (out / "report.json").write_text(json.dumps(rep, indent=1))
+    return rep
+
+
+def _p5(doc, res, orc):
+    worst = dict(eta=0.0, distance=0.0, n=0, over=0)
+    for i in range(len(doc["p2"])):
+        t, o = res.get(f"p2:{i}"), orc.get(f"p2:{i}")
+        if not t or not o or t.get("status") != "ok" or o.get("status") != "ok" or t["path"] != o["path"]:
+            continue
+        worst["n"] += 1
+        e, d = _rel(t["duration_s"], o["duration_s"]), _rel(t["distance_m"], o["distance_m"])
+        worst["eta"], worst["distance"] = max(worst["eta"], e), max(worst["distance"], d)
+        worst["over"] += e > REL_TOL or d > REL_TOL
+    return worst
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("phase", choices=["corpus", "oracle", "native", "matched", "p1", "p6", "p8", "g2", "report"])
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--seed", type=int, default=56)
+    parser.add_argument("--tiles", type=int, default=64, choices=CUTS)
+    parser.add_argument("--shard", default="0/1")
+    parser.add_argument("--per-stratum", type=int, default=1000)
+    parser.add_argument("--near-cut", type=int, default=1000)
+    parser.add_argument("--g4-extra", type=int, default=5000)
+    parser.add_argument("--p4-random", type=int, default=18000)
+    parser.add_argument("--p4-near", type=int, default=2000)
+    parser.add_argument("--cache-bytes", type=int, default=64_000_000)
+    parser.add_argument("--limit", type=int)
+    args = parser.parse_args()
+    for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[name] = "1"
+    phase = globals()[args.phase]
+    t0, c0 = perf_counter(), process_time()
+    rep = phase(args)
+    if isinstance(rep, dict) and args.phase != "report":
+        rep = dict(rep, phase_wall_s=perf_counter() - t0, phase_cpu_s=process_time() - c0)
+    text = json.dumps(rep, indent=1, default=str)
+    print(text if args.phase != "report" else text[:20000])
+
+
+if __name__ == "__main__":
+    main()

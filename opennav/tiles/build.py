@@ -110,9 +110,11 @@ def _intern_rules(table: list, index: dict, recs: list[dict]) -> int:
 
 def build_tiles(g: RoadGraph, out_dir: Path, *, params: Params | None = None, tile_target_edges: int = 15000,
                 boundaries=None, data_version: str | None = None, vehicle: VehicleMeta | None = None,
-                log=print) -> dict:
+                metros=None, log=print) -> dict:
     """Write the package; returns the manifest dict. `boundaries` (Morton start codes of tiles 1..) overrides
-    the automatic plan; the two-tile fixture passes `[2**63]` (the line lon = 0)."""
+    the automatic plan; the two-tile fixture passes `[2**63]` (the line lon = 0). `metros`
+    (`[(name, (west, south, east, north))]`) computes the traffic columns per metro (`tiles.metro`) instead
+    of on the whole graph; the manifest then records them under `traffic_scope`."""
     out_dir = Path(out_dir)
     params = params or Params.load()
     model = CostModel(g, params)
@@ -183,7 +185,11 @@ def build_tiles(g: RoadGraph, out_dir: Path, *, params: Params | None = None, ti
     for e in range(n_e):
         rev[e] = by_piece.get((int(g.seg_idx[e]), int(g.piece_idx[e]), not bool(g.forward[e])), -1)
 
-    urban, inbound, dist_core = _traffic_columns(g, model)
+    if metros is None:
+        urban, inbound, dist_core = _traffic_columns(g, model)
+    else:
+        from .metro import metro_traffic_columns
+        urban, inbound, dist_core, metro_report = metro_traffic_columns(g, params, metros)
     node_roads = model.node_roads.astype(np.uint8)
     node_arts = model.node_arterials.astype(np.uint8)
     lat0 = float(np.median(g.node_lat))
@@ -286,6 +292,9 @@ def build_tiles(g: RoadGraph, out_dir: Path, *, params: Params | None = None, ti
         "build_host": {"python": platform.python_version(), "system": platform.system()},
         "tiles": tiles_meta,
     }
+    if metros is not None:  # absent by default, so whole-graph packages are unchanged byte for byte
+        body["traffic_scope"] = {"mode": "per-metro", "metros": [[str(n), [float(v) for v in b]] for n, b in metros],
+                                 "clusters": metro_report}
     body["manifest_hash"] = manifest_hash(body)
     tmp = out_dir / (MANIFEST + ".tmp")
     tmp.write_text(json.dumps(body, indent=1, sort_keys=True))
