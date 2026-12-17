@@ -658,7 +658,7 @@ All gates are measured, reported with the commit, host, kernel, disk class, and 
 6. Atlanta-as-N-tiles builder, snapping and parity tests P1-P6.
    *Status:* P1-P6 measured on Atlanta at 16, 64 and 256 tiles, and P8 under national@1, with exact
    counts in [tile-gates.md](tile-gates.md). P8 passes end to end with R5 (5,000/5,000 identical with
-   independent snaps), G2 with graph build 2, and P7 on tiles (@@P7NT@@). Open: P5 for f32/f16
+   independent snaps), G2 with graph build 2, and P7 on tiles (car 981 + 1 exact tie + 18 same failure, hgv 936 + 64 same failure of 1,000 pairs each, under the P2 rules). Open: P5 for f32/f16
    columns.
 7. Overlay builder + shortcut validity keys + negative tests (G4).
    *Status:* the native sidecar (pages, bounds, transit cores) carries the 7.5 validity key and fails

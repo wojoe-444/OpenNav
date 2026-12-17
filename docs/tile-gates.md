@@ -122,6 +122,10 @@ rebase. The rebase added only ledger hooks and bounded readers to the code those
 `engine/profile.py`, which the sidecar key hashes, is identical.
 No result was dropped from a denominator. Every exclusion and tie is counted below.
 
+The correctness-gaps change (graph build 2, R5, tile-level hgv@1, runtime path check) re-ran P7 on tiles,
+P8 (router only) and G2 with P1 at 64 tiles on graph build 2, plus the multi-state snap check, on the same
+host (shared with one other agent). P1-P6 at 16/64/256 tiles below are the earlier graph build 1 runs.
+
 ### Summary
 
 | Test / gate | Result | Exact counts |
@@ -132,7 +136,7 @@ No result was dropped from a denominator. Every exclusion and tie is counted bel
 | P4 snap | **pass**, 3 cuts | 18,000 random: 17,991 identical + 9 no road in both; 2,000 within 10 m of each cut: 2,000 identical; 0 ties, 0 differences |
 | P5 metrics (f64) | **pass** | 4,999 identical-path pairs per cut: max relative ETA error 2.4e-16, distance 0, 0 over 1e-9. f32/f16 columns do not exist (open) |
 | P6 / G5 determinism | **pass** | 10,000 trips x 6 configurations, one SHA-256 digest, 0 differing trips |
-| P7 profile (tiles) | @@P7SUM@@ | @@P7COUNTS@@ |
+| P7 profile (tiles) | **pass** (P2 rules; ties listed) | car@1: 981 identical paths + 1 exact-tie equal-cost alternative + 18 same failure; hgv@1: 936 identical paths + 64 same failure; 0 snap differences; 0 route violations (runtime guard, every route) |
 | P8 traffic | **pass** (with R5, per-area projection latitude) | 1,010,903 Atlanta edges, 0 column differences; independent snaps 5,000/5,000 identical (0 snap, path or ETA differences; 108/5,000 before R5); 5,000/5,000 with snaps moved by key |
 | G2 build parity | **pass** (graph build 2) | in-memory: shuffle 64/64 tiles identical, manifest hash equal; streaming: 64/64, equal; in-memory vs streaming: 64/64 byte-identical; P1 streaming vs the canonical oracle: 0 differences |
 | G3 correctness | **pass** for P2/P3/P4 (car) as above; hgv fixture items covered | |
@@ -278,7 +282,7 @@ lowest domain number wins where boxes overlap) with that anchor's `lat0`, else w
 `proj_lat0`, else with the package's. Other packages keep the package `proj_lat0` (`proj_rule`
 `package`), so single-metro packages snap exactly as before and as the oracle does. The anchor's `lat0`
 is the median latitude of its nodes, which for a metro package equals the oracle's `Router._k` latitude.
-Measured after R5 on the same packages (`p8.json`, packages built by the streaming builder at `bd752d9`;
+Measured after R5 on the same packages (`p8.json`, packages built by the streaming builder of #115;
 R5 is a router-only change): **5,000/5,000 identical** with independent snaps, 0 snap, path, ETA or status
 differences, max relative ETA difference 0. Contrast `both-global` (no anchors, package `proj_lat0`), first
 1,000: 14 identical with independent snaps, 504 with snaps moved by key, max relative ETA difference
@@ -339,13 +343,75 @@ builder that both reproduces the oracle and is order-independent: graph build 2 
 2.6 m figures here compared 435,350 common nodes across the two builders; the like-for-like graph
 comparison above is 87,126 / 2.98 m.)
 
+### P7 on tiles (`p7t-*.json`, `p7t-report.json`; graph build 2, 64-tile size)
+
+One package per profile, each built by the streaming builder (`--profile car@1` / `--profile hgv@1`, canonical
+order) from the local Atlanta parquet, with its prepared sidecar (fine bounds, snap blocks, exact transit
+cores) and snap-order sidecar. The oracle of each profile is `build_graph(parquet, profile=...)` (graph
+build 2) routed by the monolithic `Router`. The tile side is `NativeTileRouter(..., profile=...,
+path_check="all")`, so every route also went through the runtime `PathGuard`, and every route was checked
+against that profile's monolithic edge and turn sets. Pairs: 1,000, built with the monolithic P7 rule
+([access-profiles.md](access-profiles.md)): seed 56007, random car-graph nodes jittered by up to 0.0004
+degrees, even pairs free flow, odd pairs Tue 2026-11-17 08:00 -05:00. They are regenerated from the graph
+build 2 node coordinates, so they are not the monolithic run's exact points. The same 1,000 pairs were used
+for both profiles. Comparison: the P2 rules (`classify`).
+
+| | car@1 | hgv@1 |
+|---|---:|---:|
+| P1, package vs its oracle | 0 differences (1,010,903 edges, 1,838,541 arcs, 64 tiles) | 0 differences (1,006,356 edges, 1,827,502 arcs, 63 tiles; 7,103 x-edges, 4,101 bans) |
+| Pairs | 1,000 | 1,000 |
+| Oracle routed / unreachable / no road | 982 / 18 / 0 | 936 / 64 / 0 |
+| Identical path, metrics within P2 tolerances | **981** | **936** |
+| Equal-cost alternative (listed) | 1 (pair 782: distance and ETA bitwise equal, cost 1.3e-12 s apart) | 0 |
+| Same failure (unreachable in both) | 18 | 64 |
+| Snap differences / tie-flagged snaps | 0 / 0 | 0 / 0 |
+| Path, metric or outcome mismatches | 0 | 0 |
+| Cost bitwise equal (of identical paths) | 168 | 136 |
+| ETA bitwise equal (of identical paths) | 971 | 927 |
+| Max cost difference, max relative ETA difference, distance | 4.5e-12 s, 2.5e-16, 0 | 5.5e-12 s, 3.0e-16, 0 |
+| Runtime guard: routes checked / violations | 982 / 0 | 936 / 0 |
+| Routes outside the profile's monolithic edge or turn sets | 0 | 0 |
+
+So P7 on tiles passes under the P2 rules, not bitwise: the tile router sums costs in a different order,
+so costs differ in the last bits (at most 5.5e-12 s). The monolithic P7 run on the union package was
+bitwise equal. The profiles really differ here: of the 936 pairs both route, 551 take a different path
+(median hgv/car ETA ratio 1.101 on those). 46 pairs route for car only and 0 for hgv only. Package builds:
+car 83 s, hgv not timed (contended). Sidecar preparation: car 129 s. The guard in `all` mode
+cost 187 s for 982 car routes (about 0.19 s a route, each tile re-read through its 16 MB cache), which is
+why production samples every 1,000th route. Wall times were contended and are not a speed claim.
+
+### R5 on the multi-state package (`r5ms.json`, snapping only)
+
+The package of [multistate-results.md](multistate-results.md) (national@1, 1,667 tiles, anchors Atlanta,
+Birmingham, Charleston, Charlotte, Nashville, Raleigh; global `proj_lat0` 34.746558; built before this
+change and used read-only), opened with this branch's Python `TileRouter` (`proj_rule` `anchor-or-tile`).
+The oracle for each metro is `build_graph` (graph build 2) of that metro's clip (the multi-state rows
+whose bbox meets the anchor box, as `ms-pkg`'s anchor input), snapped with the monolithic `Router.snap`. The
+anchor `lat0` and the clip graph's median latitude are equal: 33.818113 (Atlanta) and 35.2096387291
+(Charlotte). Points: the 600 endpoints of the earlier 300 parity trips per metro, plus 2,000 random clip
+nodes jittered by up to 0.0002 degrees inside the anchor box (seed 56). The package has no snap-order
+sidecar (that needs the monolithic graph at build time), so the tile snap breaks exact distance ties by
+stable edge key and flags them, while the oracle breaks them by edge index.
+
+| Metro | Points | Identical | No road in both | Differ | of which tie-flagged | Untied differences | Fraction-only differences |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Atlanta | 2,600 | **2,549** | 3 | 48 | 48 | **0** | 0 |
+| Charlotte | 2,600 | **2,546** | 0 | 54 | 54 | **0** | 0 |
+
+Every difference is a flagged tie resolved to another edge; 31 (Atlanta) and 36 (Charlotte) flagged ties
+resolved the same way as the oracle. No snap changed only its fraction (largest fraction difference 0), so
+the projection constant matches the oracle's exactly. Routing on this package was not re-run here.
+
 ### Still open
 
-* Tile-level `hgv@1` (section 10 items and P7 on tiles): the tile builder writes car tiles only.
 * P5 for production f32/f16 columns: they do not exist; only the f64 half is measured.
-* No runtime allowed-edge assertion in the router (design 7.5); the check is a test and benchmark tool.
-* G2 as above; P8 end-to-end bitwise (R5 per-anchor projection latitude).
-* Atlanta only: nothing here is measured at multi-state or national scale.
+* P1-P6 above were measured with graph build 1 packages; with graph build 2 only P1 (64 tiles, car and
+  hgv), P7 and P8 were re-run. The car graph's edges, costs and turns are unchanged, so P2-P6 are expected
+  to hold, but that is not measured.
+* Multi-state snaps: the 48 + 54 tie-flagged differences above are tie-break order, not projection. Making
+  them match would need a snap-order sidecar that orders ties as each metro's oracle does. None was written
+  (the package is shared and was used read-only), and one order for overlapping metros is not designed.
+* Atlanta only for the gates; the multi-state package is checked for snapping only.
 
 ## Reproduce
 
@@ -363,8 +429,14 @@ foreach ($n in 16, 64, 256) { python -m benchmarks.tile_gates native $G --tiles 
 python -m benchmarks.tile_gates matched $G
 python -m benchmarks.tile_gates p6 $G
 python -m benchmarks.tile_gates p8 $G
-python -m benchmarks.tile_gates g2 $G
+python -m benchmarks.tile_gates g2 $G                 # superseded by g2c (graph build 2)
 python -m benchmarks.tile_gates report $G             # gates/report.json
+$env:OPENNAV_TILE_LIBRARY = "$PWD/native/target/release/opennav_shortcuts.dll"
+python -m benchmarks.tile_gates g2c $G                # graph build 2: shift, shuffles, P1
+python -m benchmarks.tile_gates p7t $G --profile car@1
+python -m benchmarks.tile_gates p7t $G --profile hgv@1
+python -m benchmarks.tile_gates p7report $G           # gates/p7t-report.json
+python -m benchmarks.tile_gates r5ms $G --ms-data ~/opennav-data --pairs 2000
 ```
 
 Fast offline versions: `python -m pytest -q tests/test_tile_gates.py` (the native variants skip unless the
