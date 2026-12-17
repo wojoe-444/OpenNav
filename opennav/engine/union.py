@@ -10,9 +10,11 @@ contiguously in that order, so the primary view is the prefix `[0, n_active)` of
 slice that is bit-identical to `build_graph(profile=primary)`. With a memory-mapped package
 (`UnionGraph.load(path, mmap=True)`) the suffix is never read for a car load.
 
-Per-profile data (design 3.5) is stored per profile and never shared: `allowed` edge list (implicit prefix
-for the primary), access flags, and turn bans. Node arrays are shared: `build_graph` creates a node for
-every piece end whatever access says, so every profile has the same nodes.
+Per-profile data (design 3.5) is stored per profile and never shared: which edges it may use (implicit
+prefix for the primary, a bitmap for the others), its access flags (stored as the few entries that differ
+from the primary's), and its turn bans. Node arrays are shared: `build_graph` creates a node for every
+piece end whatever access says, so every profile has the same nodes. `b_build_pos` (the build position of
+each group-B edge) lets a non-primary view list its edges in build order, the order its oracle uses.
 
 Package files (`save`/`load`):
 
@@ -36,7 +38,7 @@ from . import access as A
 from .graph import RoadGraph, _build
 
 FORMAT = "opennav-union"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 EDGE_COLS = ("src", "dst", "length_m", "cls", "flags", "speed_limit_kph", "name_idx", "ref_idx", "seg_idx",
              "piece_idx", "forward", "bearing_start", "bearing_end")
 
@@ -46,8 +48,9 @@ class UnionGraph:
     profiles: tuple                 # Profile objects; profiles[0] is the primary (group A)
     n_active: int                   # |A|
     cols: dict                      # node_lat, node_lon, EDGE_COLS, geom_off, geom (union, [A | B])
-    members: dict                   # profile key -> int64 union edge ids in build order (not for primary)
-    pflags: dict                    # profile key -> int32 flags over the union (not for primary)
+    allow_bits: dict                # profile key -> np.packbits of "may use" over union edges (not primary)
+    flag_diff: dict                 # profile key -> (union ids int64, flags int32) where != cols["flags"]
+    b_build_pos: np.ndarray         # int64 build position of each group-B edge (ascending)
     banned: dict                    # profile key -> int64 (k, 2) union edge pairs
     names: list
     refs: list
@@ -74,7 +77,24 @@ class UnionGraph:
         self.profile(key)
         if key == self.profiles[0].key:
             return np.arange(self.n_active, dtype=np.int64)
-        return np.asarray(self.members[key])
+        n = self.n_edges
+        ids = np.nonzero(np.unpackbits(np.asarray(self.allow_bits[key]), count=n))[0].astype(np.int64)
+        bpos = np.asarray(self.b_build_pos, dtype=np.int64)
+        build = np.empty(n, dtype=np.int64)
+        keep = np.ones(n, dtype=bool)
+        keep[bpos] = False
+        build[:self.n_active] = np.nonzero(keep)[0]   # A edges fill the build positions B does not use
+        build[self.n_active:] = bpos
+        return ids[np.argsort(build[ids], kind="stable")]
+
+    def flags_of(self, key: str) -> np.ndarray:
+        """int32 access+base flags of every union edge under a profile."""
+        if key == self.profiles[0].key:
+            return np.asarray(self.cols["flags"])
+        f = np.array(self.cols["flags"], dtype=np.int32)
+        idx, val = self.flag_diff[key]
+        f[np.asarray(idx)] = np.asarray(val)
+        return f
 
     def counts(self) -> dict:
         out = {"union_edges": self.n_edges, "group_a": self.n_active, "group_b": self.n_edges - self.n_active}
@@ -99,7 +119,7 @@ class UnionGraph:
             remap = None
             flags = cols["flags"]
         else:
-            idx = np.asarray(self.members[key])
+            idx = self.edges_of(key)
             cols = {k: c[k][idx] for k in EDGE_COLS}
             gofs = np.asarray(c["geom_off"])
             lens = gofs[idx + 1] - gofs[idx]
@@ -108,7 +128,7 @@ class UnionGraph:
             geom = np.asarray(c["geom"])[np.repeat(gofs[idx] - goff[:-1], lens) + np.arange(goff[-1])]
             remap = np.full(self.n_edges, -1, dtype=np.int64)
             remap[idx] = np.arange(len(idx))
-            flags = np.asarray(self.pflags[key])[idx]
+            flags = self.flags_of(key)[idx]
 
         def rm(e: int) -> int:
             return int(e) if remap is None else int(remap[e])
@@ -136,9 +156,11 @@ class UnionGraph:
         root = Path(root)
         (root / "cols").mkdir(parents=True, exist_ok=True)
         arrays = dict(self.cols)
+        arrays["b_build_pos"] = np.asarray(self.b_build_pos, dtype=np.int64)
         for k in self.keys[1:]:
-            arrays[f"members.{k}"] = np.asarray(self.members[k], dtype=np.int64)
-            arrays[f"flags.{k}"] = np.asarray(self.pflags[k], dtype=np.int32)
+            arrays[f"allow.{k}"] = np.asarray(self.allow_bits[k], dtype=np.uint8)
+            arrays[f"flagdiff_idx.{k}"] = np.asarray(self.flag_diff[k][0], dtype=np.int64)
+            arrays[f"flagdiff_val.{k}"] = np.asarray(self.flag_diff[k][1], dtype=np.int32)
         for k in self.keys:
             arrays[f"banned.{k}"] = np.asarray(self.banned[k], dtype=np.int64).reshape(-1, 2)
         files = {}
@@ -184,8 +206,9 @@ class UnionGraph:
         keys = [p.key for p in profiles]
         cols = {k: arrs[k] for k in ("node_lat", "node_lon", "geom_off", "geom", *EDGE_COLS)}
         return UnionGraph(profiles=tuple(profiles), n_active=int(body["n_active"]), cols=cols,
-                          members={k: arrs[f"members.{k}"] for k in keys[1:]},
-                          pflags={k: arrs[f"flags.{k}"] for k in keys[1:]},
+                          allow_bits={k: arrs[f"allow.{k}"] for k in keys[1:]},
+                          flag_diff={k: (arrs[f"flagdiff_idx.{k}"], arrs[f"flagdiff_val.{k}"]) for k in keys[1:]},
+                          b_build_pos=arrs["b_build_pos"],
                           banned={k: arrs[f"banned.{k}"] for k in keys},
                           names=body["names"], refs=body["refs"], seg_ids=body["seg_ids"],
                           signs={(a, b): t for a, b, t in body["signs"]}, meta=body["meta"])
@@ -221,15 +244,18 @@ def build_union(segments_parquet: Path, profiles=(A.CAR1, A.HGV1), log=print) ->
     cols["geom"] = a["geom"][np.repeat(goff[order] - noff[:-1], lens) + np.arange(noff[-1])]
     cols["geom_off"] = noff
     cols["node_lat"], cols["node_lon"] = a["node_lat"], a["node_lon"]
-    members, pflags, banned = {}, {}, {}
+    allow_bits, flag_diff, banned = {}, {}, {}
     for k, p in enumerate(profiles):
         pairs = sorted(b.banned[k])
         banned[p.key] = (pos[np.array(pairs, dtype=np.int64)] if pairs else np.zeros((0, 2), np.int64)).reshape(-1, 2)
         if k:
-            members[p.key] = pos[np.nonzero(allow[k])[0]].astype(np.int64)  # build order
-            pflags[p.key] = (a["flags"] | b.aflags[k])[order].astype(np.int32)
+            allow_bits[p.key] = np.packbits(allow[k][order])
+            fk = (a["flags"] | b.aflags[k])[order].astype(np.int32)
+            diff = np.nonzero(fk != cols["flags"])[0].astype(np.int64)
+            flag_diff[p.key] = (diff, fk[diff])
     signs = {(int(pos[f]), int(pos[t])): txt for (f, t), txt in b.signs.items()}
-    u = UnionGraph(profiles=profiles, n_active=n_a, cols=cols, members=members, pflags=pflags, banned=banned,
+    u = UnionGraph(profiles=profiles, n_active=n_a, cols=cols, allow_bits=allow_bits, flag_diff=flag_diff,
+                   b_build_pos=order[n_a:].copy(), banned=banned,
                    names=b.names, refs=b.refs, seg_ids=b.seg_ids, signs=signs, meta=dict(b.meta))
     log("union: " + ", ".join(f"{k} {v}" for k, v in u.counts().items()))
     return u

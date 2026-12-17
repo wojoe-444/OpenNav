@@ -34,7 +34,8 @@ A.get_profile("hgv@1"), A.PROFILES
   validity keys (design 7.5) need the same rule.
 * Monolithic reference for what a builder must emit: `engine.union.build_union(parquet, (CAR1, HGV1))`
   lays edges out as `[A | B]`. A holds the car-allowed edges and B the edges only other profiles allow,
-  each group in build order. Per-profile allow lists, access flags and bans are kept separately.
+  each group in build order. Per-profile data is kept separately: an allow bitmap, the flags that differ
+  from car, and the bans.
   `view(key)` returns the `RoadGraph` a profile routes on. `save`/`load` write and read plain `.npy`
   columns plus `union.json`, memory-mapped on load.
 * `build_graph(parquet, profile=A.HGV1)` is the monolithic hgv oracle. Its graph carries
