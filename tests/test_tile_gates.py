@@ -6,10 +6,10 @@
   the monolithic car graph), with negative controls proving the checker can fail.
 * P6 / G5 determinism: 1 vs 2 worker processes, cache sizes and trip order give bitwise-identical results.
 * P8: a metro's stored traffic columns and ETAs are unchanged when a second, denser metro shares the
-  package (per-metro columns); the whole-graph columns are shown to change (design R4).
+  package (national@1, one anchor per metro); the single global model is shown to change them (design R4).
 * P2 harness: stratified cut crossings and the comparison rules used by `benchmarks/tile_gates.py`.
 
-The Atlanta-scale runs are `benchmarks/tile_gates.py`; results are recorded in docs/tile-usage.md.
+The Atlanta-scale runs are `benchmarks/tile_gates.py`; results are recorded in docs/tile-gates.md.
 """
 from __future__ import annotations
 
@@ -33,7 +33,6 @@ from opennav.tiles import (SnapError, TileIntegrityError, TileMismatchError, Til
 from opennav.tiles.allowed import PathChecker
 from opennav.tiles.batch import digest, route_trips
 from opennav.tiles.build import manifest_hash
-from opennav.tiles.metro import concat_graphs, metro_traffic_columns
 from opennav.tiles.native_pages import QueryPages, prepare_pages
 from opennav.tiles.router import EdgeRef
 from test_tiles import WHEN, fx, grid_rows, near, oracle_route, write_parquet  # noqa: F401  (fx: fixture)
@@ -275,27 +274,26 @@ def test_native_one_vs_two_workers_are_bitwise_identical(grid, tmp_path):
 
 
 # --------------------------------------------------------------------------- P8: a second metro
+A_BOX = (-0.03, 32.99, 0.03, 33.04)       # the grid fixture
+B_BOX = (0.49, 34.19, 0.53, 34.22)        # synthetic_metro(lat0=34.2, lon0=0.5, n=24, step_m=90)
+
+
 @pytest.fixture(scope="module")
 def two_metros(tmp_path_factory, grid):
+    """national@1 (docs/tile-usage.md): metro A alone, A plus a denser metro B with an anchor each, and A plus B
+    under the single global traffic model, for contrast."""
+    from opennav.tiles.stream import build_tiles_streaming
     d = tmp_path_factory.mktemp("p8")
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-    pqt = d / "syn.parquet"
-    pq.write_table(pa.Table.from_pylist(synthetic_metro(lat0=34.2, lon0=0.5, n=24, step_m=90.0)), pqt)
-    syn = build_graph(pqt, log=lambda *_: None)
-    a = grid["g"]
-    both = concat_graphs(a, syn)
-    box = lambda h: (float(h.node_lon.min()), float(h.node_lat.min()),  # noqa: E731
-                     float(h.node_lon.max()), float(h.node_lat.max()))
-    metros = [("a", box(a)), ("b", box(syn))]
-    params = grid["params"]
+    a = grid["dir"] / "grid.parquet"
+    b = write_parquet(synthetic_metro(lat0=34.2, lon0=0.5, n=24, step_m=90.0), d / "syn.parquet")
     out = {}
-    for name, graph, kw in (("alone", a, dict(metros=[("a", box(a))])), ("per-metro", both, dict(metros=metros)),
-                            ("whole-graph", both, {})):
-        root = d / name
-        build_tiles(graph, root, params=params, tile_target_edges=25, log=lambda *_: None, **kw)
-        out[name] = TileStore(root)
-    return dict(out, both=both, metros=metros, syn=syn)
+    for name, files, kw in (("alone", a, dict(national=True, anchors=[("a", A_BOX)])),
+                            ("both", [b, a], dict(national=True, anchors=[("b", B_BOX), ("a", A_BOX)])),
+                            ("global", [b, a], dict(order="canonical"))):
+        build_tiles_streaming(files, d / name, params=grid["params"], tile_target_edges=25, workers=1,
+                              log=lambda *_: None, **kw)
+        out[name] = TileStore(d / name, verify="full")
+    return out
 
 
 def columns_by_key(store):
@@ -307,34 +305,29 @@ def columns_by_key(store):
     return got
 
 
-def test_per_metro_columns_reproduce_a_single_metro_build(grid, two_metros):
-    # one metro given explicitly == the whole-graph build, byte for byte (only the manifest records the scope)
-    alone = [t["sha256"] for t in two_metros["alone"].tiles]
-    assert alone == [t["sha256"] for t in grid["store"].tiles]
-    assert two_metros["alone"].manifest["traffic_scope"]["mode"] == "per-metro"
-    assert "traffic_scope" not in grid["store"].manifest
-    ref = columns_by_key(grid["store"])
-    per = columns_by_key(two_metros["per-metro"])
-    whole = columns_by_key(two_metros["whole-graph"])
-    assert all(per[k] == v for k, v in ref.items())          # P8: metro A's stored inputs unchanged
-    assert sum(whole[k] != v for k, v in ref.items()) > 0.5 * len(ref)  # R4: whole-graph columns move
-    _, _, _, rep = metro_traffic_columns(two_metros["both"], grid["params"], two_metros["metros"])
-    assert rep["a"]["edges"] == grid["g"].n_edges and rep["b"]["edges"] == two_metros["syn"].n_edges
-    assert "rest" not in rep
+def test_second_metro_leaves_first_metro_columns_unchanged(two_metros):
+    ref = columns_by_key(two_metros["alone"])
+    both, glob = columns_by_key(two_metros["both"]), columns_by_key(two_metros["global"])
+    assert set(ref) < set(both)
+    assert all(both[k] == v for k, v in ref.items())                       # P8: bit-identical by key
+    assert sum(glob[k] != v for k, v in ref.items()) > 0.5 * len(ref)      # R4: one normaliser moves them
+    zero = np.float64(0).tobytes()
+    assert any(v[0] != zero for k, v in both.items() if k not in ref)      # B has its own traffic model
 
 
 def test_second_metro_leaves_first_metro_etas_unchanged(grid, two_metros):
+    """Same path, ETA, distance and cost to the bit on A's trips, snapped in A alone and moved by edge key
+    (the Morton cuts differ); the global model changes some."""
+    from opennav.tiles.router import TileSnap
     params = grid["params"]
-    alone = TileRouter(grid["store"], params, cache_bytes=10 ** 8)
-    per = TileRouter(two_metros["per-metro"], params, cache_bytes=10 ** 8)
-    whole = TileRouter(two_metros["whole-graph"], params, cache_bytes=10 ** 8)
+    alone = TileRouter(two_metros["alone"], params, cache_bytes=10 ** 8)
+    others = {n: TileRouter(two_metros[n], params, cache_bytes=10 ** 8) for n in ("both", "global")}
 
     def index(store):
         return {k: (t, i) for t in range(store.n_tiles) for i, k in enumerate(store.load(t).c["edge_key"].tolist())}
 
-    where = {"per": index(per.store), "whole": index(whole.store)}
-    from opennav.tiles.router import TileSnap
-    compared = differ_whole = 0
+    where = {n: index(r.store) for n, r in others.items()}
+    compared = differ_global = 0
     for o, d, when, traffic in grid_trips(40, seed=6):
         if not traffic:
             continue  # free flow never reads the traffic columns
@@ -343,18 +336,18 @@ def test_second_metro_leaves_first_metro_etas_unchanged(grid, two_metros):
             want = alone.search(src, dst, WHEN + timedelta(minutes=compared * 41), True)
         except SnapError:
             continue
-        for name, router in (("per", per), ("whole", whole)):
+        for name, router in others.items():
             s2, d2 = (TileSnap(s.lat, s.lon, s.dist_m, [(EdgeRef(*where[name][e.key], e.key), f) for e, f in s.edges])
                       for s in (src, dst))
             got = router.search(s2, d2, WHEN + timedelta(minutes=compared * 41), True)
             same = ([e.key for e in got.edges], got.duration_s, got.distance_m, got.cost) == \
                 ([e.key for e in want.edges], want.duration_s, want.distance_m, want.cost)
-            if name == "per":
+            if name == "both":
                 assert same  # bitwise: path, ETA, distance and cost
             else:
-                differ_whole += not same
+                differ_global += not same
         compared += 1
-    assert compared >= 15 and differ_whole > 0
+    assert compared >= 15 and differ_global > 0
 
 
 # --------------------------------------------------------------------------- P2-P4 harness on the grid

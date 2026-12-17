@@ -252,8 +252,9 @@ oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the
   right for one metro and wrong nationally. `--national` replays it per anchor metro and stores no traffic
   elsewhere (see "Streaming builder"). Clusters beyond the configured anchors (for example CBSA polygons) are not
   done, so traffic outside anchors is free flow.
-  `build_tiles(graph, ..., metros=[(name, box), ...])` does the same for an in-memory graph (one core per metro
-  box, the rest free flow); it is what P8 in [tile-gates.md](tile-gates.md) measures.
+  P8 on Atlanta (national@1 with a second synthetic metro) is measured in [tile-gates.md](tile-gates.md): the
+  stored columns are unchanged, but independently snapped ETAs move by up to 1.95e-5 relative, because the
+  router snaps with the single global `proj_lat0` (design R5; see the projection latitude note above).
 * No guidance sidecar (names, signs); no alternatives; no multi-hop restrictions (inherited).
 * No `tiles diff`, no package signing, no concurrent-worker sharing (each process has its own cache).
 * `build_tiles_from_parquet` and `build_tiles(graph)` still materialise the whole graph; use `build-streaming` for

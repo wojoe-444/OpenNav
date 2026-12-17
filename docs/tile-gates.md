@@ -2,12 +2,14 @@
 
 Work-plan steps 4, 6 and 7 of [national-tiles.md](national-tiles.md) (#56): the two-tile fixture
 (section 10), the cross-tile parity tests P1-P8 (section 11) and gates G2-G5 (section 12). Car only:
-P7 (car vs hgv) and every `hgv@1` item belong to the access/profile work and are listed here as open,
-not as passes. G0, G1 and G6-G9 are out of scope.
+P7 (car vs hgv) and every `hgv@1` item belong to the access/profile work. P7 is measured there on the
+monolithic union package ([access-profiles.md](access-profiles.md), "Measured results (P7, Atlanta)");
+tile-level hgv is listed here as open, not as a pass. G0, G1 and G6-G9 are out of scope.
 
 Code: `opennav/tiles/native_pages.py` (shortcut validity key), `opennav/tiles/allowed.py` (unpacked-edge
-check), `opennav/tiles/batch.py` (1..N worker processes), `opennav/tiles/metro.py` (per-metro traffic
-columns), `benchmarks/tile_gates.py` (Atlanta runs). Offline CI versions: `tests/test_tile_gates.py`.
+check), `opennav/tiles/batch.py` (1..N worker processes), `benchmarks/tile_gates.py` (Atlanta runs).
+Offline CI versions: `tests/test_tile_gates.py`. P8 uses the streaming builder's national@1 preset
+(`opennav/tiles/stream.py`, [tile-usage.md](tile-usage.md)) unchanged.
 
 ## Shortcut validity (design 7.5)
 
@@ -47,53 +49,242 @@ the router as a runtime assertion (design 7.5 asks for one; still open).
 
 ## Gap table
 
-Status before this change (base `c212efd`) and after. "Atlanta" means `benchmarks/tile_gates.py` on the
-local 1,010,903-edge graph, results below. Line numbers refer to the files as of this change.
+"Before" is the base this work started from (`c212efd`), with what landed upstream meanwhile (through
+`06bfa9e`: #108 access profiles and P7, #110 streaming builder, #109/#113 measurement) noted where it
+changes a row. "Atlanta" means `benchmarks/tile_gates.py` on the local 1,010,903-edge graph, results below.
+Line numbers refer to the files as of this change.
 
 ### Section 10: two-tile fixture
 
 | # | Item | Before | After |
 |---|---|---|---|
 | 1 | Build: car multisets equal; car view has no HGV | covered: `tests/test_tiles.py:142`, `:412` | covered (unchanged) |
-| 1 | Union view holds HGV once per direction as allowed for `hgv@1` | partial: x-edges stored once per direction (`tests/test_tiles.py:426`), `heavy_access` prototype, no `hgv@1` evaluator | partial, **open: hgv@1 (other agent)** |
+| 1 | Union view holds HGV once per direction as allowed for `hgv@1` | partial: x-edges stored once per direction (`tests/test_tiles.py:426`); `hgv@1` evaluator and monolithic union package since #108 | partial, **open: tile-level hgv@1 (access/profile work)** |
 | 2 | Ownership: one owner per edge; ghosts exactly for cross-cut arcs | covered: `tests/test_tiles.py:142` | covered |
 | 2 | Foreign geometry in the snap index of each tile it crosses | partial: snapping uses tile extents and the 64 nearest vertices, not per-tile listings; behaviour tested `tests/test_tiles.py:242` | partial (mechanism differs from the design; behaviour covered) |
 | 3 | Snap: K bulge, on/within 1 m of the cut, beyond R_max | covered: `tests/test_tiles.py:242`, `:266` (ties skipped, not listed) | covered |
 | 4 | Routes `car@1`, both directions, free flow and 08:00, same-edge and in-tile | covered: `tests/test_tiles.py:199`, `:221` | covered |
-| 4 | Same routes for `hgv@1` | missing | **open: hgv@1 (other agent)** |
-| 5 | Car never uses HGV or BC backwards; TURN-1/2/3 | covered: `tests/test_tiles.py:169`, `:213` | covered; plus path-level negative controls `tests/test_tile_gates.py:207` |
-| 5 | `hgv@1` uses HGV on A->H, never BC | missing | **open: hgv@1 (other agent)** |
-| 6 | Car overlay queried as hgv fails closed | missing (sidecar had no profile key) | covered: `tests/test_tile_gates.py:95` |
-| 6 | Overlay with a tampered tile hash rejected | partial: page/bounds/transit tamper `tests/test_native_tiles.py:131`, `:350`; sidecar bound only to the package hash | covered: `tests/test_tile_gates.py:111` |
-| 6 | Every unpacked edge allowed for the profile | missing | covered: `tests/test_tile_gates.py:176`, `:207`, native `:230`; Atlanta below |
-| 6 | hgv route through the overlay equals monolithic | missing | **open: hgv@1 (other agent)** |
-| 7 | Independence: 1-tile cache, unbounded, either order | covered: `tests/test_tiles.py:276`, `tests/test_native_tiles.py:288` | covered; plus workers, `tests/test_tile_gates.py:250` |
+| 4 | Same routes for `hgv@1` | missing | **open: tile-level hgv@1 (access/profile work)** |
+| 5 | Car never uses HGV or BC backwards; TURN-1/2/3 | covered: `tests/test_tiles.py:169`, `:213` | covered; plus path-level negative controls `tests/test_tile_gates.py:206` |
+| 5 | `hgv@1` uses HGV on A->H, never BC | missing | **open: tile-level hgv@1 (access/profile work)** |
+| 6 | Car overlay queried as hgv fails closed | missing (sidecar had no profile key) | covered: `tests/test_tile_gates.py:94` |
+| 6 | Overlay with a tampered tile hash rejected | partial: page/bounds/transit tamper `tests/test_native_tiles.py:131`, `:350`; sidecar bound only to the package hash | covered: `tests/test_tile_gates.py:110` |
+| 6 | Every unpacked edge allowed for the profile | missing | covered: `tests/test_tile_gates.py:175`, `:206`, native `:229`; Atlanta below |
+| 6 | hgv route through the overlay equals monolithic | missing | **open: tile-level hgv@1 (access/profile work)** |
+| 7 | Independence: 1-tile cache, unbounded, either order | covered: `tests/test_tiles.py:276`, `tests/test_native_tiles.py:288` | covered; plus workers, `tests/test_tile_gates.py:249` |
 
 ### Section 11: parity tests (Atlanta as 16, 64 and 256 tiles)
 
 | ID | Before | After |
 |---|---|---|
-| P1 build | partial: `check_build_parity` on fixture/grid (`tests/test_tiles.py:142`, `:496`); one Atlanta 64-tile run recorded in `docs/tile-usage.md:118`, no script, no 16/256 | Atlanta 16/64/256 measured (below) |
-| P2 search | partial: 60 random seed-52 Atlanta trips on 64 tiles (`benchmarks/native_tiles_atlanta.py`, `native/tiles.md:274`), 80 grid pairs (`tests/test_tiles.py:496`); no strata, no near-cut set | 4 x 1,000 stratified + 1,000 near-cut pairs, 3 cuts (below); harness tested `tests/test_tile_gates.py:361` |
+| P1 build | partial: `check_build_parity` on fixture/grid (`tests/test_tiles.py:142`, `:496`); one Atlanta 64-tile run (`docs/tile-usage.md:117`), no script, no 16/256 | Atlanta 16/64/256 measured (below) |
+| P2 search | partial: 60 random seed-52 Atlanta trips on 64 tiles (`benchmarks/native_tiles_atlanta.py`, `native/tiles.md:274`), 80 grid pairs (`tests/test_tiles.py:496`); no strata, no near-cut set | 4 x 1,000 stratified + 1,000 near-cut pairs, 3 cuts (below); harness tested `tests/test_tile_gates.py:354` |
 | P3 boundary turns | partial: fixture (`tests/test_tiles.py:169`, `:230`), random grid bans; crossing bans never counted on Atlanta | every crossing ban and ghost restricted entry, counted, 3 cuts (below) |
 | P4 snap | partial: 800 Atlanta endpoints (`native/tiles.md:310`), grid (`tests/test_tile_snap.py:82`) | 18,000 random + 2,000 within 10 m of a cut, per cut (below) |
 | P5 metrics | partial: f64 relative 1e-9 in the Atlanta benchmark | same, on every P2 pair with an identical path (below). Production f32/f16 columns do not exist: that half stays **open** |
-| P6 order | partial: cache size and query order (`tests/test_tiles.py:276`, `tests/test_native_tiles.py:288`); no multi-worker runner | 1 vs 2 workers, cache 0 / 64 MB / 2 GB, tile / random / input order: `tests/test_tile_gates.py:250`, `:264`; Atlanta below |
-| P7 profile | missing | **open: owned by the access/profile work** |
-| P8 traffic | missing; the builder computes traffic columns on the whole graph (`opennav/tiles/build.py:47`) | `build_tiles(metros=...)`: `tests/test_tile_gates.py:310`, `:326`; Atlanta below |
+| P6 order | partial: cache size and query order (`tests/test_tiles.py:276`, `tests/test_native_tiles.py:288`); no multi-worker runner | 1 vs 2 workers, cache 0 / 64 MB / 2 GB, tile / random / input order: `tests/test_tile_gates.py:249`, `:263`; Atlanta below |
+| P7 profile | missing at `c212efd`; since #108/#111 measured on the monolithic union package, 1,000 car + 1,000 hgv pairs identical to their oracles ([access-profiles.md](access-profiles.md)) | unchanged here; **tile-level P7 open** (the tile builder writes car tiles only) |
+| P8 traffic | missing at `c212efd`; #110 added national@1 (one anchor per metro) with stored columns tested on synthetic data (`tests/test_stream_build.py:218`), no ETAs, not on Atlanta | columns and ETAs: `tests/test_tile_gates.py:308`, `:318`; Atlanta below (columns and ETAs on alone-package snaps pass; independently snapped ETAs differ, R5) |
 
 ### Section 12: gates
 
 | Gate | Before | After |
 |---|---|---|
-| G2 build parity | partial: P1 as above; shuffled rebuild byte-identical on the fixture only (`tests/test_tiles.py:399`) | Atlanta P1 and shuffled-parquet rebuild (below) |
+| G2 build parity | partial: P1 as above; shuffled rebuild byte-identical on the fixture only (`tests/test_tiles.py:399`); #110 measured the Atlanta shuffle (`docs/tile-usage.md:128`) | P1 on 3 cuts and the shuffle for both builders, re-measured (below). **Not met by one builder** |
 | G3 correctness | partial: fixture car items green; P2/P3/P4 not at design scale | car items as above; P2/P3/P4 measured (below); hgv items open |
-| G4 shortcut validity | partial: Rust prototype overlay negatives (`native/tests/handbuilt.rs:138`, `native/src/parity.rs:274`, `:319`); tile sidecar refused only params changes and byte tampering | all negative tests (`tests/test_tile_gates.py:95-173`); unpacked-edge check over 10,000+ Atlanta routes (below) |
+| G4 shortcut validity | partial: Rust prototype overlay negatives (`native/tests/handbuilt.rs:138`, `native/src/parity.rs:274`, `:319`); tile sidecar refused only params changes and byte tampering | all negative tests (`tests/test_tile_gates.py:94-172`); unpacked-edge check over 12,035 Atlanta routes per cut (below) |
 | G5 determinism | partial (P6 partial) | measured (below) |
 
 ## Atlanta results
 
-RESULTS_PLACEHOLDER
+All numbers here were **measured** in a single run of each phase. Host: Windows 11 laptop with 8 logical
+cores, shared with three other agents throughout, so wall times are contended and
+indicative only. Input: the local Atlanta `graph.pkl` and `segments.parquet` (1,010,903 edges, 435,503
+nodes, 1,838,541 turn arcs). Corpus seed 56; raw JSON is under `ROOT/gates/`. Packages t16, t64 and t256
+are the in-memory builder's (`benchmarks.native_tiles_atlanta build`), each with the prepared sidecar
+(fine bounds, snap blocks, exact transit cores). The native router used a 64 MB page cache. Code: this
+branch. P8, the streaming half of G2 and the t256 routing ran after the rebase on `06bfa9e`. The corpus,
+the oracle, P1, P6, the in-memory half of G2 and the t16/t64 routing ran on the same changes before the
+rebase. The rebase added only ledger hooks and bounded readers to the code those phases use, and
+`engine/profile.py`, which the sidecar key hashes, is identical.
+No result was dropped from a denominator. Every exclusion and tie is counted below.
+
+### Summary
+
+| Test / gate | Result | Exact counts |
+|---|---|---|
+| P1 build | **pass**, 3 cuts | 0 missing, extra, duplicate or unresolved edges, nodes, arcs or ghosts; every field difference 0 |
+| P2 search | **pass**, 3 cuts (ties listed) | 5,000 pairs per cut: 4,999 identical + 1 exact-tie equal-cost alternative; 0 snap differences, 0 missing |
+| P3 boundary turns | **pass**, 3 cuts (ties listed) | t16 425 cases: 419 + 2 ties + 4 same failure; t64 901: 892 + 4 + 5; t256 1,898: 1,888 + 5 + 5 |
+| P4 snap | **pass**, 3 cuts | 18,000 random: 17,991 identical + 9 no road in both; 2,000 within 10 m of each cut: 2,000 identical; 0 ties, 0 differences |
+| P5 metrics (f64) | **pass** | 4,999 identical-path pairs per cut: max relative ETA error 2.4e-16, distance 0, 0 over 1e-9. f32/f16 columns do not exist (open) |
+| P6 / G5 determinism | **pass** | 10,000 trips x 6 configurations, one SHA-256 digest, 0 differing trips |
+| P7 | not in this lane | monolithic: [access-profiles.md](access-profiles.md); tile-level open |
+| P8 traffic | **columns pass; ETAs pass on matched snaps; independently snapped ETAs fail bitwise (R5)** | 1,010,903 Atlanta edges, 0 column differences; 5,000/5,000 identical with snaps moved by key; independent snaps 108/5,000 identical (4,896 snaps differ, 0 paths differ, max relative ETA difference 1.95e-5) |
+| G2 build parity | **not met by one builder** | in-memory (oracle order): P1 passes, shuffle 0/64 tiles identical. Streaming `--order canonical`: shuffle 64/64 identical, but it deviates from the oracle (#110) |
+| G3 correctness (car) | **pass** for P2/P3/P4 as above; hgv items open | |
+| G4 shortcut validity | **pass** | negative tests in CI; 12,035 routes per cut, 0 unpacked edges disallowed (package check), 0 outside the monolithic car graph |
+
+### P1 build parity (`p1-tN.json`)
+
+| Cut | Edges | Nodes | Arcs | Cross-tile arcs | Missing / extra / dup / unresolved | Field diffs | Check s |
+|---|---:|---:|---:|---:|---|---|---:|
+| 16 | 1,010,903 | 435,503 | 1,838,541 | 13,152 | 0 / 0 / 0 / 0 | all 0 | 73.6 |
+| 64 | 1,010,903 | 435,503 | 1,838,541 | 27,973 | 0 / 0 / 0 / 0 | all 0 | 62.3 |
+| 256 | 1,010,903 | 435,503 | 1,838,541 | 57,593 | 0 / 0 / 0 / 0 | all 0 | 69.2 |
+
+### P2 search, P5 metrics
+
+The corpus has 4 strata of 1,000 pairs each, by number of cut crossings on the 64-tile oracle path (0, 1,
+2, 3 or more). It also has 1,000 pairs whose origin is within 50 m of a 64-tile cut (swapped with the
+destination half the time). Origins are random graph nodes jittered by up to 0.0002 degrees, inside the
+Atlanta region box. The trip length is log-uniform between 150 m and 40 km, and narrows to 0.8-9 km once
+stratum 0 or 3+ is full; the destination is at that distance in a random direction. Pairs alternate free
+flow and traffic. A traffic departure falls at a random minute between 05:00 and 22:00, on a Wednesday
+(80 %) or a Saturday (20 %). Generation drew 7,820 candidates and rejected
+2,820: 109 with no road within the snap radius at an endpoint, 127 unreachable in the oracle, and 2,584
+whose stratum was already full. Rejections happen before the test and are listed here, not hidden. The
+near-cut set took 26,541 point draws. A pair matches when the snaps are the same and the edge path, cost,
+ETA and distance are equal (cost within 1e-3 s, ETA and distance within 1e-9 relative). A different path
+of equal cost is reported as an equal-cost alternative.
+
+| Cut | Set | n | Match | Equal-cost alt. | Snap differs | Missing | Crossings on this cut (0 / 1 / 2 / 3+) |
+|---|---|---:|---:|---:|---:|---:|---|
+| 16 | strata 0, 1, 2 | 3,000 | 3,000 | 0 | 0 | 0 | by stratum: 967/17/9/7, 573/393/17/17, 369/356/235/40 |
+| 16 | stratum 3+ | 1,000 | 999 | 1 | 0 | 0 | 89/171/230/510 |
+| 16 | near cut | 1,000 | 1,000 | 0 | 0 | 0 | 445/235/136/184 |
+| 64 | strata 0, 1, 2 | 3,000 | 3,000 | 0 | 0 | 0 | as stratified |
+| 64 | stratum 3+ | 1,000 | 999 | 1 | 0 | 0 | 0/0/0/1,000 |
+| 64 | near cut | 1,000 | 1,000 | 0 | 0 | 0 | 154/292/166/388 |
+| 256 | strata 0, 1, 2 | 3,000 | 3,000 | 0 | 0 | 0 | by stratum: 642/186/113/59, 34/319/260/387, 17/53/230/700 |
+| 256 | stratum 3+ | 1,000 | 999 | 1 | 0 | 0 | 2/8/13/977 |
+| 256 | near cut | 1,000 | 1,000 | 0 | 0 | 0 | 133/241/142/484 |
+
+The single tie (`p2:3314`, 81 edges each way) is a different path with the same cost and ETA to the bit;
+distances differ by 3.6e-12 m. It is listed rather than counted as a match.
+
+P5 (f64 columns): on the 4,999 identical-path pairs per cut, the worst relative ETA difference was
+1.3e-16 at t16 and 2.4e-16 at t64 and t256. The worst distance difference was 0, and 0 pairs exceeded 1e-9.
+
+### P3 boundary turns
+
+The cases are every turn ban that crosses the cut and every ghost restricted entry of each cut. Each case
+is routed between the midpoints of its from-edge and to-edge; the comparison rules are as in P2.
+
+| Cut | Crossing bans | Ghost restricted entries | Cases | Match | Equal-cost alt. | Same failure (unreachable in both) |
+|---|---:|---:|---:|---:|---:|---:|
+| 16 | 21 | 404 | 425 | 419 | 2 | 4 |
+| 64 | 48 | 853 | 901 | 892 | 4 | 5 |
+| 256 | 114 | 1,784 | 1,898 | 1,888 | 5 | 5 |
+
+Every equal-cost alternative in P2 and P3 is an exact tie: |Δcost| ≤ 5.7e-14 s, |ΔETA| ≤ 1.5e-14 s and
+|Δdistance| ≤ 3.7e-12 m. P3 mismatches: 0.
+
+### P4 snap
+
+These are the same points on every cut. The tile snap must equal the oracle's (edges, fractions within
+1e-6, distance). A difference where the tile snap flags a tie would be listed separately; there were none.
+
+| Cut | Set | n | Identical | No road in both | Tie-flagged diff | Differs | Outcome differs |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 16, 64, 256 (each) | random (graph nodes jittered by up to 0.0002 deg) | 18,000 | 17,991 | 9 | 0 | 0 | 0 |
+| 16, 64, 256 (each) | within 10 m of that cut | 2,000 | 2,000 | 0 | 0 | 0 | 0 |
+
+### G4 shortcut validity (unpacked edges)
+
+Every route the native sidecar router returned was checked, on each cut. The routes are 5,000 P2 pairs,
+5,000 extra random pairs and 2,094 P3 cases, 12,094 items in all. 12,035 routed. The other 59 are 2 with
+no road and 51 unreachable among the random pairs, plus 6 P3 cases unreachable in both. Each route was
+checked by `PathChecker`, against the package: every edge is a stored routable edge of its tile, and every
+consecutive pair is a stored turn arc. It was also checked against the monolithic car graph's edge and
+turn sets.
+
+| Cut | Routes checked | Disallowed (package) | Disallowed (monolith) | Route wall s | CPU s | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| 16 | 12,035 | 0 | 0 | 4,186 | 3,157 | 626 MiB |
+| 64 | 12,035 | 0 | 0 | 881 | 408 | 626 MiB |
+| 256 | 12,035 | 0 | 0 | 813 | 706 | 625 MiB |
+
+The 16-tile cut is slow because each tile's pages and transit core are about 20 MB, so a 64 MB page cache
+churns. That is a speed observation, not a gate. How many of these routes used at least one transit-core
+shortcut was not counted. The negative tests (wrong profile, tampered tile, stale params/time/cost model,
+dropped or forged key) are the CI tests listed in the gap table.
+
+### P6 / G5 determinism (`p6.json`, 64 tiles)
+
+The trips are the 10,000 P2 and random pairs: 9,947 routed, 2 no road, 51 unreachable, the same in every
+run. The digest is SHA-256 over status, edge keys and the bits of cost, distance, duration and the two
+end fractions.
+
+| Configuration | Wall s | Digest |
+|---|---:|---|
+| 1 worker, 64 MB, tile order | 517.2 | `e9263972…7550` |
+| 2 workers, 64 MB, tile order | 263.6 | same |
+| 1 worker, 0 B cache | 3,441.1 | same |
+| 1 worker, 2 GB cache (unbounded) | 236.4 | same |
+| 1 worker, 64 MB, random order | 237.1 | same |
+| 2 workers, 64 MB, input order, chunk 97 | 122.3 | same |
+
+Bitwise equal: **yes** (0 differing trips in every configuration). The wall times are contended and not a
+speed claim.
+
+### P8 traffic (`p8.json`, national@1)
+
+All packages were built with the streaming builder at the 64-tile size.
+
+| Package | Input | Mode | Edges | Atlanta lat0 / package `proj_lat0` |
+|---|---|---|---:|---|
+| alone | Atlanta parquet | national@1, anchor `atlanta` | 1,010,903 | 33.818113 / 33.818113 |
+| both | Atlanta + synthetic metro (4,900 rows: 50 x 50 grid, 100 m, primary/secondary, at 33.75 N, 82.30 W) | national@1, anchors `atlanta`, `synthetic` | 1,020,703 | 33.818113 / 33.8168634 |
+| both-global | the same two files | `--order canonical`, one global traffic model | 1,020,703 | - / 33.8168634 |
+
+Stored traffic columns of the 1,010,903 Atlanta edges, by key, bit for bit against `alone`:
+
+* `both`: 0 missing; 0 differences in `urban`, `inbound` and `dist_core_km`. The 9,800 synthetic edges
+  all have their own non-zero `urban`.
+* `both-global` (contrast, R4): `urban` differs on 999,225 edges, `inbound` and `dist_core_km` on all
+  1,010,903.
+
+ETAs on the 5,000 P2 pairs (all routed in `alone`):
+
+| Against `alone` | Snaps | Compared | Identical (path, ETA, distance) | Path differs | ETA differs | Max relative ETA diff |
+|---|---|---:|---:|---:|---:|---:|
+| both | `alone`'s snaps, moved by edge key | 5,000 | **5,000** | 0 | 0 | 0 |
+| both | snapped independently | 5,000 | 108 | 0 | 4,892 (4,896 snaps differ) | 1.95e-5 |
+| both-global | `alone`'s snaps, moved by edge key (first 1,000) | 1,000 | 504 | 0 | 496 | 6.4e-2 |
+| both-global | snapped independently (first 1,000) | 1,000 | 14 | 0 | 986 | 6.4e-2 |
+
+The traffic model meets P8. End to end, P8 as written ("Atlanta ETAs unchanged") **fails bitwise**: a
+second metro moves the package's global `proj_lat0`, the router snaps with it, and the snap fractions
+shift. Paths never changed, and ETAs moved by at most 1.95e-5 relative. Diagnostic run on 200 trips:
+opening `both` with `alone`'s `proj_lat0` gave 200/200 identical snaps and routes. The fix belongs to
+design R5: snap with the anchor's own `lat0`, which national@1 already records (`traffic_domains[].lat0`
+and `tiles[].proj_lat0`). That is router and builder work and is **open**.
+
+### G2 rebuild from shuffled parquet (`g2.json`, seed 56, 64 tiles)
+
+| Builder | Original vs shuffled | Manifest hash | P1 against the oracle |
+|---|---|---|---|
+| in-memory `build_tiles_from_parquet` (oracle row-order semantics) | **0 / 64** tiles identical | differs | passes (above) |
+| streaming `--order canonical` | **64 / 64** tiles identical | equal | does not pass: 86,519 node coordinates, 168 node keys and the Morton cuts differ from the oracle (measured by #110, `docs/tile-usage.md:136`) |
+
+Why the oracle-order build moves: `engine/graph.build_graph` takes a node's coordinates from the first
+segment end that touches the connector, in file order. 87,304 of 435,350 common nodes moved (median
+1.8 cm, max 2.6 m), which moves the Morton cuts. `CostModel.urban` sums in edge order, so 993,452 edges
+differ by at most 1e-15. 153 node keys differ, all on nodes without a car edge, whose key hashes their
+coordinates. Builds: in-memory 434.7 s and 342.8 s (these used the pre-#108 builder: 2,254 x-edges
+against 2,556 now; the car graph is the same); streaming 81.5 s and 79.7 s with 2 workers. G2 needs one
+builder that both reproduces the oracle and is order-independent. That means making the oracle's choices
+canonical in `engine/graph.py` (a car-semantics change of up to 2.6 m in node positions), which needs a
+decision by the owner. **Open.**
+
+### Still open
+
+* Tile-level `hgv@1` (section 10 items and P7 on tiles): the tile builder writes car tiles only.
+* P5 for production f32/f16 columns: they do not exist; only the f64 half is measured.
+* No runtime allowed-edge assertion in the router (design 7.5); the check is a test and benchmark tool.
+* G2 as above; P8 end-to-end bitwise (R5 per-anchor projection latitude).
+* Atlanta only: nothing here is measured at multi-state or national scale.
 
 ## Reproduce
 

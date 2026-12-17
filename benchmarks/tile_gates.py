@@ -10,7 +10,7 @@ prepared sidecar ROOT/tN-pages). Every phase runs in its own process and writes 
     python -m benchmarks.tile_gates matched ROOT            # oracle on tile snaps where snaps differed
     python -m benchmarks.tile_gates p1 ROOT --tiles 64
     python -m benchmarks.tile_gates p6 ROOT                 # 1 vs 2 workers, cache sizes, order (G5)
-    python -m benchmarks.tile_gates p8 ROOT                 # second synthetic metro in the same package
+    python -m benchmarks.tile_gates p8 ROOT                 # national@1: a second synthetic metro, same package
     python -m benchmarks.tile_gates g2 ROOT                 # rebuild from shuffled parquet, byte-identical
     python -m benchmarks.tile_gates report ROOT
 
@@ -575,97 +575,137 @@ def synthetic_metro(lat0=33.75, lon0=-82.30, n=50, step_m=100.0):
     return rows
 
 
+def _stream(pqt, root, **kw):
+    """Streaming builder at the 64-tile size, gentle on a shared host (2 workers, 1 GB)."""
+    from opennav.tiles.stream import build_tiles_streaming
+    if (root / "manifest.json").exists():
+        return None
+    t0 = perf_counter()
+    build_tiles_streaming(pqt, root, tile_target_edges=16_000, workers=2, memory_mb=1024, log=lambda *_: None,
+                          **kw)
+    return perf_counter() - t0
+
+
+def _key_index(store):
+    import numpy as np
+    keys, tiles, locs = [], [], []
+    for t in range(store.n_tiles):
+        k = np.array(store.load(t).c["edge_key"])
+        keys.append(k)
+        tiles.append(np.full(len(k), t, dtype=np.int64))
+        locs.append(np.arange(len(k), dtype=np.int64))
+    keys, tiles, locs = (np.concatenate(v) for v in (keys, tiles, locs))
+    order = np.argsort(keys)
+    keys, tiles, locs = keys[order], tiles[order], locs[order]
+
+    def where(k):
+        i = int(np.searchsorted(keys, k))
+        if i >= len(keys) or int(keys[i]) != k:
+            raise KeyError(k)
+        return int(tiles[i]), int(locs[i])
+    return where
+
+
 def p8(args):
-    """Atlanta inside a package that also holds a second (synthetic, denser) metro: Atlanta's stored traffic
-    columns and ETAs, with per-metro columns (`metros=`) and, for contrast, with whole-graph columns."""
+    """Design P8 on the production path (national@1: `--order canonical --traffic anchored`, docs/tile-usage.md):
+    Atlanta built alone vs Atlanta inside a package that also holds a second, denser synthetic metro (its own
+    anchor). Atlanta's stored traffic columns must be bit-identical by edge key, and P2 ETAs unchanged, both
+    with independent snaps and with the alone-package snaps translated by key. For contrast, the global
+    traffic model (`--order canonical`, one normaliser) on the same two-metro input."""
     import numpy as np
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from opennav.engine.graph import build_graph
-    from opennav.tiles import TileStore, build_tiles
-    from opennav.tiles.metro import concat_graphs
+    from opennav.data.regions import REGIONS
+    from opennav.engine.native import region_dir
+    from opennav.tiles import TileStore
     from opennav.tiles.native import NativeTileRouter
     from opennav.tiles.native_pages import prepare_pages
-    from opennav.tiles.snap import write_snap_order
     out = _gates(args.root)
     doc = json.loads((out / "corpus.json").read_text())
-    work = Path(args.root) / "p8"
+    work = Path(args.root) / "p8n"
     work.mkdir(exist_ok=True)
     t0 = perf_counter()
-    atl = _graph()
+    src = region_dir("atlanta") / "segments.parquet"
+    syn_rows = synthetic_metro()
     syn_pq = work / "synthetic.parquet"
-    pq.write_table(pa.Table.from_pylist(synthetic_metro()), syn_pq)
-    syn = build_graph(syn_pq, log=lambda *_: None)
-    both = concat_graphs(atl, syn)
-    pad = 1e-9
-    atl_box = (float(atl.node_lon.min()) - pad, float(atl.node_lat.min()) - pad,
-               float(atl.node_lon.max()) + pad, float(atl.node_lat.max()) + pad)
-    syn_box = (float(syn.node_lon.min()) - pad, float(syn.node_lat.min()) - pad,
-               float(syn.node_lon.max()) + pad, float(syn.node_lat.max()) + pad)
-    metros = [("atlanta", atl_box), ("synthetic", syn_box)]
-    pkgs = {"per-metro": work / "both-per-metro", "whole-graph": work / "both-whole-graph"}
-    rep = dict(synthetic_edges=syn.n_edges, synthetic_nodes=syn.n_nodes, atlanta_box=atl_box, synthetic_box=syn_box)
-    for name, root in pkgs.items():
-        if not (root / "manifest.json").exists():
-            build_tiles(both, root, tile_target_edges=16_000, metros=metros if name == "per-metro" else None,
-                        log=lambda *_: None)
-            write_snap_order(both, root)
-        if not (work / f"{name}-pages" / "index.json").exists():
-            prepare_pages(TileStore(root), work / f"{name}-pages", fine_bounds=True, snap_index=True, transit_core=True)
-    del both, syn, atl
+    if not syn_pq.exists():
+        pq.write_table(pa.Table.from_pylist(syn_rows), syn_pq)
+    lons = [x for r in syn_rows for x in _wkb_xy(r["geometry"])[0::2]]
+    lats = [y for r in syn_rows for y in _wkb_xy(r["geometry"])[1::2]]
+    syn_box = (min(lons) - 1e-4, min(lats) - 1e-4, max(lons) + 1e-4, max(lats) + 1e-4)
+    atl_box = tuple(REGIONS["atlanta"])
+    assert not (syn_box[0] <= atl_box[2] and syn_box[2] >= atl_box[0] and syn_box[1] <= atl_box[3]
+                and syn_box[3] >= atl_box[1]), "the synthetic metro must not meet the Atlanta anchor"
+    anchors = [("atlanta", atl_box), ("synthetic", syn_box)]
+    pkgs = {"alone": (src, dict(national=True, anchors=anchors[:1])),
+            "both": ([src, syn_pq], dict(national=True, anchors=anchors)),
+            "both-global": ([src, syn_pq], dict(order="canonical"))}
+    rep = dict(synthetic_rows=len(syn_rows), atlanta_anchor=atl_box, synthetic_anchor=syn_box, builds={})
+    for name, (pqt, kw) in pkgs.items():
+        root = work / name
+        secs = _stream(pqt, root, **kw)
+        pages = work / f"{name}-pages"
+        if not (pages / "index.json").exists():
+            t1 = perf_counter()
+            prepare_pages(TileStore(root), pages, fine_bounds=True, snap_index=True, transit_core=True)
+            rep["builds"][f"{name}-prepare_s"] = perf_counter() - t1
+        m = TileStore(root).manifest
+        rep["builds"][name] = dict(build_s=secs, tiles=len(m["tiles"]), totals=m["totals"],
+                                   proj_lat0=m["proj_lat0"], builder=m.get("builder"),
+                                   traffic_domains=m.get("traffic_domains"))
     # 1) stored columns of every Atlanta edge, by key, bit for bit
-    ref = _columns_by_key(TileStore(Path(args.root) / "t64"))
-    for name, root in pkgs.items():
-        got = _columns_by_key(TileStore(root))
+    ref = _columns_by_key(TileStore(work / "alone"))
+    for name in ("both", "both-global"):
+        got = _columns_by_key(TileStore(work / name))
         pos = np.searchsorted(got["key"], ref["key"])
-        found = (pos < len(got["key"])) & (got["key"][np.minimum(pos, len(got["key"]) - 1)] == ref["key"])
-        pos = np.minimum(pos, len(got["key"]) - 1)
-        diffs = {c: int((~found | (got[c][pos].view(np.int64) != ref[c].view(np.int64))).sum())
+        posc = np.minimum(pos, len(got["key"]) - 1)
+        found = (pos < len(got["key"])) & (got["key"][posc] == ref["key"])
+        diffs = {c: int((~found | (got[c][posc].view(np.int64) != ref[c].view(np.int64))).sum())
                  for c in ("urban", "inbound", "dist_core_km")}
+        extra = np.setdiff1d(got["key"], ref["key"])
+        rest = np.isin(got["key"], extra)
         rep[f"columns-{name}"] = dict(atlanta_edges=len(ref["key"]), missing=int((~found).sum()), differing=diffs,
-                                      proj_lat0=TileStore(root).proj_lat0)
-    rep["proj_lat0_atlanta_alone"] = TileStore(Path(args.root) / "t64").proj_lat0
-    # 2) ETAs: P2 pairs, independently snapped in each package, and on Atlanta-alone snaps translated by key
+                                      other_edges=int(rest.sum()),
+                                      other_edges_nonzero_urban=int((got["urban"][rest] != 0).sum()))
+    # 2) ETAs on the P2 pairs
     trips = doc["p2"][:args.limit] if args.limit else doc["p2"]
-    alone = NativeTileRouter(TileStore(Path(args.root) / "t64"), cache_bytes=64_000_000,
-                             pages=Path(args.root) / "t64-pages")
-    base = []
-    for t in trips:
-        base.append(_eta(alone, t))
-    for name, root in pkgs.items():
-        r = NativeTileRouter(TileStore(root), cache_bytes=64_000_000, pages=work / f"{name}-pages")
-        where = {}
-        for tid in range(r.store.n_tiles):
-            for local, k in enumerate(r.store.load(tid).c["edge_key"].tolist()):
-                where[k] = (tid, local)
-        indep = dict(compared=0, identical=0, eta_differs=0, snap_differs=0, max_rel_eta=0.0, status_differs=0)
-        matched_ = dict(compared=0, identical=0, eta_differs=0, max_rel_eta=0.0)
-        for t, b in zip(trips, base):
+    routers = {n: NativeTileRouter(TileStore(work / n), cache_bytes=64_000_000, pages=work / f"{n}-pages")
+               for n in pkgs}
+    base = [_eta(routers["alone"], t) for t in trips]
+    for name in ("both", "both-global"):
+        r, where = routers[name], _key_index(routers[name].store)
+        sample = trips if name == "both" else trips[:1000]
+        indep = dict(trips=len(sample), compared=0, identical=0, eta_differs=0, path_differs=0, snap_differs=0,
+                     status_differs=0, both_failed=0, max_rel_eta=0.0)
+        moved = dict(compared=0, identical=0, eta_differs=0, path_differs=0, max_rel_eta=0.0)
+        for t, b in zip(sample, base):
             got = _eta(r, t)
             if got["status"] != b["status"]:
                 indep["status_differs"] += 1
                 continue
             if b["status"] != "ok":
+                indep["both_failed"] += 1
                 continue
-            indep["compared"] += 1
-            if got["snaps"] != b["snaps"]:
-                indep["snap_differs"] += 1
-            same = (got["path"], got["duration_s"], got["distance_m"]) == (b["path"], b["duration_s"], b["distance_m"])
-            indep["identical"] += same
-            indep["eta_differs"] += got["duration_s"] != b["duration_s"]
-            indep["max_rel_eta"] = max(indep["max_rel_eta"], _rel(got["duration_s"], b["duration_s"]))
-            m = _eta(r, t, snaps=b["snap_objs"], where=where)
-            matched_["compared"] += 1
-            matched_["identical"] += (m["path"], m["duration_s"], m["distance_m"]) == \
-                (b["path"], b["duration_s"], b["distance_m"])
-            matched_["eta_differs"] += m["duration_s"] != b["duration_s"]
-            matched_["max_rel_eta"] = max(matched_["max_rel_eta"], _rel(m["duration_s"], b["duration_s"]))
-        rep[f"eta-{name}"] = dict(independent_snaps=indep, atlanta_snaps=matched_)
-    rep.update(trips=len(trips), base_status={s: sum(b["status"] == s for b in base) for s in ("ok", "no-road",
-                                                                                                "unreachable")},
+            for d, g in ((indep, got), (moved, _eta(r, t, snaps=b["snap_objs"], where=where))):
+                d["compared"] += 1
+                d["identical"] += (g["path"], g["duration_s"], g["distance_m"]) == \
+                    (b["path"], b["duration_s"], b["distance_m"])
+                d["eta_differs"] += g["duration_s"] != b["duration_s"]
+                d["path_differs"] += g["path"] != b["path"]
+                d["max_rel_eta"] = max(d["max_rel_eta"], _rel(g["duration_s"], b["duration_s"]))
+            indep["snap_differs"] += got["snaps"] != b["snaps"]
+        rep[f"eta-{name}"] = dict(independent_snaps=indep, alone_snaps_by_key=moved)
+    rep.update(trips=len(trips), base_status={s: sum(b["status"] == s for b in base)
+                                              for s in ("ok", "no-road", "unreachable")},
                seconds=perf_counter() - t0)
-    (out / "p8.json").write_text(json.dumps(rep))
+    (out / "p8.json").write_text(json.dumps(rep, default=str))
     return rep
+
+
+def _wkb_xy(blob):
+    import struct
+    n = struct.unpack_from("<I", blob, 5)[0]
+    return struct.unpack_from(f"<{2 * n}d", blob, 9)
 
 
 def _columns_by_key(store):
@@ -691,7 +731,7 @@ def _eta(router, t, snaps=None, where=None):
         except SnapError:
             return dict(status="no-road")
     else:
-        src, dst = (TileSnap(s.lat, s.lon, s.dist_m, [(EdgeRef(*where[e.key], e.key), f) for e, f in s.edges])
+        src, dst = (TileSnap(s.lat, s.lon, s.dist_m, [(EdgeRef(*where(e.key), e.key), f) for e, f in s.edges])
                     for s in snaps)
     res, _ = tile_result(router, src, dst, t["departure"], t["traffic"])
     res.update(snaps=[snap_sig(src), snap_sig(dst)], snap_objs=(src, dst))
@@ -699,7 +739,8 @@ def _eta(router, t, snaps=None, where=None):
 
 
 def g2(args):
-    """Build from the Atlanta parquet twice (original and shuffled row order): tiles must be byte-identical."""
+    """Build from the Atlanta parquet twice (original and shuffled row order): tiles must be byte-identical.
+    Measured for the in-memory builder (oracle row order) and for the streaming builder's `--order canonical`."""
     import pyarrow.parquet as pq
     import numpy as np
     from opennav.engine.native import region_dir
@@ -713,20 +754,28 @@ def g2(args):
         perm = np.random.default_rng(args.seed).permutation(table.num_rows)
         pq.write_table(table.take(perm), shuffled)
         del table
-    rep = {}
-    for name, pqt in (("original", src), ("shuffled", shuffled)):
-        root = work / name
-        if not (root / "manifest.json").exists():
-            t0 = perf_counter()
-            build_tiles_from_parquet(pqt, root, tile_target_edges=16_000, data_version="atlanta-g2",
-                                     log=lambda *_: None)
-            rep[f"{name}_build_s"] = perf_counter() - t0
-    ma, mb = (json.loads((work / n / "manifest.json").read_text()) for n in ("original", "shuffled"))
-    sa, sb = [t["sha256"] for t in ma["tiles"]], [t["sha256"] for t in mb["tiles"]]
-    rep.update(tiles=len(sa), tiles_b=len(sb), identical_tiles=sum(a == b for a, b in zip(sa, sb)),
-               differing_tiles=[i for i, (a, b) in enumerate(zip(sa, sb)) if a != b],
-               manifest_hash_equal=ma["manifest_hash"] == mb["manifest_hash"], totals=ma["totals"],
-               byte_identical=sa == sb)
+    prev = json.loads((_gates(args.root) / "g2.json").read_text()) if (_gates(args.root) / "g2.json").exists() else {}
+    rep = dict(shuffle_seed=args.seed)
+    for mode in ("in-memory", "streaming-canonical"):
+        r = dict(prev.get(mode, {}))
+        for name, pqt in (("original", src), ("shuffled", shuffled)):
+            root = work / (name if mode == "in-memory" else f"{mode}-{name}")
+            if not (root / "manifest.json").exists():
+                t0 = perf_counter()
+                if mode == "in-memory":
+                    build_tiles_from_parquet(pqt, root, tile_target_edges=16_000, data_version="atlanta-g2",
+                                             log=lambda *_: None)
+                else:
+                    _stream(pqt, root, order="canonical", data_version="atlanta-g2")
+                r[f"{name}_build_s"] = perf_counter() - t0
+        ma, mb = (json.loads((work / (n if mode == "in-memory" else f"{mode}-{n}") / "manifest.json").read_text())
+                  for n in ("original", "shuffled"))
+        sa, sb = [t["sha256"] for t in ma["tiles"]], [t["sha256"] for t in mb["tiles"]]
+        r.update(tiles=len(sa), tiles_b=len(sb), identical_tiles=sum(a == b for a, b in zip(sa, sb)),
+                 differing_tiles=[i for i, (a, b) in enumerate(zip(sa, sb)) if a != b],
+                 manifest_hash_equal=ma["manifest_hash"] == mb["manifest_hash"], totals=ma["totals"],
+                 byte_identical=sa == sb and ma["manifest_hash"] == mb["manifest_hash"])
+        rep[mode] = r
     (_gates(args.root) / "g2.json").write_text(json.dumps(rep))
     return rep
 

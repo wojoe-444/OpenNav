@@ -648,10 +648,18 @@ All gates are measured, reported with the commit, host, kernel, disk class, and 
    byte-identical to the in-memory builder on Atlanta. G2's shuffle clause fails for the oracle on real data
    and holds only in `--order canonical`.
 4. Two-tile fixture (section 10) with a pure-Python tile router (correctness only).
+   *Status:* every car item of section 10 is covered by tests (map in [tile-gates.md](tile-gates.md));
+   the `hgv@1` items wait for tile-level hgv.
 5. `Ledger` and `CgroupMeter` plus a measurement CLI (`opennav tiles measure`), usable on the
    monolithic engine to produce G0.
 6. Atlanta-as-N-tiles builder, snapping and parity tests P1-P6.
+   *Status:* P1-P6 measured on Atlanta at 16, 64 and 256 tiles, and P8 under national@1, with exact
+   counts in [tile-gates.md](tile-gates.md). Open: P5 for f32/f16 columns; P8 end to end (the global
+   `proj_lat0`, R5); G2 with one builder.
 7. Overlay builder + shortcut validity keys + negative tests (G4).
+   *Status:* the native sidecar (pages, bounds, transit cores) carries the 7.5 validity key and fails
+   closed. The negative tests are in CI, and 0 unpacked edges were disallowed in 12,035 Atlanta routes per
+   cut ([tile-gates.md](tile-gates.md)). Open: a runtime allowed-edge assertion, and hgv.
 8. Query kernel + multi-state package, G6/G7/G8 measurements (needs data download: **separate,
    approved step**, see 14).
 9. Batch CLI, package verify/diff tools, then #52's national run.
