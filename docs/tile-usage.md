@@ -111,11 +111,14 @@ working sets, which count shared DLL pages once per process, so the sum overstat
 | `build-streaming --workers 6 --memory-mb 2048` | 68.0 s | 1,439 MB (main 311, each worker ~211) | byte-identical: manifest and 64/64 tiles |
 | `build-streaming --workers 2 --memory-mb 600` | 117.2 s | 610 MB (main 257, workers 217) | byte-identical |
 | `build-streaming --workers 1 --memory-mb 600` | 203.3 s | 392 MB (one process) | byte-identical |
+| after #108 (`engine.access`, x-edges by `hgv@1`): `build` | 509.8 s | 2,292 MB | reference (2,556 x-edges) |
+| after #108: `build-streaming --workers 6 --memory-mb 2048` | 82.4 s | 1,417 MB | byte-identical: manifest and 64/64 tiles |
 
 G2/P1 on the streaming package: `check_build_parity` against a fresh `build_graph` of the same parquet passes
 (`parity_ok` true). Edges are 1,010,903/1,010,903, nodes 435,503/435,503 and arcs 1,838,541/1,838,541 (27,973
 cross-tile). Missing, extra, duplicate and unresolved counts are all 0, and every field difference is 0. The check
-took 297.9 s with a 2,357 MB peak; that is the check, not the build.
+took 297.9 s with a 2,357 MB peak; that is the check, not the build. It ran before #108, which left the car graph
+unchanged; the post-#108 package is byte-identical to the in-memory builder's.
 
 The 6-worker build measured 68.0 s, 67.3 s and 103.6 s in three runs (the host was saturated by other agents;
 the last run also sampled disk). Disk: spills plus package peaked at 476.5 MB (sampled every 0.6 s; the package
