@@ -67,23 +67,25 @@ whole directory can rewrite the manifest).
 
 ## Vehicle restrictions: what is preserved
 
-The oracle's `build_graph` drops car-denied edges and ignores `when.vehicle` rules. When built **from the parquet**
-(`build_tiles_from_parquet`), the tiles additionally keep, with the same piece enumeration:
+Access semantics live in `opennav/engine/access.py` (see [access-profiles.md](access-profiles.md)). The oracle's
+`build_graph` evaluates profile `car@1`, drops car-denied edges and ignores `when.vehicle` rules. When built **from
+the parquet** (`build_tiles_from_parquet`), the tiles additionally keep, with the same piece enumeration:
 
 * per car edge, the applicable rules carrying a `when.vehicle` predicate (height/width/length/weight/axle_count),
-  in stored order, with value/unit kept raw and `value_si` where the unit is understood
-  (`TileStore.load(t).vehicle_rules_of(local)`);
-* "x-edges": directed pieces the car may not use but a heavy vehicle may (small `heavy_access` prototype: mode
-  set `{motor_vehicle, vehicle, truck, hgv}`, same rule-order semantics), as **non-routable** records with
-  endpoints, length, class and rules (`tile.x_edges()`); manifest totals count them;
+  in stored order, with value/unit kept raw and `value_si` where the unit is understood (now including `st`,
+  the US short ton) (`TileStore.load(t).vehicle_rules_of(local)`);
+* "x-edges": directed pieces `car@1` denies but `hgv@1` allows (hgv/truck modes, vehicle predicates evaluated
+  for a 4.0 m / 20 t truck), as **non-routable** records with endpoints, length, class and rules
+  (`tile.x_edges()`); manifest totals count them;
 * a count of turn bans with `when.vehicle`.
 
-**Limits, stated plainly:** there is no truck router and `heavy_access` is not the design's `hgv@1`
-(no timed/conditional evaluation, vehicle predicates preserved but not evaluated); x-edges carry no geometry or
-node keys, only endpoints; per-ban vehicle conditions are not stored (the oracle's ban set has no provenance), only
-counted, and `car@1` still applies vehicle-conditioned bans to cars as the oracle does (tested, documented, not
-endorsed); `build_tiles(graph)` without the parquet preserves nothing of this (manifest says
-`vehicle_metadata: absent-or-none-found`).
+**Limits, stated plainly:** the tile router is car only. A routable hgv graph exists only monolithically
+(`engine.union.build_union(...).view("hgv@1")`, or `build_graph(parquet, profile=HGV1)`); the tile package does not
+yet store hgv arcs, bans or node context, so tile-level P7 waits for the streaming builder (work-plan step 3).
+x-edges carry no geometry or node keys, only endpoints; per-ban vehicle conditions are not stored in tiles (the
+oracle's ban set has no provenance), only counted, and `car@1` still applies vehicle-conditioned bans to cars as the
+oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the parquet preserves nothing of this
+(manifest says `vehicle_metadata: absent-or-none-found`).
 
 ## Deviations from the design (deliberate)
 

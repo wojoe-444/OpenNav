@@ -329,11 +329,45 @@ def test_search_is_pinned(town):
 
 
 # --------------------------------------------------------------------------- Atlanta (opt-in)
-ATLANTA = {
-    "parquet_sha256": "PENDING",
-    "pieces": None, "allowed": None, "access_digest": "PENDING",
-    "edges": 1010903, "bans": None, "graph_digest": "PENDING", "banned_digest": "PENDING",
+ATLANTA = {  # frozen with the code at c212efd on the local Atlanta segments (357,000 rows)
+    "parquet_sha256": "9920b7a2ba255e2d79fa8f753d7811680635148121176e1174a68dce60a15be0",
+    "pieces": 1083348, "allowed": 1010903,
+    "access_digest": "866e155e6b56ba231599498e14c79ee530142a9af7e635c1ddbd3271e7859b8c",
+    "edges": 1010903, "bans": 4209,
+    "graph_digest": "10c9107f4a17f8673b35b932ccadf5a87e0fd2aa0aa21f300a206b766a252bcc",
+    "banned_digest": "3b9833fd6668f7193f839d1506d5b356b594b472e0e2b8030e06f9dc52d23006",
 }
+
+
+def piece_directions(seg_path):
+    """(segment id, piece, direction, rules, mid) for every directed piece `build_graph` evaluates,
+    in build order (same enumeration and skips as build_graph)."""
+    from opennav.engine import graph as G
+    rows = pq.read_table(seg_path, columns=["id", "class", "connectors", "access_restrictions", "geometry"]).to_pylist()
+    for r in rows:
+        if r["class"] not in G.CLASS_CODE:
+            continue
+        conns = r["connectors"] or []
+        if len(conns) < 2:
+            continue
+        try:
+            coords = G._wkb_linestring(r["geometry"])
+        except ValueError:
+            continue
+        if len(coords) < 2:
+            continue
+        seglen = G.haversine(coords[:-1, 1], coords[:-1, 0], coords[1:, 1], coords[1:, 0])
+        cum = np.concatenate([[0.0], np.cumsum(seglen)])
+        conns = sorted(conns, key=lambda x: x["at"])
+        fracs = [float(x["at"]) for x in conns]
+        for pi, piece in enumerate(G._split_line(coords, cum, fracs)):
+            if conns[pi]["connector_id"] == conns[pi + 1]["connector_id"]:
+                continue
+            if float(G.haversine(piece[:-1, 1], piece[:-1, 0], piece[1:, 1], piece[1:, 0]).sum()) <= 0.01:
+                continue
+            mid = 0.5 * (fracs[pi] + fracs[pi + 1])
+            for d in ("forward", "backward"):
+                yield r["id"], pi, d, r["access_restrictions"], mid
 
 
 def _atlanta_segments() -> Path:
@@ -348,6 +382,10 @@ def test_atlanta_golden():
         pytest.skip("Atlanta segments not present (opennav data build --region atlanta)")
     if hashlib.sha256(seg_path.read_bytes()).hexdigest() != ATLANTA["parquet_sha256"]:
         pytest.skip("local Atlanta segments differ from the parquet the golden digests were frozen on")
+    res = [[sid, pi, d, *car_access(rules, mid, d)] for sid, pi, d, rules, mid in piece_directions(seg_path)]
+    assert (len(res), sum(1 for x in res if x[3])) == (ATLANTA["pieces"], ATLANTA["allowed"])
+    assert jdigest(res) == ATLANTA["access_digest"]
+    del res
     g = build_graph(seg_path, log=lambda *_: None)
     assert (g.n_edges, len(g.banned)) == (ATLANTA["edges"], ATLANTA["bans"])
     assert graph_digest(g) == ATLANTA["graph_digest"]
