@@ -124,6 +124,10 @@ measurement on `workflow_dispatch` or when a PR gets the `measure-atlanta` label
 
 ## Measured on Atlanta
 
+The WSL2 VM on this dev machine is the qualifying Linux host for G9 (owner decision, 17 Dec 2026). Its setup, an
+Atlanta G6 check at `8d19bb5` (pass at 308-310 MB, **after setting `read_ahead_kb=128`**; WSL2's default 8 MB
+readahead adds about 100 MB of library page cache) and the G9 commands are in [wsl-host.md](wsl-host.md).
+
 The two hosts used **different Atlanta builds**. Windows used the local build of 11 Dec 2026 (1,010,903 directed
 edges, 435,503 nodes). The Linux job downloaded Overture afresh (1,014,785 edges, 437,087 nodes). Each host sampled
 its own 100 trips (seed 52, `native_tiles_atlanta` corpus, distinct minutes from 08:15). Compare within a host only.
@@ -243,5 +247,6 @@ reads are a no-op change; its schedule changed). Atlanta is 1.0 M edges and 100 
   `pgmajfault` does not count `pread`. The read volume per trip at national scale is G8's question.
 * Worker processes are spawned (Windows) or forked from a numpy-free coordinator (Linux default), so the
   interpreter is not shared between workers (runtime line about 54 MB anon per worker on Linux, 93 MB commit on Windows).
-* No disk-throughput measurement: disk class is reported, not speed (G8 needs it).
+* No disk-throughput measurement: disk class is reported, not speed (G8 needs it). A first cold-read check of the
+  WSL2 host (contended, so not a sustained rate) is in [wsl-host.md](wsl-host.md).
 * A single 100-trip Atlanta run is not national evidence and says nothing about G7/G9.
