@@ -651,6 +651,9 @@ class QueryPages:
         self.decoded = OrderedDict()
         self.resident = self.hits = self.evictions = 0
         self.transit_cache = OrderedDict()
+        # Pointer to each resident search core's page (null otherwise), so the kernel can sweep a run of
+        # resident cores without a round trip per sweep. Kept in step with `transit_cache`.
+        self.core_table = (ct.c_void_p * store.n_tiles)() if self.transit_entries is not None else None
         self.transit_resident = self.transit_reads = self.transit_bytes_read = 0
         self.transit_hits = self.transit_evictions = 0
         self._pages_stream = None
@@ -752,7 +755,9 @@ class QueryPages:
                 self.resident -= self.pages[victim][1]
                 self.evictions += 1
             elif self.transit_cache:
-                _, (size, _) = self.transit_cache.popitem(last=False)
+                (kind, owner), (size, _) = self.transit_cache.popitem(last=False)
+                if kind == 'core':
+                    self.core_table[owner] = None
                 self.transit_resident -= size
                 self.transit_evictions += 1
             else:
@@ -799,6 +804,8 @@ class QueryPages:
             self.trim(available - size, pinned=pinned)
             if self.resident + self.transit_resident + size <= available:
                 self.transit_cache[key] = (size, obj)
+                if kind == 'core':
+                    self.core_table[owner] = ct.addressof(obj.page)
                 self.transit_resident += size
         return obj
 

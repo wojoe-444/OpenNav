@@ -1433,6 +1433,7 @@ pub struct QueryV2 {
     group_dist: Vec<f64>,
     group_done: Vec<bool>,
     group_heap: IndexedHeap,
+    local_heap: IndexedHeap, // scratch for the endpoint tiles' local Dijkstras
     group_mark: Vec<u32>, // per group: epoch of the current exit scan / tile resolution
     mark_epoch: u32,
     /// Profile counters, see `opennav_tiles_v2_stats_v1`.
@@ -1471,6 +1472,7 @@ impl QueryV2 {
             group_dist: Vec::new(),
             group_done: Vec::new(),
             group_heap: IndexedHeap::new(),
+            local_heap: IndexedHeap::new(),
             group_mark: Vec::new(),
             mark_epoch: 0,
             stats: [0; STATS],
@@ -1534,7 +1536,9 @@ impl QueryV2 {
 
         let mut dist = vec![f64::INFINITY; slots];
         let mut next_edge = vec![NONE; slots];
-        let mut heap = BinaryHeap::with_capacity(256);
+        // Indexed heap: the same pop order as a lazily deleted `BinaryHeap<Item>`, without stale entries.
+        let mut heap = std::mem::take(&mut self.local_heap);
+        heap.reset(slots);
         for end in &self.targets {
             if end.edge.tile == page.tile {
                 let e = end.edge.local as usize;
@@ -1545,19 +1549,13 @@ impl QueryV2 {
                 if d0 < dist[e] {
                     dist[e] = d0;
                     next_edge[e] = NONE;
-                    heap.push(Item {
-                        cost: d0,
-                        node: e as u32,
-                    });
+                    heap.push_or_decrease(e as u32, d0);
                 }
             }
         }
 
-        while let Some(Item { cost, node }) = heap.pop() {
+        while let Some((cost, node)) = heap.pop() {
             let v = node as usize;
-            if cost > dist[v] {
-                continue;
-            }
             self.expansions += 1;
             if v < edges {
                 let s = rev_off[v] as usize;
@@ -1568,14 +1566,12 @@ impl QueryV2 {
                     if nd < dist[u] {
                         dist[u] = nd;
                         next_edge[u] = v as u32;
-                        heap.push(Item {
-                            cost: nd,
-                            node: u as u32,
-                        });
+                        heap.push_or_decrease(u as u32, nd);
                     }
                 }
             }
         }
+        self.local_heap = heap;
 
         let ghost_dist = dist[edges..slots].to_vec();
         let local_dist = dist[..edges].to_vec();
@@ -1923,7 +1919,8 @@ impl QueryV2 {
         let mut dist = vec![f64::INFINITY; edges];
         let mut pred_edge = vec![NONE; edges];
         let mut pred_start = vec![NONE; edges];
-        let mut heap = BinaryHeap::with_capacity(256);
+        let mut heap = std::mem::take(&mut self.local_heap);
+        heap.reset(edges);
 
         let st_idx = self.start_tiles.len() as u32;
         let gidx = self.goal_index[tile];
@@ -1968,10 +1965,7 @@ impl QueryV2 {
                         dist[v] = nd;
                         pred_edge[v] = NONE;
                         pred_start[v] = si as u32;
-                        heap.push(Item {
-                            cost: nd,
-                            node: v as u32,
-                        });
+                        heap.push_or_decrease(v as u32, nd);
                     }
                 }
             }
@@ -1994,11 +1988,8 @@ impl QueryV2 {
         }
 
         let mut exit_arrivals: Vec<(u32, u32, f64, u32)> = Vec::new();
-        while let Some(Item { cost, node }) = heap.pop() {
+        while let Some((cost, node)) = heap.pop() {
             let u = node as usize;
-            if cost > dist[u] {
-                continue;
-            }
             if cost >= self.best {
                 break;
             }
@@ -2046,13 +2037,11 @@ impl QueryV2 {
                     dist[v] = nd;
                     pred_edge[v] = u as u32;
                     pred_start[v] = NONE;
-                    heap.push(Item {
-                        cost: nd,
-                        node: v as u32,
-                    });
+                    heap.push_or_decrease(v as u32, nd);
                 }
             }
         }
+        self.local_heap = heap;
 
         self.start_tiles.push(StartTile {
             tile: page.tile,
@@ -2503,6 +2492,52 @@ unsafe extern "C" fn opennav_tiles_v2_step_core_v1(
     })
 }
 
+/// Sweep tiles for as long as the next tile has a resident search core in `cores` (one pointer per tile,
+/// null when not resident), without returning to the caller between sweeps. Starts from `report.next` (the
+/// last report), appends each swept tile to `swept` (at most `cap`) and writes the count to `n_swept`. It
+/// stops when the search ends, when the next tile has no resident core, or when `swept` is full; `report`
+/// then describes the state exactly as after the last single step.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_run_cores_v1(
+    handle: *mut QueryV2,
+    cores: *const *const CorePage,
+    n_tiles: usize,
+    alpha: f64,
+    beta: f64,
+    swept: *mut u32,
+    cap: usize,
+    n_swept: *mut usize,
+    report: *mut ReportV2,
+) -> i32 {
+    status(|| {
+        let q = &mut *handle;
+        *n_swept = 0;
+        if n_tiles != q.work.len() || cores.is_null() || (cap > 0 && swept.is_null()) {
+            return Err(INVALID);
+        }
+        let table = slice::from_raw_parts(cores, n_tiles);
+        let out = if cap == 0 { &mut [][..] } else { slice::from_raw_parts_mut(swept, cap) };
+        let mut n = 0usize;
+        let mut next = (*report).next;
+        while next != NONE && n < cap {
+            let page = *table.get(next as usize).ok_or(INVALID)?;
+            if page.is_null() {
+                break;
+            }
+            if (*page).tile != next {
+                return Err(INVALID);
+            }
+            q.sweep_core(&*page, alpha, beta)?;
+            q.report(&mut *report)?;
+            out[n] = next;
+            n += 1;
+            *n_swept = n;
+            next = (*report).next;
+        }
+        Ok(())
+    })
+}
+
 #[no_mangle]
 unsafe extern "C" fn opennav_tiles_v2_step_full_v1(
     handle: *mut QueryV2,
@@ -2560,6 +2595,7 @@ impl QueryV2 {
             + vec_bytes(&self.group_done)
             + vec_bytes(&self.group_mark)
             + self.group_heap.capacity_bytes()
+            + self.local_heap.capacity_bytes()
             + self.tile_heap.capacity() * std::mem::size_of::<Item>()
             + vec_bytes(&self.path);
         for w in &self.work {

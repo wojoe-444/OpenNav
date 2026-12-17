@@ -104,6 +104,12 @@ def _library(path):
         library.opennav_tiles_v2_step_full_v1.restype = ct.c_int32
         library.opennav_tiles_v2_free_v1.argtypes = [ct.c_void_p]
         library.opennav_tiles_v2_free_v1.restype = None
+    if hasattr(library, 'opennav_tiles_v2_run_cores_v1'):
+        library.opennav_tiles_v2_run_cores_v1.argtypes = [
+            ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_double, ct.c_double, ct.c_void_p, ct.c_size_t,
+            ct.POINTER(ct.c_size_t), ct.POINTER(_ReportV2),
+        ]
+        library.opennav_tiles_v2_run_cores_v1.restype = ct.c_int32
     if hasattr(library, 'opennav_tiles_v2_scratch_bytes_v1'):
         library.opennav_tiles_v2_scratch_bytes_v1.argtypes = [ct.c_void_p]
         library.opennav_tiles_v2_scratch_bytes_v1.restype = ct.c_uint64
@@ -341,6 +347,7 @@ class NativeTileRouter(TileRouter):
         if self.ledger is not None:
             self._register_native_ledger()
         self._unpack_buf = np.empty(1024, dtype=np.uint32)
+        self._swept_buf = np.empty(4096, dtype=np.uint32)
         self.last_sweeps = self.last_expansions = 0
         self.peak_page_bytes = self.page_misses = 0
         self.last_scratch_bytes = self.peak_scratch_bytes = 0
@@ -372,7 +379,25 @@ class NativeTileRouter(TileRouter):
     def _run_v2(self, handle, report, cache, alpha, beta, touched):
         prepared = self.prepared
         lib = self.library
+        table = prepared.core_table if hasattr(lib, 'opennav_tiles_v2_run_cores_v1') else None
+        swept, count = self._swept_buf, ct.c_size_t()
         while report.next != NONE32:
+            if table is not None:
+                # resident cores: sweep in Rust until a tile needs loading (or the search ends)
+                _check(lib.opennav_tiles_v2_run_cores_v1(
+                    handle, table, len(table), alpha, beta, swept.ctypes.data, len(swept), ct.byref(count),
+                    ct.byref(report)), self.max_states)
+                n = count.value
+                if n:
+                    done = swept[:n].tolist()
+                    touched.update(done)
+                    self.last_sweeps += n
+                    lru = prepared.transit_cache
+                    for owner in done:  # the same recency updates as one `load_core` hit per sweep
+                        lru.move_to_end(('core', owner))
+                    prepared.transit_hits += n
+                    if n == len(swept) or report.next == NONE32:
+                        continue
             owner = report.next
             touched.add(owner)
             if prepared.has_transit(owner):
