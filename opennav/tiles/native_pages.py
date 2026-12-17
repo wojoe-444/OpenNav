@@ -17,6 +17,7 @@ from scipy.sparse.csgraph import dijkstra
 
 from ..engine.profile import CostModel, Params, _vec
 from .build import manifest_hash
+from .fileio import BoundedReader
 from .format import decode_tile, encode_tile
 from .keys import NONE32, TileIntegrityError, TileMismatchError, sha256_bytes
 from .snap_pages import write_snap_pages
@@ -105,7 +106,7 @@ def _overlay(store, groups, directory, params, pages, stats):
         return None
     lookup = np.concatenate(groups)
     rows, cols, values = [], [], []
-    with (directory / 'pages.bin').open('rb') as stream:
+    with BoundedReader(directory / 'pages.bin') as stream:
         for owner, ids in enumerate(groups):
             if not len(ids):
                 continue
@@ -159,7 +160,7 @@ def _build_transit_cores(store, directory, params, pages, stats, library=None):
     entries = []
     core_bytes = unpack_bytes = built_tiles = 0
 
-    with (directory / 'pages.bin').open('rb') as stream, (directory / 'transit.bin').open('xb') as out:
+    with BoundedReader(directory / 'pages.bin') as stream, (directory / 'transit.bin').open('xb') as out:
         for owner in range(store.n_tiles):
             columns = _columns(stream, owner, pages)
             stats['page_reads'] += 1
@@ -393,7 +394,7 @@ class QueryPages:
         self._bounds_fin = None
         if 'bounds' in index and index['bounds'][0] <= budget:
             size, digest = index['bounds']
-            with (self.directory / 'bounds.bin').open('rb') as stream:
+            with BoundedReader(self.directory / 'bounds.bin') as stream:
                 data = stream.read(size + 1)
             if len(data) != size or sha256_bytes(data) != digest:
                 raise TileIntegrityError('invalid native bounds digest')
@@ -428,14 +429,14 @@ class QueryPages:
 
     def _get_pages_stream(self):
         if self._pages_stream is None or self._pages_stream.closed:
-            stream = self.path.open('rb', buffering=0)
+            stream = BoundedReader(self.path)
             self._pages_stream = stream
             self._pages_fin = weakref.finalize(self, stream.close)
         return self._pages_stream
 
     def _get_transit_stream(self):
         if self._transit_stream is None or self._transit_stream.closed:
-            stream = self.transit_path.open('rb', buffering=0)
+            stream = BoundedReader(self.transit_path)
             self._transit_stream = stream
             self._transit_fin = weakref.finalize(self, stream.close)
         return self._transit_stream

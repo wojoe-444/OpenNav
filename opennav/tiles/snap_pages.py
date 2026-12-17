@@ -7,6 +7,7 @@ import weakref
 
 import numpy as np
 
+from .fileio import BoundedReader
 from .format import decode_tile, encode_tile
 from .keys import TileIntegrityError, sha256_bytes
 from .snap import densify
@@ -70,7 +71,7 @@ class SnapPages:
 
     def _get_stream(self):
         if self._stream is None or self._stream.closed:
-            stream = self.path.open('rb', buffering=0)
+            stream = BoundedReader(self.path)
             self._stream = stream
             self._finalizer = weakref.finalize(self, stream.close)
         return self._stream

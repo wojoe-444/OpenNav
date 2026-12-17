@@ -102,6 +102,10 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--limit", type=int, help="route only the first N trips")
     ap.add_argument("--workers", type=int, default=1, help="worker processes (batch mode when > 1)")
     ap.add_argument("--chunk", type=int, default=500, help="trips per work unit handed to a worker")
+    ap.add_argument("--schedule", choices=("origin", "input"), default="origin",
+                    help="batch mode: 'origin' sorts trips by origin tile (Morton order) and gives each worker a "
+                         "contiguous run of chunks, with stealing (design 9.2); 'input' hands out chunks in input "
+                         "order from one shared list")
     ap.add_argument("--start-method", choices=("spawn", "fork", "forkserver"), help="multiprocessing start method")
     ap.add_argument("--cache-bytes", type=int, default=32_000_000, help="tiles: per-worker cache budget")
     ap.add_argument("--meter", choices=("auto", "cgroup", "cgroup-self", "job", "none"), default="auto")
@@ -172,6 +176,9 @@ def evaluate(meter_rep: dict, work: dict | None, *, target_peak: int | None, tol
                         "oom_kills": oom, "memory_limit_hits": hits}
     problems = meter_rep.get("limit_problems") or []
     checks["limits_enforced"] = {"ok": not problems, "problems": problems}
+    if "limit_binding" in meter_rep:  # cgroup: a peak equal to the cap is the cap, not the demand
+        checks["limit_not_binding"] = {"ok": not meter_rep["limit_binding"],
+                                       "reclaim_events": meter_rep.get("limit_reclaim_events")}
     peak = meter_rep.get("peak_bytes")
     if target_peak is not None:
         checks["peak_within_target"] = {"ok": peak is not None and peak <= target_peak, "peak_bytes": peak,
@@ -235,7 +242,8 @@ def run(args) -> int:
             "package": str(args.package) if args.package else None,
             "pages": str(args.pages) if args.pages else None,
             "library": str(args.library) if args.library else None, "trips": str(args.trips), "limit": args.limit,
-            "workers": args.workers, "chunk": args.chunk, "start_method": args.start_method,
+            "workers": args.workers, "chunk": args.chunk, "schedule": args.schedule,
+            "start_method": args.start_method,
             "cache_bytes": args.cache_bytes, "output": str(args.output) if args.output else None,
             "result": str(work_dir / "result.json"), "sync_dir": str(work_dir)}
     (work_dir / "spec.json").write_text(json.dumps(spec))

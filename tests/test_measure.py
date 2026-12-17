@@ -106,7 +106,8 @@ def _fake_cgroup(d: Path, **files):
             "cpuset.cpus.effective": "0-1", "memory.peak": "123456789", "memory.current": "100000000",
             "memory.swap.current": "0", "cpu.stat": "usage_usec 5000000\nnr_throttled 3\n",
             "memory.events": "low 0\nhigh 0\nmax 2\noom 0\noom_kill 0\n",
-            "memory.stat": "anon 80000000\nfile 30000000\nfile_mapped 5000000\nshmem 0\nkernel 1000000\n"}
+            "memory.stat": "anon 80000000\nfile 30000000\nfile_mapped 5000000\nshmem 0\nkernel 1000000\n"
+                           "pgfault 4000\npgmajfault 17\n"}
     base.update(files)
     for k, v in base.items():
         (d / k).write_text(v)
@@ -158,6 +159,16 @@ def test_cgroup_meter_report_counts_oom_kills_during_the_run(tmp_path):
     assert rep["at_max_sample"]["file_mapped"] == 5_000_000  # reported, not compared
     assert rep["qualifying"] is True and rep["limit_problems"] == []
     assert rep["limit_binding"] and rep["limit_reclaim_events"] == 7 and rep["max_sampled_anon"] == 80_000_000
+    assert rep["pgmajfault"] == 17 and rep["memory_stat_end"]["pgfault"] == 4000
+    assert rep["memory_stat_end"]["workingset_refault_file"] is None  # unreadable is None, never guessed
+
+
+def test_smaps_rollup_sums_processes(monkeypatch):
+    text = "Rss:  2048 kB\nPss:  1024 kB\nPss_Anon:  512 kB\nPss_File:  512 kB\n"
+    monkeypatch.setattr(cg, "_read", lambda p: text if str(p).endswith("/1/smaps_rollup") else None)
+    out = cg.smaps_rollup(["1", "2"])
+    assert out["Pss"] == 1024 * 1024 and out["Rss"] == 2048 * 1024 and out["processes"] == 1
+    assert out["unreadable"] == 1
 
 
 # ------------------------------------------------------------------------------------------- evaluation rules
@@ -174,6 +185,16 @@ def _work(ledger_peak=270_000_000, **kw):
             "ledger": {"peak_sum_of_process_peaks": ledger_peak, "peak_lines": {"runtime": 1}}}
     base.update(kw)
     return base
+
+
+def test_evaluate_fails_a_binding_cgroup_limit():
+    ev = evaluate(_meter(limit_binding=True, limit_reclaim_events=325), _work(), target_peak=350_000_000,
+                  tolerance=0.15)
+    assert not ev["checks"]["limit_not_binding"]["ok"] and not ev["all_checks_ok"]
+    assert "limit_not_binding" in ev["gate_evidence"]
+    ev = evaluate(_meter(limit_binding=False, limit_reclaim_events=0), _work(), target_peak=350_000_000,
+                  tolerance=0.15)
+    assert ev["checks"]["limit_not_binding"]["ok"]
 
 
 def test_evaluate_pass_on_qualifying_meter():
@@ -372,6 +393,13 @@ def test_worker_output_is_independent_of_worker_count(grid, tmp_path):
     (tmp_path / "report.json").unlink()
     _, two = _measure(tmp_path, *common, "--workers", "2")
     assert one["workload"]["output_sha256"] == two["workload"]["output_sha256"]
+    sched = two["workload"]["schedule"]
+    assert sched["mode"] == "origin" and sum(w["trips"] for w in sched["workers"].values()) == 13
+    assert len(two["workload"]["balance"]["route_cpu_s"]) == 2
+    (tmp_path / "report.json").unlink()
+    _, inp = _measure(tmp_path, *common, "--workers", "2", "--schedule", "input")
+    assert inp["workload"]["schedule"]["mode"] == "input"
+    assert inp["workload"]["output_sha256"] == one["workload"]["output_sha256"]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object meter")
@@ -427,4 +455,7 @@ def test_measure_real_cgroup_two_workers(grid, tmp_path):
     assert 0 < m["peak_bytes"] <= 600_000_000 and m["samples"] > 0
     assert m["steady"]["memory_current"] and rep["workload"]["steady"]["acked"]
     assert rep["checks"]["completed"]["ok"] and rep["checks"]["no_oom"]["ok"]
+    assert m["pgmajfault"] is not None and m["steady"]["smaps"]["processes"] >= 1
+    io = [s["file_io"] for s in rep["workload"]["router_stats"]]
+    assert all(s["policy"] == "pread + fadvise(DONTNEED)" and s["drops"] >= s["reads"] > 0 for s in io), io
     print(json.dumps({k: rep[k] for k in ("checks", "ledger_vs_meter")}, indent=1))

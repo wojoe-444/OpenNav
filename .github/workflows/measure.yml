@@ -8,8 +8,9 @@ name: Measure
 #          2-worker tile batch.
 # atlanta: manual (workflow_dispatch) or a PR labelled `measure-atlanta`. Downloads Atlanta from Overture
 #          (~450 MB), builds the graph, a 64-tile package and prepared pages, then measures G0 (monolith load +
-#          100 routes) and the G6 proxy (64 tiles, 2 workers, 350 MB limit) with the qualifying cgroup meter
-#          after dropping the page cache. Reports are uploaded as artifacts.
+#          100 routes) and G6 (64 tiles, 2 workers; 3 runs at a 350 MB cap, one at 1 GB, and one A/B run with
+#          the pre-8.3 behaviour) with the qualifying cgroup meter after dropping the page cache. Reports are
+#          uploaded as artifacts.
 
 on:
   pull_request:
@@ -113,21 +114,48 @@ jobs:
             --trips $W/atl64/trips.csv --limit 100 --memory-max 2000000000 --output $W/g0.csv \
             --report $W/g0-linux.json --note "G0 on GitHub-hosted ubuntu-latest" \
             || echo "G0: some checks failed (the monolith ledger counts numpy arrays only); see g0-linux.json"
+          # G0 diagnosis (not a gate run): same load with glibc's dynamic mmap threshold pinned, so large freed
+          # blocks go back to the OS. If B/edge drops toward Windows' 590, allocator retention explains the gap.
+          sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+          MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072 \
+            python -m opennav tiles measure --meter cgroup --cgroup-parent $D --engine monolith --graph $G \
+            --trips $W/atl64/trips.csv --limit 100 --memory-max 2000000000 --output $W/g0-malloc.csv \
+            --report $W/g0-linux-malloc.json --note "G0 diagnosis: MALLOC_MMAP_THRESHOLD_=131072" \
+            || echo "G0 malloc diagnosis: some checks failed; see g0-linux-malloc.json"
+          G6="--meter cgroup --cgroup-parent $D --engine native-tiles --package $W/atl64 --pages $W/atl64-pages
+              --trips $W/atl64/trips.csv --workers 2 --chunk 10 --cache-bytes 32000000 --target-peak 350000000"
+          # G6 gate runs: page-cache bounding on (default), origin-tile scheduling (default), 350 MB cap
           for i in 1 2 3; do
             sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
-            python -m opennav tiles measure --meter cgroup --cgroup-parent $D --engine native-tiles \
-              --package $W/atl64 --pages $W/atl64-pages --trips $W/atl64/trips.csv --workers 2 --chunk 10 \
-              --cache-bytes 32000000 --memory-max 350000000 --target-peak 350000000 --output $W/g6-$i.csv \
-              --report $W/g6-linux-$i.json --note "G6 proxy run $i on GitHub-hosted ubuntu-latest" || status=1
+            python -m opennav tiles measure $G6 --memory-max 350000000 --output $W/g6-$i.csv \
+              --report $W/g6-linux-$i.json --note "G6 run $i on GitHub-hosted ubuntu-latest" || status=1
           done
-          # the 350 MB cap makes page cache reclaim at the limit; this run shows the unconstrained demand
+          # the same with a 1 GB cap: if the peak is the same, the 350 MB cap was not what bounded it
           sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
-          python -m opennav tiles measure --meter cgroup --cgroup-parent $D --engine native-tiles \
-            --package $W/atl64 --pages $W/atl64-pages --trips $W/atl64/trips.csv --workers 2 --chunk 10 \
-            --cache-bytes 32000000 --memory-max 1000000000 --target-peak 350000000 --output $W/g6-uncapped.csv \
-            --report $W/g6-linux-uncapped.json --note "G6 uncapped (1 GB limit) on GitHub-hosted ubuntu-latest" \
-            || echo "uncapped G6: checks failed; see g6-linux-uncapped.json"
-          sha256sum $W/g6-*.csv $W/g0.csv
+          python -m opennav tiles measure $G6 --memory-max 1000000000 --output $W/g6-uncapped.csv \
+            --report $W/g6-linux-uncapped.json --note "G6 with a 1 GB cap on GitHub-hosted ubuntu-latest" || status=1
+          # A/B in the same job: the behaviour before 8.3/9.2 (page cache kept, input-order chunks), 1 GB cap
+          sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+          OPENNAV_FILE_CACHE=keep python -m opennav tiles measure $G6 --memory-max 1000000000 --schedule input \
+            --output $W/g6-before.csv --report $W/g6-linux-before.json \
+            --note "G6 before (cache kept, input order), 1 GB cap" \
+            || echo "G6 before: checks failed (expected: peak over 350 MB); see g6-linux-before.json"
+          sha256sum $W/g6-*.csv $W/g0*.csv
+          # determinism: every G6 variant must give byte-identical output
+          test "$(sha256sum $W/g6-*.csv | cut -d' ' -f1 | sort -u | wc -l)" = 1 || { echo "G6 outputs differ"; status=1; }
+          python - "$W" <<'PY'
+          import json, sys, pathlib
+          w = pathlib.Path(sys.argv[1])
+          for f in sorted(w.glob("g*-linux*.json")):
+              r = json.loads(f.read_text()); m = r["meter"]; wk = r.get("workload") or {}
+              st = m.get("at_max_sample") or {}
+              print(f"{f.name}: peak {m.get('peak_bytes')} anon {st.get('anon')} file {st.get('file')} "
+                    f"file_mapped {st.get('file_mapped')} reclaim {m.get('limit_reclaim_events')} "
+                    f"binding {m.get('limit_binding')} oom {m.get('oom_kills')} pgmajfault {m.get('pgmajfault')} "
+                    f"route_wall {wk.get('route_wall_s')} sha {wk.get('output_sha256', '')[:12]} "
+                    f"steady {(r.get('ledger_vs_meter_steady') or {}).get('relative_difference')} "
+                    f"balance {wk.get('balance')} -> {r.get('gate_evidence')}")
+          PY
           exit $status
       - if: always()
         uses: actions/upload-artifact@v4

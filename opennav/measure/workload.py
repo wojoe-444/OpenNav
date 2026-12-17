@@ -10,12 +10,15 @@ departure``). Output CSV: ``id,distance_m,duration_s,error``. A failed trip is a
 """
 from __future__ import annotations
 
+import bisect
 import csv
 import hashlib
 import json
+import math
 import os
 import sys
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -48,6 +51,89 @@ def read_trips(path: str, limit: int | None = None) -> list[tuple]:
             except (ValueError, IndexError) as e:
                 out.append((i, row[pos["id"]] if len(row) > pos["id"] else str(i), None, None, f"bad row: {e}"))
     return out
+
+
+# ---------------------------------------------------------------------------- origin-tile scheduling (design 9.2)
+def _spread32(x: int) -> int:
+    x &= 0xFFFFFFFF
+    x = (x | (x << 16)) & 0x0000FFFF0000FFFF
+    x = (x | (x << 8)) & 0x00FF00FF00FF00FF
+    x = (x | (x << 4)) & 0x0F0F0F0F0F0F0F0F
+    x = (x | (x << 2)) & 0x3333333333333333
+    return (x | (x << 1)) & 0x5555555555555555
+
+
+def morton_code(lat: float, lon: float) -> int:
+    """`opennav.tiles.keys.morton` for one point, in pure Python (the coordinator does not import numpy)."""
+    top = float(2 ** 32)
+    qx = int(min(max(math.floor((lon + 180.0) / 360.0 * top), 0.0), top - 1))
+    qy = int(min(max(math.floor((lat + 90.0) / 180.0 * top), 0.0), top - 1))
+    return (_spread32(qx) << 1) | _spread32(qy)
+
+
+def package_boundaries(package: str | None) -> list[int] | None:
+    """The tile boundaries (Morton codes) from a package manifest, read without numpy; None if unavailable."""
+    if not package:
+        return None
+    try:
+        m = json.loads((Path(package) / "manifest.json").read_text())
+        return [int(b, 16) for b in m["boundaries"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def origin_tile(trip: tuple, boundaries: list[int] | None) -> int | None:
+    if trip[2] is None or boundaries is None:
+        return None
+    return bisect.bisect_right(boundaries, morton_code(*trip[2]))
+
+
+def make_chunks(trips: list, chunk: int, schedule: str) -> list[list]:
+    """Cut trips into chunks. "origin": sorted by the Morton code of the origin point, which orders them by
+    origin tile (tiles are contiguous Morton ranges) and by position inside a tile; ties and unparsable rows
+    keep input order (unparsable rows last). "input": input order. Trip indices are fixed before dispatch,
+    so results do not depend on the order (they are written back by index)."""
+    if schedule == "origin":
+        order = sorted(trips, key=lambda t: (0, morton_code(*t[2]), t[0]) if t[2] is not None else (1, 0, t[0]))
+    elif schedule == "input":
+        order = list(trips)
+    else:
+        raise ValueError("schedule must be 'origin' or 'input'")
+    return [order[s:s + chunk] for s in range(0, len(order), chunk)]
+
+
+class ChunkScheduler:
+    """Dynamic hand-out of chunks to workers (design 9.2). With `affinity`, worker w owns a contiguous run of
+    the (origin-sorted) chunks, so the workers' origin tiles are mostly disjoint; a worker that runs out
+    steals from the far end of the run with the most chunks left. Without it, all workers take the next chunk
+    of one shared list (input-order behaviour before 9.2)."""
+
+    def __init__(self, chunks: list, workers: int, affinity: bool):
+        self.affinity = affinity
+        if affinity:
+            n = len(chunks)
+            self.owned = [deque(range(w * n // workers, (w + 1) * n // workers)) for w in range(workers)]
+        else:
+            self.owned = [deque(range(len(chunks)))]
+        self.chunks = chunks
+        self.log = {w: {"chunks": 0, "stolen": 0, "trips": 0} for w in range(workers)}
+
+    def next(self, w: int):
+        own = self.owned[w] if self.affinity else self.owned[0]
+        stolen = False
+        if own:
+            ci = own.popleft()
+        else:
+            victim = max(self.owned, key=len)
+            if not victim:
+                return None
+            ci = victim.pop()
+            stolen = True
+        rec = self.log[w]
+        rec["chunks"] += 1
+        rec["stolen"] += stolen
+        rec["trips"] += len(self.chunks[ci])
+        return self.chunks[ci]
 
 
 def _departure(text: str) -> datetime:
@@ -143,7 +229,9 @@ class _Tiles:
     def stats(self) -> dict:
         r = self.router
         out = {"stages": self.stages, "cache": dict(r.cache.stats)}
-        for k in ("peak_page_bytes", "page_misses"):
+        from ..tiles import fileio
+        out["file_io"] = {"policy": fileio.policy(), **fileio.STATS}
+        for k in ("peak_page_bytes", "page_misses", "peak_scratch_bytes"):
             if hasattr(r, k):
                 out[k] = getattr(r, k)
         p = getattr(r, "prepared", None)
@@ -222,6 +310,7 @@ def _worker(wid: int, spec: dict, tasks, results, quit_event=None) -> None:
         results.put(("fatal", wid, f"{type(e).__name__}: {e}"))
         return
     results.put(("ready", wid, eng.load_s, eng.info))
+    cpu0 = time.process_time()
     while True:
         chunk = tasks.get()
         if chunk is None:
@@ -234,7 +323,9 @@ def _worker(wid: int, spec: dict, tasks, results, quit_event=None) -> None:
             return
         ledger.set("io_buffers", "chunk", 0)
         results.put(("chunk", wid, res))
-    results.put(("done", wid, ledger.report(), _end_stage(eng), process_memory(), time.perf_counter() - t0))
+    stats = _end_stage(eng)
+    stats["route_cpu_s"] = round(time.process_time() - cpu0, 3)
+    results.put(("done", wid, ledger.report(), stats, process_memory(), time.perf_counter() - t0))
     if quit_event is not None:  # stay resident until the coordinator's steady-state reading is taken
         quit_event.wait(60)
 
@@ -249,7 +340,7 @@ def run(spec: dict) -> dict:
     results: list = [None] * len(trips)
     worker_reports, stats, loads, fatal = [], [], [], []
     info = {}
-    steady = None
+    steady = schedule = None
     if workers <= 1:
         ledger.owner = "worker-0 (in coordinator)"
         eng = make_engine(spec, ledger)
@@ -265,12 +356,12 @@ def run(spec: dict) -> dict:
     else:
         import multiprocessing as mp
         ctx = mp.get_context(spec.get("start_method") or None)
-        tasks, resq, quit_event = ctx.Queue(), ctx.Queue(), ctx.Event()
-        procs = [ctx.Process(target=_worker, args=(w, spec, tasks, resq, quit_event), daemon=True)
+        tasks, resq, quit_event = [ctx.Queue() for _ in range(workers)], ctx.Queue(), ctx.Event()
+        procs = [ctx.Process(target=_worker, args=(w, spec, tasks[w], resq, quit_event), daemon=True)
                  for w in range(workers)]
         for p in procs:
             p.start()
-        ready = 0
+        ready, live = 0, []
         while ready < workers:
             msg = resq.get()
             if msg[0] == "fatal":
@@ -278,20 +369,29 @@ def run(spec: dict) -> dict:
                 ready += 1
                 continue
             ready += 1
+            live.append(msg[1])
             loads.append(msg[2])
             info = msg[3]
         t_route = time.perf_counter()
         chunk = max(1, int(spec.get("chunk", 500)))
-        for s in range(0, len(trips), chunk):
-            tasks.put(trips[s:s + chunk])
-        for _ in procs:
-            tasks.put(None)
+        mode = spec.get("schedule") or "origin"
+        sched = ChunkScheduler(make_chunks(trips, chunk, mode), workers, affinity=mode == "origin")
+        given: dict[int, list] = {w: [] for w in range(workers)}
+
+        def hand_out(w):
+            c = sched.next(w)
+            if c is not None:
+                given[w].extend(t[0] for t in c)
+            tasks[w].put(c)
+        for w in sorted(live):  # one chunk in flight per worker; the next is sent when its result arrives
+            hand_out(w)
         done = len(fatal)
         while done < workers:
             msg = resq.get()
             if msg[0] == "chunk":
                 for r in msg[2]:
                     results[r[0]] = r
+                hand_out(msg[1])
             elif msg[0] == "done":
                 done += 1
                 worker_reports.append(msg[2])
@@ -300,6 +400,11 @@ def run(spec: dict) -> dict:
                 done += 1
                 fatal.append(msg[2])
         route_wall = time.perf_counter() - t_route
+        bounds = package_boundaries(spec.get("package"))
+        tiles_of = {w: {origin_tile(trips[i], bounds) for i in idx} - {None} for w, idx in given.items()}
+        schedule = {"mode": mode, "chunk": chunk, "chunks": len(sched.chunks),
+                    "workers": {str(w): {**sched.log[w], "origin_tiles": len(tiles_of[w])} for w in range(workers)},
+                    "origin_tiles_shared": len(set.intersection(*tiles_of.values())) if bounds and workers else None}
         if not fatal:
             steady = steady_handshake(spec, ledger.total + sum(r["total"] for r in worker_reports), workers + 1)
         quit_event.set()
@@ -351,8 +456,27 @@ def run(spec: dict) -> dict:
                        "p95": pct(lat, 0.95), "p99": pct(lat, 0.99), "max": lat[-1] if lat else None},
         "cpu_ms_per_route": {"mean": round(sum(cpu) / len(cpu), 3) if cpu else None, "p50": pct(cpu, 0.5)},
         "output_sha256": h.hexdigest(), "ledger": merge_reports(reports), "steady": steady, "router_stats": stats,
+        "schedule": schedule, "balance": balance(stats),
         "coordinator_process_memory": process_memory(),
     }
+
+
+def balance(stats: list[dict]) -> dict | None:
+    """Per-worker load: route CPU seconds and bytes of pages read; ratio = max / mean (1.0 = even)."""
+    ws = [s for s in stats if "worker" in s]
+    if len(ws) < 2:
+        return None
+
+    def spread(vals):
+        vals = [v for v in vals if v is not None]
+        if len(vals) < 2 or not sum(vals):
+            return None
+        return round(max(vals) / (sum(vals) / len(vals)), 3)
+    cpu = [s.get("route_cpu_s") for s in ws]
+    pages = [(s.get("prepared") or {}).get("bytes_read", 0) + (s.get("prepared") or {}).get("transit_bytes_read", 0)
+             for s in ws]
+    return {"route_cpu_s": cpu, "page_bytes_read": pages, "cpu_max_over_mean": spread(cpu),
+            "page_bytes_max_over_mean": spread(pages)}
 
 
 def main(argv=None) -> int:
