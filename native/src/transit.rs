@@ -4,7 +4,7 @@
 //! Preserves exact arbitrary mixed-minute traffic (and traffic=False), turn restrictions,
 //! partial-edge endpoints, same-edge return loops, and bounded disk-backed operation.
 
-use crate::heap::Item;
+use crate::heap::{IndexedHeap, Item};
 use std::collections::{BinaryHeap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
@@ -252,6 +252,9 @@ impl BoundsGraph {
             if idx < 0 || idx as usize >= n_groups {
                 return Err(INVALID);
             }
+        }
+        if data.iter().any(|w| !(*w >= 0.0) || !w.is_finite()) {
+            return Err(INVALID); // the lazy settle relies on non-negative finite weights
         }
         Ok(Self {
             n_groups,
@@ -1429,7 +1432,7 @@ pub struct QueryV2 {
     // chosen next (`next`), so the work is a disk around the target whose radius is about the route cost.
     group_dist: Vec<f64>,
     group_done: Vec<bool>,
-    group_heap: BinaryHeap<Item>,
+    group_heap: IndexedHeap,
     group_mark: Vec<u32>, // per group: epoch of the current exit scan / tile resolution
     mark_epoch: u32,
     /// Profile counters, see `opennav_tiles_v2_stats_v1`.
@@ -1467,7 +1470,7 @@ impl QueryV2 {
             start_tiles: Vec::new(),
             group_dist: Vec::new(),
             group_done: Vec::new(),
-            group_heap: BinaryHeap::new(),
+            group_heap: IndexedHeap::new(),
             group_mark: Vec::new(),
             mark_epoch: 0,
             stats: [0; STATS],
@@ -1615,14 +1618,14 @@ impl QueryV2 {
         self.group_dist.resize(bg.n_groups, f64::INFINITY);
         self.group_done.clear();
         self.group_done.resize(bg.n_groups, false);
-        self.group_heap.clear();
+        self.group_heap.reset(bg.n_groups);
         self.group_mark.clear();
         self.group_mark.resize(bg.n_groups, 0);
         self.mark_epoch = 0;
         for (grp, d) in seeds {
             if d < self.group_dist[grp] {
                 self.group_dist[grp] = d;
-                self.group_heap.push(Item { cost: d, node: grp as u32 });
+                self.group_heap.push_or_decrease(grp as u32, d);
             }
         }
         for (t, w) in self.work.iter_mut().enumerate() {
@@ -1640,37 +1643,35 @@ impl QueryV2 {
         bg.group_of(tile, ghost).ok_or(INVALID)
     }
 
-    /// The smallest live entry of the bound heap (stale entries are dropped): a lower bound on the distance
-    /// of every unsettled group. `None` once every reachable group is settled.
+    /// The smallest queued distance of the bound Dijkstra: a lower bound on the distance of every unsettled
+    /// group. `None` once every reachable group is settled.
     #[inline]
     fn bound_floor(&mut self) -> Option<f64> {
-        while let Some(&Item { cost, node }) = self.group_heap.peek() {
-            let u = node as usize;
-            if self.group_done[u] || cost > self.group_dist[u] {
-                self.group_heap.pop();
-                continue;
-            }
-            return Some(cost);
-        }
-        None
+        self.group_heap.peek().map(|(cost, _)| cost)
     }
 
     /// Settle the next group of the reverse bound Dijkstra; `None` when exhausted.
     #[inline]
     unsafe fn settle_next(&mut self) -> Option<(usize, f64)> {
         let bg = &*self.bounds?;
-        let cost = self.bound_floor()?;
-        let u = self.group_heap.pop()?.node as usize;
+        let (cost, u) = self.group_heap.pop()?;
+        let u = u as usize;
         self.group_done[u] = true;
         self.stats[0] += 1;
         let (lo, hi) = (bg.indptr[u] as usize, bg.indptr[u + 1] as usize);
         self.stats[1] += (hi - lo) as u64;
-        for a in lo..hi {
-            let v = bg.indices[a] as usize;
-            let nd = cost + bg.data[a];
-            if !self.group_done[v] && nd < self.group_dist[v] {
-                self.group_dist[v] = nd;
-                self.group_heap.push(Item { cost: nd, node: v as u32 });
+        // Arc weights are >= 0 (checked when the graph is built), so for a settled `v` the new distance
+        // `cost + w >= cost >= dist[v]` never improves it: no `done` test is needed here.
+        let (indices, data) = (&bg.indices[lo..hi], &bg.data[lo..hi]);
+        let dist = &mut self.group_dist;
+        for (&v, &w) in indices.iter().zip(data) {
+            let v = v as usize;
+            let nd = cost + w;
+            // SAFETY: every index was checked against n_groups (= dist.len()) in `from_slices`
+            let slot = dist.get_unchecked_mut(v);
+            if nd < *slot {
+                *slot = nd;
+                self.group_heap.push_or_decrease(v as u32, nd);
             }
         }
         Some((u, cost))
@@ -1745,66 +1746,68 @@ impl QueryV2 {
     /// Make tile `t`'s key exact (or provably >= `best`), settling bound groups only as far as needed.
     unsafe fn resolve_tile(&mut self, t: usize) {
         self.stats[5] += 1;
-        loop {
-            let mut exact = self.work[t].exact_min;
-            let mut cmin = f64::INFINITY;
-            let mut pending = std::mem::take(&mut self.work[t].pending);
-            pending.retain(|&(c, g)| {
-                if self.group_done[g as usize] {
-                    exact = exact.min(bounded(c, self.group_dist[g as usize]));
-                    false
-                } else {
-                    cmin = cmin.min(c);
-                    true
-                }
-            });
-            let w = &mut self.work[t];
-            w.exact_min = exact;
-            w.pending = pending;
-            if w.pending.is_empty() {
-                w.minimum = Some(exact);
-                w.key_exact = true;
-                return;
-            }
-            let Some(floor) = self.bound_floor() else {
-                // every reachable group is settled: the open arrivals cannot reach the target
-                let w = &mut self.work[t];
-                w.pending.clear();
-                w.minimum = Some(exact);
-                w.key_exact = true;
-                return;
-            };
-            let lower = bounded(cmin, floor);
-            if lower >= exact.min(self.best) {
-                let w = &mut self.work[t];
-                w.minimum = Some(exact.min(lower));
-                w.key_exact = true;
-                return;
-            }
-            // settle until one of this tile's open groups is settled or the floor closes the question
-            self.mark_epoch = self.mark_epoch.wrapping_add(1);
-            if self.mark_epoch == 0 {
-                self.group_mark.iter_mut().for_each(|m| *m = 0);
-                self.mark_epoch = 1;
-            }
-            let epoch = self.mark_epoch;
-            for i in 0..self.work[t].pending.len() {
-                let g = self.work[t].pending[i].1 as usize;
-                self.group_mark[g] = epoch;
-            }
-            let limit = exact.min(self.best);
-            loop {
-                let Some(floor) = self.bound_floor() else { break };
-                if bounded(cmin, floor) >= limit {
-                    break;
-                }
-                match self.settle_next() {
-                    Some((u, _)) if self.group_mark[u] == epoch => break,
-                    Some(_) => {}
-                    None => break,
+        let mut pending = std::mem::take(&mut self.work[t].pending);
+        let mut exact = self.work[t].exact_min;
+        // Arrivals whose group is settled are exact now. For the rest only the cheapest arrival per group
+        // matters (`bounded` grows with the cost), so keep that, cheapest first.
+        let mut open: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+        for &(c, g) in &pending {
+            if self.group_done[g as usize] {
+                exact = exact.min(bounded(c, self.group_dist[g as usize]));
+            } else {
+                let e = open.entry(g).or_insert(c);
+                if c < *e {
+                    *e = c;
                 }
             }
         }
+        pending.clear();
+        let mut order: Vec<(f64, u32)> = open.iter().map(|(&g, &c)| (c, g)).collect();
+        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut first = 0usize;
+        let mut reachable = true;
+        loop {
+            while first < order.len() && self.group_done[order[first].1 as usize] {
+                first += 1;
+            }
+            if first == order.len() {
+                break;
+            }
+            let Some(floor) = self.bound_floor() else {
+                reachable = false; // every reachable group is settled: the open arrivals cannot reach the target
+                break;
+            };
+            if bounded(order[first].0, floor) >= exact.min(self.best) {
+                break; // every open arrival is at least the key (or at least `best`)
+            }
+            match self.settle_next() {
+                Some((u, d)) => {
+                    if let Some(&c) = open.get(&(u as u32)) {
+                        exact = exact.min(bounded(c, d));
+                    }
+                }
+                None => {
+                    reachable = false;
+                    break;
+                }
+            }
+        }
+        let mut key = exact;
+        if reachable {
+            for &(c, g) in &order[first..] {
+                if !self.group_done[g as usize] {
+                    pending.push((c, g));
+                }
+            }
+            if let (Some(&(c, _)), Some(floor)) = (pending.first(), self.bound_floor()) {
+                key = key.min(bounded(c, floor));
+            }
+        }
+        let w = &mut self.work[t];
+        w.exact_min = exact;
+        w.pending = pending;
+        w.minimum = Some(key);
+        w.key_exact = true;
     }
 
     unsafe fn arrive_at_ghost(
@@ -2556,7 +2559,7 @@ impl QueryV2 {
             + vec_bytes(&self.group_dist)
             + vec_bytes(&self.group_done)
             + vec_bytes(&self.group_mark)
-            + self.group_heap.capacity() * std::mem::size_of::<Item>()
+            + self.group_heap.capacity_bytes()
             + self.tile_heap.capacity() * std::mem::size_of::<Item>()
             + vec_bytes(&self.path);
         for w in &self.work {

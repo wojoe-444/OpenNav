@@ -67,6 +67,18 @@ def encode_tile(header: dict, columns: dict[str, np.ndarray]) -> bytes:
     return bytes(out)
 
 
+_DTYPES: dict[str, np.dtype] = {}
+
+
+def _dtype(text: str) -> np.dtype:
+    dt = _DTYPES.get(text)
+    if dt is None:
+        dt = np.dtype(text)
+        if len(_DTYPES) < 256:
+            _DTYPES[text] = dt
+    return dt
+
+
 def decode_tile(buf: bytes) -> tuple[dict, dict[str, np.ndarray]]:
     """Parse. Arrays are read-only views onto `buf` (which the caller must keep alive)."""
     if len(buf) < 12 or buf[:8] != MAGIC:
@@ -81,12 +93,16 @@ def decode_tile(buf: bytes) -> tuple[dict, dict[str, np.ndarray]]:
     if header.get("schema") != SCHEMA_VERSION:
         raise TileIntegrityError(f"unsupported tile schema {header.get('schema')!r} (this reader: {SCHEMA_VERSION})")
     cols = {}
+    size = len(buf)
     for name, m in header["columns"].items():
-        dt = np.dtype(m["dtype"])
+        dt = _dtype(m["dtype"])
         if dt.byteorder == ">":
             raise TileIntegrityError(f"column {name} is big-endian")
-        count = math.prod(m["shape"]) if m["shape"] else 1
-        if m["offset"] < 0 or m["offset"] + count * dt.itemsize > len(buf) or count * dt.itemsize != m["nbytes"]:
+        shape = m["shape"]
+        count = (shape[0] if len(shape) == 1 else math.prod(shape)) if shape else 1
+        offset = m["offset"]
+        if offset < 0 or offset + count * dt.itemsize > size or count * dt.itemsize != m["nbytes"]:
             raise TileIntegrityError(f"column {name} lies outside the file")
-        cols[name] = np.frombuffer(buf, dtype=dt, count=count, offset=m["offset"]).reshape(m["shape"])
+        array = np.frombuffer(buf, dtype=dt, count=count, offset=offset)
+        cols[name] = array if len(shape) == 1 else array.reshape(shape)
     return header, cols
