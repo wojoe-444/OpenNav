@@ -74,7 +74,12 @@ Kept exactly, and covered by `tests/test_snap_native.py` and the gates below:
 | P4 Atlanta t256, ≤10 m of a cut | 2,000 | 2,000 | 0 | 0 | **0** |
 
 In every P4 run, all 20,000 v2 snaps were also bit-for-bit equal to the stored v1 native snaps:
-same coordinates, distance, keys, fractions and tie flag.
+same coordinates, distance, keys, fractions and tie flag. The v2 reader used 0.71 ms (t64), 0.72 ms
+(t16) and 0.77 ms (t256) of CPU per snap, with an 8 MB block LRU.
+
+The `native-snap` CI job runs `tests/test_snap_native.py` and the snap tests on Linux x86-64,
+Windows x86-64 and macOS arm64. They include bitwise densify and projection checks against
+numpy and comparisons of v2 against the Python snaps.
 
 Multi-state snap parity (`tile_gates r5ms --pages`, `ms2-pkg` with v2 blocks, no snap-order
 sidecar). It compares the v2 reader against the monolithic oracle for each clip, and the
