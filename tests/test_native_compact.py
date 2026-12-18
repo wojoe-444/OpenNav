@@ -223,3 +223,16 @@ def test_prepare_bounds_on_a_v2_sidecar(grid):
         assert got.edges == want.edges and got.cost == want.cost
         compared += 1
     assert compared >= 8
+
+
+def test_prepare_bounds_on_v2_fails_closed(grid):
+    from opennav.tiles.native_pages import prepare_bounds
+    store, params, tmp = grid['store'], grid['params'], grid['tmp']
+    v2 = tmp / 'wpd-v2-corrupt'
+    convert_sidecar(store, grid['v1'], v2, params)
+    data = bytearray((v2 / 'details.bin').read_bytes())
+    data[len(data) // 2] ^= 1
+    (v2 / 'details.bin').unlink()  # a hard link may share it with another sidecar: replace, do not edit
+    (v2 / 'details.bin').write_bytes(bytes(data))
+    with pytest.raises(TileIntegrityError):
+        prepare_bounds(store, v2, params, cell_deg=0.004)

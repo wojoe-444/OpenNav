@@ -154,6 +154,8 @@ def expand_page(page, read, owner):
     else:
         out.update({key: cols[key] for key in TRAFFIC_COLUMNS})
     offsets, shas = cols['detail_off'], cols['detail_sha']
+    if len(offsets) != -(-edges // DETAIL_EDGES) + 1 or len(shas) != len(offsets) - 1:
+        raise TileIntegrityError(f'native page {owner}: detail block directory does not match its edges')
     keys, lengths = np.empty(edges, dtype='<u8'), np.empty(edges, dtype='<f8')
     if len(offsets) > 1:
         first = int(offsets[0])
@@ -163,8 +165,6 @@ def expand_page(page, read, owner):
             k, n = detail_block(data[lo:hi], shas[b], owner, b, edges)
             keys[b * DETAIL_EDGES:b * DETAIL_EDGES + len(k)] = k
             lengths[b * DETAIL_EDGES:b * DETAIL_EDGES + len(n)] = n
-    elif edges:
-        raise TileIntegrityError(f'native page {owner}: no detail blocks')
     out['edge_key'], out['length_m'] = keys, lengths
     return out
 

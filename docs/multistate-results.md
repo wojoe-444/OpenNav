@@ -290,9 +290,11 @@ python -m benchmarks.procmon --out us-build.json --watch D:\opennav\us-pkg --wat
 python -m benchmarks.procmon --out us-prepare.json --watch D:\opennav\us-pages --min-free-gb 15 -- `
   python -m benchmarks.multistate prepare D:\opennav\us-pkg D:\opennav\us-pages --workers 14 --bounds-cell 0.05 `
   --max-tiles 100000 --max-ghosts 10000000 --max-groups 2000000 --max-arcs 100000000
-# 2b. landmarks into us-pages, then the compact v2 sidecar (section 11; ~40 min estimated, one process, ~250 MB)
+# 2b. landmarks into us-pages, then the compact v2 sidecar (section 11; section 14: --workers N gives the same
+#     bytes in parallel). Or skip the v1 sidecar: `prepare ... --compact` writes us-pages-v2 directly (section 14)
 python -m benchmarks.procmon --out us-compact.json --watch D:\opennav\us-pages-v2 --min-free-gb 15 -- `
-  python -m benchmarks.multistate compact D:\opennav\us-pkg D:\opennav\us-pages D:\opennav\us-pages-v2 --landmarks 8
+  python -m benchmarks.multistate compact D:\opennav\us-pkg D:\opennav\us-pages D:\opennav\us-pages-v2 --landmarks 8 `
+  --workers 14
 # 3. trips, G7a/G8 on one process, then the 2-worker batch under the meter (all on the v2 sidecar)
 python -m benchmarks.multistate trips D:\opennav\us-pkg us-trips.csv --n 100000 --pool 400000 --seed 52
 python -m benchmarks.multistate native D:\opennav\us-pkg D:\opennav\us-pages-v2 us-trips.csv us-g7a.json --limit 5000
