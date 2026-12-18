@@ -580,7 +580,10 @@ class NativeTileRouter(TileRouter):
         led, key, prepared = self.ledger, id(self), self.prepared
         sp = self.snap_pages
         if sp is not None and not _owns_snap(sp):
-            sp = None  # a shared snap LRU and its fixed part are counted once, on the owner's lines
+            # a shared snap LRU and its fixed part are counted once, on the owner's lines (this drops the gauge
+            # `TileRouter._register_ledger` made for this router's own LRU)
+            led.release('snap_index', (key, 'pages'))
+            sp = None
         else:
             led.gauge('snap_index', (key, 'pages'), lambda: self.snap_pages.resident if self.snap_pages else 0)
         if sp is not None and getattr(sp, 'native', False):
