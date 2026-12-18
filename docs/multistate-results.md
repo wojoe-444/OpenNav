@@ -290,8 +290,8 @@ python -m benchmarks.procmon --out us-build.json --watch D:\opennav\us-pkg --wat
 python -m benchmarks.procmon --out us-prepare.json --watch D:\opennav\us-pages --min-free-gb 15 -- `
   python -m benchmarks.multistate prepare D:\opennav\us-pkg D:\opennav\us-pages --workers 14 --bounds-cell 0.05 `
   --max-tiles 100000 --max-ghosts 10000000 --max-groups 2000000 --max-arcs 100000000
-# 2b. landmarks into us-pages, then the compact v2 sidecar (section 11; section 14: --workers N gives the same
-#     bytes in parallel). Or skip the v1 sidecar: `prepare ... --compact` writes us-pages-v2 directly (section 14)
+# 2b. landmarks into us-pages, then the compact v2 sidecar (section 11; section 15: --workers N gives the same
+#     bytes in parallel). Or skip the v1 sidecar: `prepare ... --compact` writes us-pages-v2 directly (section 15)
 python -m benchmarks.procmon --out us-compact.json --watch D:\opennav\us-pages-v2 --min-free-gb 15 -- `
   python -m benchmarks.multistate compact D:\opennav\us-pkg D:\opennav\us-pages D:\opennav\us-pages-v2 --landmarks 8 `
   --workers 14
@@ -897,7 +897,161 @@ The sidecar should have v2 snap blocks and `components.bin`.
   than processes, 7-10 % faster than with the pin). The ledger rule then fails: the arenas' retained blocks are
   real RSS that no ledger line owns.
 
-## 14. Pipeline: direct-v2 preparation, parallel conversion, streaming snap-order, CI on v2 (WP-D, #132)
+## 14. Search scratch, error kinds and allocator settings (review 2 WP-A)
+
+Review 2 (`neon-review-2.md`, priorities 2, 3 and 5) proposed these changes from reading the code. Each one was
+checked against the code and measured; where the review was wrong, it says so below. **Routes are unchanged:**
+`benchmarks.multistate compare` against the base (`bdade40`, #131) gives 2,395 / 2,395 identical G7a trips
+(`path_diff 0`, `numeric_diff 0`, ETA deviation max 0) in each of 5 pairs, and 40 / 40 on 40 coast-to-coast trips
+(1,154-1,392 km, `multistate stress --coast 40 --islands 0 --coast-min-km 1000`) in each of 2 pairs.
+
+| Change | Code | Measured here | Review's claim |
+|---|---|---|---|
+| Labels in 512 KiB slabs, not a doubling `Vec` | `transit.rs` `Labels` | peak scratch per thread 24.1 → **15.2 MB** (−37 %) | right on Windows (see below); the "402 MB transient" is a commit-charge effect |
+| One label per ghost slot (cheaper arrival overwrites it) | `arrive_at_ghost`, `QItem.seq` | states −9.8 % (long trips −12.4 %, max 308,078 → 260,388); expansions −2.9 % | **wrong size:** it estimated −35 to −50 % |
+| `scratch` ledger line = current workspace size | `native.py` `_note_scratch` | line peak per process unchanged in kind; steady comparison see below | **wrong direction on Windows** |
+| Page budget charged the graph's memory size | `native.py` | 32.8 → 24.1 MB charged; page cache +9.1 MB; logical bytes/trip −1.1 % | right |
+| `NoRouteError(SnapError)` | `keys.py`, `native.py`, `router.py` | Atlanta 2,000 trips: `SnapError` 29 → `NoRouteError` 25 + `SnapError` 4 | right |
+| `TileRoute.edges` as an `EdgeList` (arrays) | `router.py`, `native.py` | 0.52 ms per trip at the mean 372 edges, 4.2 ms at 3,000 (micro-benchmark) | right |
+| Ledger: v2 snap entries, native snap reader | `ledger.py`, `native.py` | `index` +0.43 MB, `snap_index` +0.38 MB | right (smaller than its ~4.5 MB national estimate scales to here) |
+| `OPENNAV_MALLOC_TRIM` (glibc `malloc_trim`) | `ledger.py`, `workload.py` | Linux A/B below | partly: passes the ledger rule at lower CPU, but the peak is higher |
+
+### Labels: slabs and one label per ghost slot
+
+- **The doubling `Vec`.** `QueryV2::labels` grew by doubling: up to twice the labels it used, and, crossing 2^22
+  labels (32 B each), a reallocation that held 134 MB and 268 MB at once. On Windows the Job Object charges the
+  whole capacity as commit, so this is the 201 MB allocation that failed national run A. On Linux the review
+  overstates it: glibc moves a large block with `mremap` (no copy), and a cgroup charges only the pages written,
+  not the capacity. Slabs remove it on both: a query holds its labels plus less than one 512 KiB slab, and the
+  next query frees every slab beyond the first eight (4 MB). A 2 MiB slab was tried first; it raised a small
+  query's scratch by 1 MB (Atlanta G6 2.3 → 3.3 MB), so the slab is 512 KiB.
+- **Ghost labels (verified).** `arrive_at_ghost` pushed a new label and counted a state for every cheaper arrival
+  at a ghost slot it had already seen, and the dearer label's queue entry was still expanded. Now the slot's
+  label is overwritten in place, as `sweep_core` does for core nodes. That is exact because the cheaper arrival
+  sits in the same tile queue and pops first, so every relaxation of the dearer one fails. Tile queues broke cost
+  ties by label number, which in-place reuse shifts; queue entries therefore carry the creation number the label
+  would have had before (`QItem.seq`), and the pop order is unchanged. Every kernel counter other than labels,
+  states and expansions (groups settled, bound arcs, sweeps, exit scans, key resolutions) is identical on all
+  2,395 trips, and `states_before = states_after + ghost_reuses` on each one.
+- **Why the saving is 10 %, not 35-50 %.** The review inferred duplication from national long trips having more
+  states (977 k) than expansions (858 k). But `states` also counts the start and goal tiles' local search states
+  and every frontier label that is never expanded: here a local trip has 12,426 states but only 2,507 labels.
+  Measured per class: local −1.9 %, regional −5.8 %, long −12.4 % of states. National long trips sweep each tile
+  6-7 times on 0.05° bounds, so their share may be higher; **not measured** (no national package on this host).
+
+### Peak memory and the ledger (Windows Job Object, 2 CPUs, 1 GB, 2 threads, one 300 MB cache, 2,400 G7a trips)
+
+Same command as section 13 (`wp22/pages-v2s`), base and new interleaved, three runs each. The host was shared with
+other agents at 50-100 % CPU load throughout, so **wall times and CPU per trip are not comparable** here (route wall
+56-123 s against 37-39 s in section 13).
+
+| | peak job commit | ledger steady | `scratch` line (steady / line peak) | peak scratch per thread | page cache (steady) |
+|---|---:|---:|---:|---:|---:|
+| base, 3 runs | 465.4-469.7 MB | −0.086 to −0.091 | 48.5 / 48.5 MB | 24.1 MB | 248.4-248.8 MB |
+| **new**, 3 runs | 471.4-474.2 MB | **−0.147, −0.147, −0.160** | 16.8-17.6 / 27.6-28.1 MB | **15.2 MB** | 257.7-258.3 MB |
+
+- **Peak.** New peaks 2-9 MB higher. The page cache holds 9.1 MB more (the budget no longer charges the 8.7 MB the
+  bound graph does not hold), which more than offsets the 9 MB smaller scratch per thread. The multi-state package
+  has short searches (at most 250 k labels); nationally, with millions of labels, the scratch saving dominates.
+- **Ledger.** The review said the high-water `scratch` line guaranteed a failing steady comparison. On Windows it
+  was the other way round. The latched line overstated scratch at the steady reading by about 31 MB, and that hid
+  part of a gap that no ledger line explains: process commit minus ledger is 65-71 MB at the steady reading in
+  both versions. With the honest line, the gap shows: −0.147 to −0.160 against the 15 % rule (two runs pass by
+  0.003, one fails). Windows returns freed heap blocks of 64 KiB and more to the OS (checked), so this is not
+  retained scratch. A single-thread probe found about 62 MB of growth during 1,200 routes that the ledger does not
+  see, of which about 15 MB is Python's small-object arenas; the rest is not attributed. On the qualifying Linux
+  meter nothing changed (next table: −0.04 to −0.11 for both versions).
+- **Outputs.** Each version gave one output SHA-256 over its three runs. The two differ only in the 5 no-route
+  rows, whose error text is now `NoRouteError: ...` (0 rows differ after mapping it back).
+
+### Kernel and CPU (single thread, `benchmarks.multistate native`, 2,400 G7a trips, 200 MB cache)
+
+| | CPU ms/trip, 5 pairs (base → new) | states mean / max | labels max | peak working set |
+|---|---|---:|---:|---:|
+| base | 39.8, 41.4, 38.2, 40.7, 37.7 | 36,922 / 308,078 | 295,901 | 306.8-308.9 MB |
+| new | 39.4, 38.0, 40.4, 40.4, 38.5 | **33,314 / 260,388** | **249,650** | 306.0-318.4 MB |
+
+- **CPU** is unchanged within the host's noise (the last two pairs ran concurrently, so both saw the same load:
+  −0.7 % and +2.1 %). The first "new" run used the 2 MiB slabs and the old Python side (old budget charge: its
+  peak working set is the 306.0 MB). Latency p95 / p99 of the concurrent pairs: base 131.0 / 199.1 and 120.1 /
+  192.8 ms, new 134.8 / 208.2 and 115.0 / 191.9 ms: the host's load, not the code.
+- **Coast-to-coast** (40 trips): states mean 167,666 → 144,446 (−13.8 %), max 372,983 → 317,078; CPU 128.1 /
+  128.5 → 130.1 / 130.1 ms (noise); peak working set 176.4-176.7 → 169.7-169.8 MB.
+- **Logical bytes per trip:** 1,701,731 → 1,683,411 (−1.1 %), from the larger page cache.
+- **Lazy edges.** The measure workload keeps only distance and duration, so `EdgeRef` objects are no longer
+  built for 999 of 1,000 routes (the path check reads the 1,000th). Building them cost 0.55 ms for 372 edges, 1.27
+  ms for 908 (this package's p95) and 4.3 ms for 3,000, against 0.03-0.09 ms for the arrays; all of it held the
+  GIL. `benchmarks.multistate native` reads every route's keys, so its CPU does not show this.
+
+### Linux CI: allocator A/B and base vs new (Atlanta, qualifying cgroup, thread mode, one shared cache)
+
+A temporary workflow on this branch (runs 50237218391 and 50238727387, same runner per run, page cache dropped
+before each run) measured G6 (100 trips, 350 MB cap) and 2,000 sampled trips (1 GB cap), two runs per setting.
+Run 50238727387 (the 512 KiB slabs) had a slower runner than 50237218391, so compare within a run only.
+
+| 2,000 trips, run 50238727387 | `memory.peak` | ledger steady | CPU ms/trip | route wall |
+|---|---:|---:|---:|---:|
+| base, `MALLOC_MMAP_THRESHOLD_=131072` | 137.1 / 138.1 MB | −0.042 / −0.088 | 11.82 / 11.71 | 13.71 / 13.65 s |
+| **new**, `MALLOC_MMAP_THRESHOLD_=131072` | 139.7 / 120.9 MB | −0.109 / −0.109 | **11.54 / 11.51** | **13.26 / 13.19 s** |
+| new, glibc defaults | 172.8 / 174.2 MB | −0.367 / −0.384 (fail) | 10.64 / 10.60 | 12.39 / 12.33 s |
+| new, `OPENNAV_MALLOC_TRIM=10` | 145.1 / 146.8 MB | −0.125 / −0.152 (fail) | 11.17 / 11.19 | 13.09 / 13.01 s |
+| new, `OPENNAV_MALLOC_TRIM=25` | 151.9 / 153.1 MB | −0.125 / −0.135 | 10.93 / 10.95 | 12.82 / 12.76 s |
+| new, `MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=25` | 137.0 / 155.0 MB | −0.081 / −0.092 | 10.98 / 11.14 | 12.77 / 13.00 s |
+| new, `MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=100` | 169.7 / 166.7 MB | −0.081 / −0.091 | 10.81 / 10.77 | 12.56 / 12.47 s |
+| **new, `MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500`** | **175.5 / 173.4 MB** | **−0.082 / −0.083** | **10.72 / 10.61** | **12.46 / 12.38 s** |
+
+| G6, run 50238727387 | `memory.peak` | ledger steady | CPU ms/trip |
+|---|---:|---:|---:|
+| base, mmap pinned | 100.4 / 98.8 MB | −0.060 / −0.061 | 14.46 / 14.37 |
+| new, mmap pinned | 100.3 / 100.3 MB | −0.063 / −0.066 | 14.48 / 14.26 |
+| new, glibc defaults | 113.5 / 113.0 MB | −0.187 / −0.222 (fail) | 13.03 / 13.09 |
+| new, `MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500` | 113.1 / 114.1 MB | −0.037 / −0.037 | 13.11 / 13.18 |
+
+- **Base vs new (mmap pinned):** CPU −2.0 % and route wall −3.3 % at 2,000 trips in run 50238727387; in run
+  50237218391 they were level (6.63 / 6.72 against 6.71 / 6.69 ms). G6 is level in both. Peak and steady are
+  within run-to-run spread. Atlanta's searches are small (scratch peak 2-4 MB), so the slab and ghost changes
+  barely show; the lazy edges are the likely source of the 2 %. All outputs of a version are identical, and new
+  equals base after mapping `NoRouteError` back (0 differing rows of 2,000 and of 100).
+- **Allocator.** Every `malloc_trim` setting passes the steady rule except trim every 10 trips (one run −0.152).
+  `MALLOC_ARENA_MAX=2` with a trim every 500 trips passes with the most margin (−0.08) at **7.5 % less CPU and 6 %
+  less route wall than the mmap pin** (10.66 against 11.53 ms; 12.42 against 13.23 s). Its peak is glibc's
+  default peak: **35-45 MB (about 30 %) higher** at 2,000 trips and 13 MB at G6. Trimming more often lowers the
+  peak only partly and costs most of the CPU gain: every 10 trips (201 calls, 0.23 s) still peaks 146 MB at
+  11.18 ms. `MALLOC_ARENA_MAX=2` alone fails (−0.34 / −0.35 in run 50237218391). A trim costs about 1-3 ms
+  here.
+- **The steady rule passes partly by construction:** the last trim runs just before the steady reading, so the
+  arenas' retained blocks are gone at the reading; between trims they are real RSS, which is why the peak is
+  higher. The peak, not the steady reading, is what G9 caps.
+
+### Recommendation for G9 (#52)
+
+By the rule set for this work (adopt the setting that passes the ±15 % ledger rule at lower CPU), use
+`MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500` instead of `MALLOC_MMAP_THRESHOLD_=131072`:
+
+```sh
+MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500 python -m opennav tiles measure --meter cgroup --engine native-tiles \
+  --package us-pkg --pages us-pages-v2 --trips us-trips.csv --workers 2 --worker-mode threads \
+  --thread-cache shared --chunk 500 --cache-bytes 150000000 --memory-max 1000000000 --require-bounds \
+  --disk-read-mb-s <measured rate> --report us-g9.json
+```
+
+- **Gain:** about 6-7 % of route wall (measured on Atlanta; *estimate* nationally: 200-350 s of a 3,500-5,500 s
+  projection).
+- **Cost:** a peak about 30 % above the mmap-pinned peak on Atlanta. The national cost is **not measured**; the
+  arenas keep the largest transient working set of each thread between trims, which grows with page size and
+  search size. If the national 2,000-trip check shows less than about 150 MB of headroom under 1 GB, keep
+  `MALLOC_MMAP_THRESHOLD_=131072` (memory over CPU). Run both on the national sample before the 100,000-trip run.
+- The `measure.yml` G6 gate runs keep the mmap pin; that file belongs to another work package.
+
+### What did not change
+
+- The default `max_states` stays 5,000,000 (review priority 5 suggested 10,000,000; that would move G9's goalpost).
+  The saving above lowers states instead. Whether it is enough for the 206 national `SearchLimitError` trips is
+  **not measured**: they are rush-hour trips of 2,591-3,732 km, and this host has no national package.
+- The review's `NoRouteError` table attributes 964 national errors to fragments and one-way traps. That breakdown
+  was not re-derived here; the new error kind makes it visible in the next national report.
+
+## 15. Pipeline: direct-v2 preparation, parallel conversion, streaming snap-order, CI on v2 (WP-D, #132)
 
 Review round 2 (Priority 6, WP-D) asked for four things: a compact (v2) sidecar without the v1 detour, a parallel
 `convert_sidecar`, `prepare_bounds` on a v2 sidecar, and a snap-order sidecar for packages from `build-streaming`.
@@ -951,8 +1105,8 @@ different runner, so the bytes are the comparable column.
 - **Bytes:** v2 reads 31-36 % fewer physical bytes per trip than v1 in G6, which is the compact format's gain
   (section 11), now measured on the Linux gate. CPU per trip is also lower, but runner speed differs between the
   two runs (*not attributed*).
-- **Ledger, an open item for WP-A:** at 2,000 trips on v2 the ledger undercounts anon by 15-23 %, against
-  8-13 % on v1. Those are A/B runs, not gates. The v2 reader's detail and unpack-block buffers are a likely
+- **Ledger, an open item:** at 2,000 trips on v2 the ledger undercounts anon by 15-23 %, against 8-13 % on
+  v1. This run predates WP-A (#133, section 14), which changed the scratch ledger; re-check on a run with both. Those are A/B runs, not gates. The v2 reader's detail and unpack-block buffers are a likely
   owner (*hypothesis, not measured*).
 
 **Direct-v2 is a disk saving, not a time saving.** On ms2 it used the same CPU as prepare + conversion (2,517 s

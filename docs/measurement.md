@@ -17,10 +17,13 @@ Tests: `tests/test_measure.py`. CI: `.github/workflows/measure.yml`.
 data), `graph` / `cost_model` / `router` (monolith arrays), `skeleton`, `tile_cache` (TileCache: raw tiles + derived
 weights, updated on every load/eviction), `pages` (native weighted pages + prepared LRU, updated at the router's own
 peak points), `overlay` (lower-bound graph; the Rust copy is modelled as equal to the encoded size), `snap_index`
-(snap ranks + spatial blocks), `scratch` (native search state: `opennav_tiles_v2_scratch_bytes_v1` reports the
-capacities of a live query's labels, per-tile heaps, id maps, goal/start tables and path; the line keeps the
-per-process high-water mark, because the allocator keeps freed blocks; plus the unpack buffer), `io_buffers`. Each
-line states its basis (`os`, `nbytes`, `model`).
+(snap ranks + spatial blocks; with v2 snap blocks also the native reader's directory and extents, 80 B a tile per
+router, and the v2 snap entry list in `index`), `scratch` (native search state: `opennav_tiles_v2_scratch_bytes_v1`
+reports the capacities of a thread's workspace after each query: labels, per-tile heaps, id maps, goal/start tables
+and path; the line is that current value, which the next query's reset trims, and the ledger keeps the peak; the
+router's `peak_scratch_bytes` is the high-water mark; plus the unpack buffer), `io_buffers`. Each line states its
+basis (`os`, `nbytes`, `model`). Until review 2 WP-A the `scratch` line was a per-process high-water mark; see
+[multistate-results.md](multistate-results.md) section 14 for what that changed in the steady comparison.
 Off by default: components take `ledger=` or use `opennav.measure.activate()`; with neither, nothing changes.
 
 **Ledger vs meter** (design 8.2: within 15 % after warm-up). After its last route each process stays alive and
@@ -87,11 +90,19 @@ are per process). A thread that fails outside a trip (a `MemoryError`) is listed
 unfinished trips are `not routed` rows and the other threads take the rest of the schedule. A native abort ends the
 whole process: the run then has no workload result, as for any crashed workload.
 
-On Linux, run thread mode with `MALLOC_MMAP_THRESHOLD_=131072`. glibc gives each thread its own malloc arena,
-which keeps freed large blocks (page reads) as anon memory that no ledger line can see. Without it, G6 in thread
-mode peaks about 14 MB higher and fails the ledger rule (steady −0.21 to −0.22). With it, G6 passes the rule, at
-9-10 % more CPU per trip. Measurements:
-[multistate-results.md](multistate-results.md) section 13.
+On Linux, thread mode needs one of two allocator settings. glibc gives each thread its own malloc arena, which keeps
+freed large blocks (page reads) as anon memory that no ledger line can see. With glibc's defaults, G6 in thread
+mode peaks about 13 MB higher and fails the ledger rule (steady −0.19 to −0.22; 2,000 trips −0.37).
+
+* `MALLOC_MMAP_THRESHOLD_=131072`: blocks of 128 KiB and more go back to the OS when freed. Lowest peak; about
+  8-10 % more CPU per trip than glibc's defaults.
+* `MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500`: `malloc_trim(0)` after every 500 trips of the process and once
+  before the steady reading (`OPENNAV_MALLOC_TRIM`: `off`, `steady`, or a trip count; a no-op without glibc). The
+  ledger rule passes (−0.08 at 2,000 trips) at glibc-default CPU (7.5 % below the mmap pin), but the peak is that
+  of glibc's defaults: on 2,000 Atlanta trips 35-45 MB (about 30 %) above the mmap-pinned peak. The trim's calls and seconds are in
+  `workload.allocator_trim`.
+
+Measurements: [multistate-results.md](multistate-results.md) sections 13 and 14.
 
 **Denominators.** See the all-trips check below. `cpu_ms_all_trips` and `latency_ms_all_trips` cover every trip
 with a result row, and `latency_ms` and `cpu_ms_per_route` cover routed trips. Each figure gives `trips` (its
@@ -111,8 +122,9 @@ identical for 1 and 2 workers, tested). Trips use the `opennav batch` input CSV.
 seeded, from the graph or package node coordinates before the meter starts. The JSON report holds: commit (+ dirty
 flag), hashed host id, OS/kernel, CPU, RAM/swap, disk class (Windows `Get-PhysicalDisk`, Linux
 `/sys/block/*/queue/rotational`), limits requested and read back, peak, OOM kills / limit hits, CPU seconds,
-per-route latency, error kinds, the per-process ledger with its split at the peak, and both ledger-vs-meter
-comparisons. Exit status: 0 = every check passed, 1 = a check failed, 2 = usage or setup error.
+per-route latency, error kinds (`NoRouteError`: both points snapped but no route connects them, counted apart from
+`SnapError`, a point with no admissible road; before review 2 WP-A both were `SnapError`), the per-process ledger
+with its split at the peak, and both ledger-vs-meter comparisons. Exit status: 0 = every check passed, 1 = a check failed, 2 = usage or setup error.
 
 **Windows** (PowerShell; enforced by a Job Object; proxy evidence only):
 
@@ -122,7 +134,7 @@ cargo build --offline --release --lib --manifest-path native/Cargo.toml --target
 $env:OPENNAV_TILE_LIBRARY = "$PWD\native\target\measure\release\opennav_shortcuts.dll"
 python -m benchmarks.native_tiles_atlanta build  $env:TEMP\atl64 --rows 100 --seed 52     # 64 tiles + trips.csv
 python -m benchmarks.native_tiles_atlanta prepare $env:TEMP\atl64 --pages $env:TEMP\atl64-pages --fine-bounds --snap-index --transit-core --compact
-# --compact: the compact (v2) sidecar CI measures since WP-D (#132); without it, the v1 sidecar of earlier runs (results: multistate-results.md section 14)
+# --compact: the compact (v2) sidecar CI measures since WP-D (#132); without it, the v1 sidecar of earlier runs (results: multistate-results.md section 15)
 # G0: monolith load + 100 routes
 opennav tiles measure --engine monolith --graph "$env:APPDATA\opennav\regions\atlanta\graph.pkl" `
   --trips $env:TEMP\atl64\trips.csv --limit 100 --memory-max 2000000000 --report g0.json
@@ -457,8 +469,11 @@ the libraries).
 ## What this does not do yet
 
 * smaps is read once per run, at the steady reading, not sampled.
-* The `scratch` line covers the persistent native search state (high-water). Temporaries inside one native call,
-  numpy temporaries and allocator overhead are not in it: the remaining 3-5 % gap on G6.
+* The `scratch` line covers the persistent native search state (current, per thread). Temporaries inside one
+  native call, numpy temporaries, Python objects and allocator overhead are not in it: the remaining 3-5 % gap on
+  G6. On the multi-state package under the Windows Job Object, process commit grows about 60-70 MB more than the
+  ledger over 1,200-2,400 trips (about 15 MB of it Python's small-object arenas); the old high-water `scratch`
+  line hid about 30 MB of that (section 14 of multistate-results.md). Not attributed further.
 * Python modules and shared libraries are ordinary cached file reads (~74 MB `file` on G6, charged once per group).
 * With page-cache dropping, every repeated page read is a disk read. G6 read 688 MB of pages for 100 trips;
   `pgmajfault` does not count `pread`. The read volume per trip at national scale is G8's question; the Atlanta
