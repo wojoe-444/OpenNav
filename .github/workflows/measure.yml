@@ -138,15 +138,17 @@ jobs:
               --trips $W/atl64/trips.csv --workers 2 --chunk 10 --cache-bytes 32000000 --target-peak 350000000
               --require-bounds --disk-read-mb-s $DISK_MBS"
           # G6 gate runs: page-cache bounding on (default), two-level OD scheduling (default), 350 MB cap; each
-          # paired with the same run in thread mode (one process, thread routers, one shared 2 x 32 MB page cache)
+          # paired with the same run in thread mode (one process, thread routers, one shared 2 x 32 MB page cache).
+          # Thread mode runs with glibc's mmap threshold pinned: otherwise each thread's malloc arena keeps freed
+          # large blocks (page reads), real memory the ledger cannot see (PR #131: steady -0.21, peak +14 MB)
           for i in 1 2 3; do
             sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
             python -m opennav tiles measure $G6 --memory-max 350000000 --output $W/g6-$i.csv \
               --report $W/g6-linux-$i.json --note "G6 run $i on GitHub-hosted ubuntu-latest" || status=1
             sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
-            python -m opennav tiles measure $G6 --worker-mode threads --memory-max 350000000 \
-              --output $W/g6-threads-$i.csv --report $W/g6-linux-threads-$i.json \
-              --note "G6 run $i, --worker-mode threads, on GitHub-hosted ubuntu-latest" || status=1
+            MALLOC_MMAP_THRESHOLD_=131072 python -m opennav tiles measure $G6 --worker-mode threads \
+              --memory-max 350000000 --output $W/g6-threads-$i.csv --report $W/g6-linux-threads-$i.json \
+              --note "G6 run $i, --worker-mode threads, MALLOC_MMAP_THRESHOLD_=131072" || status=1
           done
           # thread mode with one page cache per thread (two 32 MB budgets, as before WP2.2), 350 MB cap
           sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
@@ -160,24 +162,27 @@ jobs:
               --output $W/g6-lru-$mode.csv --report $W/g6-linux-lru-$mode.json \
               --note "G6 A/B: OPENNAV_PAGE_EVICTION=lru, $mode" || echo "G6 lru $mode A/B: checks failed"
           done
-          # allocator A/Bs for thread mode (not gate runs): glibc gives each thread its own malloc arena, whose
-          # free blocks the ledger cannot see; one arena, or large blocks returned to the OS
-          for env in MALLOC_ARENA_MAX=1 MALLOC_MMAP_THRESHOLD_=131072; do
+          # allocator A/Bs for thread mode (not gate runs): the default glibc allocator, and one malloc arena
+          for name in glibc-default arena1; do
+            env=OPENNAV_NOTHING=1; [ $name = arena1 ] && env=MALLOC_ARENA_MAX=1
             sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
             env $env python -m opennav tiles measure $G6 --worker-mode threads --memory-max 350000000 \
-              --output $W/g6-threads-${env%%=*}.csv --report $W/g6-linux-threads-${env%%=*}.json \
-              --note "G6 A/B: threads, $env" || echo "G6 threads $env A/B: checks failed"
+              --output $W/g6-threads-$name.csv --report $W/g6-linux-threads-$name.json \
+              --note "G6 A/B: threads, $env" || echo "G6 threads $name A/B: checks failed"
           done
           # throughput, processes vs threads (not gate runs): 2,000 trips sampled from the package's nodes,
           # 1 GB cap, interleaved, two runs each
           python -m opennav tiles measure $G6 --memory-max 1000000000 --make-trips 2000 --trips $W/trips-2000.csv \
             --limit 1 --meter none --report $W/make-trips.json > /dev/null || true
           for i in 1 2; do
-            for mode in processes threads; do
+            for cfg in processes threads threads-mmap; do
+              mode=${cfg%-mmap}; env=OPENNAV_NOTHING=1
+              [ "$cfg" = threads-mmap ] && env=MALLOC_MMAP_THRESHOLD_=131072
               sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
-              python -m opennav tiles measure ${G6/atl64\/trips.csv/trips-2000.csv} --chunk 50 --worker-mode $mode \
-                --memory-max 1000000000 --output $W/t2000-$mode-$i.csv --report $W/t2000-linux-$mode-$i.json \
-                --note "2,000 trips, --worker-mode $mode, run $i" || echo "t2000 $mode $i: checks failed"
+              env $env python -m opennav tiles measure ${G6/atl64\/trips.csv/trips-2000.csv} --chunk 50 \
+                --worker-mode $mode --memory-max 1000000000 --output $W/t2000-$cfg-$i.csv \
+                --report $W/t2000-linux-$cfg-$i.json --note "2,000 trips, $cfg, run $i" \
+                || echo "t2000 $cfg $i: checks failed"
             done
           done
           test "$(sha256sum $W/t2000-*.csv | cut -d' ' -f1 | sort -u | wc -l)" = 1 || { echo "t2000 outputs differ"; status=1; }
