@@ -153,11 +153,21 @@ jobs:
           python -m opennav tiles measure $G6 --worker-mode threads --thread-cache own --memory-max 350000000 \
             --output $W/g6-threads-own.csv --report $W/g6-linux-threads-own.json \
             --note "G6 A/B: threads, one page cache per thread" || echo "G6 threads-own A/B: checks failed"
-          # eviction order A/B: the order before WP2.2 (every decoded page before any transit entry)
-          sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
-          OPENNAV_PAGE_EVICTION=pages-first python -m opennav tiles measure $G6 --memory-max 350000000 \
-            --output $W/g6-pages-first.csv --report $W/g6-linux-pages-first.json \
-            --note "G6 A/B: OPENNAV_PAGE_EVICTION=pages-first" || echo "G6 pages-first A/B: checks failed"
+          # eviction order A/B: least recently used of either kind (the default evicts every decoded page first)
+          for mode in processes threads; do
+            sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+            OPENNAV_PAGE_EVICTION=lru python -m opennav tiles measure $G6 --worker-mode $mode --memory-max 350000000 \
+              --output $W/g6-lru-$mode.csv --report $W/g6-linux-lru-$mode.json \
+              --note "G6 A/B: OPENNAV_PAGE_EVICTION=lru, $mode" || echo "G6 lru $mode A/B: checks failed"
+          done
+          # allocator A/Bs for thread mode (not gate runs): glibc gives each thread its own malloc arena, whose
+          # free blocks the ledger cannot see; one arena, or large blocks returned to the OS
+          for env in MALLOC_ARENA_MAX=1 MALLOC_MMAP_THRESHOLD_=131072; do
+            sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+            env $env python -m opennav tiles measure $G6 --worker-mode threads --memory-max 350000000 \
+              --output $W/g6-threads-${env%%=*}.csv --report $W/g6-linux-threads-${env%%=*}.json \
+              --note "G6 A/B: threads, $env" || echo "G6 threads $env A/B: checks failed"
+          done
           # throughput, processes vs threads (not gate runs): 2,000 trips sampled from the package's nodes,
           # 1 GB cap, interleaved, two runs each
           python -m opennav tiles measure $G6 --memory-max 1000000000 --make-trips 2000 --trips $W/trips-2000.csv \

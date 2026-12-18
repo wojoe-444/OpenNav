@@ -1118,14 +1118,16 @@ def _digests(index):
         ('manifest_hash', index.get('manifest_hash')),)
 
 
-#: Eviction orders of `PageCache` (`OPENNAV_PAGE_EVICTION`). 'lru': the least recently used entry of either kind
-#: goes first. 'pages-first' (the order before WP2.2): every unpinned decoded page goes before any transit entry,
-#: so a hot origin page went before a cold search core or unpack block (review round 1, WP1.4).
-EVICTION_POLICIES = ('lru', 'pages-first')
+#: Eviction orders of `PageCache` (`OPENNAV_PAGE_EVICTION`). 'pages-first' (the default, the order before WP2.2):
+#: every unpinned decoded page goes before any transit entry, so a hot origin page goes before a cold search core
+#: or unpack block (review round 1, WP1.4). 'lru': the least recently used entry of either kind goes first.
+#: Measured (docs/multistate-results.md section 13): neither order reads fewer bytes in every setting (lru: fewer
+#: under the OD schedule on the multi-state package, more on Atlanta G6 and in input order), so the default is kept.
+EVICTION_POLICIES = ('pages-first', 'lru')
 
 
 def _eviction_policy(policy=None):
-    policy = policy or os.environ.get('OPENNAV_PAGE_EVICTION', '').strip().lower() or 'lru'
+    policy = policy or os.environ.get('OPENNAV_PAGE_EVICTION', '').strip().lower() or 'pages-first'
     if policy not in EVICTION_POLICIES:
         raise ValueError(f'OPENNAV_PAGE_EVICTION must be one of {EVICTION_POLICIES}, not {policy!r}')
     return policy
@@ -1217,10 +1219,10 @@ class PageCache:
         available = max(0, available)
         if self.total <= available:
             return
-        pins = self.pinned(pinned)
+        pins = self.pinned(pinned) if self.decoded else ()
         lru = self.policy == 'lru'
         while self.total > available:
-            victim = next((o for o in self.decoded if o not in pins), None)
+            victim = next((o for o in self.decoded if o not in pins), None) if self.decoded else None
             if victim is not None and lru and self.transit_cache:
                 oldest = next(iter(self.transit_cache))
                 if self._used.get(oldest, 0) < self._used.get(('page', victim), 0):
@@ -1645,8 +1647,16 @@ class QueryPages:
         """Recency of cores the kernel just swept from the table: the same as one `load_core` hit each."""
         cache = self.cache
         with cache.lock:
+            lru, used = cache.transit_cache, (cache._used if cache.policy == 'lru' else None)
+            clock = cache._clock
             for owner in owners:
-                cache.touch_transit(('core', owner))
+                key = ('core', owner)
+                if key in lru:  # another thread may have evicted it (this table still held it)
+                    lru.move_to_end(key)
+                    if used is not None:
+                        clock += 1
+                        used[key] = clock
+            cache._clock = clock
         self.transit_hits += len(owners)
 
     def has_transit(self, owner):

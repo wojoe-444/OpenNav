@@ -118,7 +118,8 @@ class TileRouter:
 
     def _register_ledger(self) -> None:
         led, key, store = self.ledger, id(self), self.store
-        led.set("skeleton", key, store.extents.nbytes + store.boundaries.nbytes
+        # keyed by the store: thread routers (WP2.2) share one store, so it is counted once
+        led.set("skeleton", ("store", id(store)), store.extents.nbytes + store.boundaries.nbytes
                 + (store.root / "manifest.json").stat().st_size, basis="nbytes+model(manifest file size)")
         led.gauge("snap_index", (key, "order"), lambda: self.snap_order.bytes if self.snap_order else 0)
         led.gauge("snap_index", (key, "pages"), lambda: self.snap_pages.resident if self.snap_pages else 0)

@@ -842,7 +842,8 @@ def gil(args):
     """What of a trip runs under the GIL (WP2.2): one router in one thread, every native entry point (tile and
     snap libraries) timed, package-file reads timed, and the Python side profiled. `native_s`: wall time inside
     native calls (ctypes CDLL: the GIL is released); `file_read_s`: inside `BoundedReader.read_at` (os.read
-    releases it too); the rest of the routing wall time holds the GIL. `top`: Python functions by own time
+    releases it too); `sha256_s`: inside `hashlib.sha256(data)` (releases it for inputs over 2 KiB); the rest
+    of the routing wall time holds the GIL (an upper bound: a few large numpy operations release it too). `top`: Python functions by own time
     (cProfile; its overhead inflates the Python side, so the shares come from the unprofiled pass)."""
     import cProfile
     import pstats
@@ -852,7 +853,8 @@ def gil(args):
     items = read_trips(args.trips, args.limit)
     store = TileStore(args.pkg)
     router = NativeTileRouter(store, cache_bytes=args.cache_bytes, pages=args.pages)
-    spent = {"native": 0.0, "read": 0.0, "native_calls": 0}
+    import hashlib
+    spent = {"native": 0.0, "read": 0.0, "sha": 0.0, "native_calls": 0}
 
     def timed(fn, key):
         def call(*a):
@@ -870,6 +872,7 @@ def gil(args):
             if name.startswith("opennav_"):
                 setattr(lib, name, timed(fn, "native"))
     fileio.BoundedReader.read_at = timed(fileio.BoundedReader.read_at, "read")
+    hashlib.sha256 = timed(hashlib.sha256, "sha")   # looked up at call time by every reader
 
     def route_all(subset):
         for t in subset:
@@ -885,7 +888,8 @@ def gil(args):
     w0, c0 = time.perf_counter(), time.thread_time()
     route_all(rest)
     wall, cpu = time.perf_counter() - w0, time.thread_time() - c0
-    held = wall - spent["native"] - spent["read"]
+    released = dict(spent)
+    held = wall - released["native"] - released["read"] - released["sha"]
     prof = cProfile.Profile()
     prof.enable()
     route_all(rest[:args.profile])
@@ -893,12 +897,13 @@ def gil(args):
     st = pstats.Stats(prof)
     rows = sorted(((v[2], f"{Path(k[0]).name}:{k[1]}:{k[2]}", v[1]) for k, v in st.stats.items()), reverse=True)
     out = dict(trips=len(rest), warm=len(warm), wall_s=round(wall, 3), thread_cpu_s=round(cpu, 3),
-               native_s=round(spent["native"], 3), native_calls=spent["native_calls"],
-               file_read_s=round(spent["read"], 3), gil_held_s=round(held, 3),
+               native_s=round(released["native"], 3), native_calls=released["native_calls"],
+               file_read_s=round(released["read"], 3), sha256_s=round(released["sha"], 3), gil_held_s=round(held, 3),
                gil_held_share=round(held / wall, 4), gil_held_ms_per_trip=round(held * 1e3 / len(rest), 3),
                amdahl_2_threads=round(1 / (held / wall + (1 - held / wall) / 2), 3),
                top=[dict(fn=name, own_s=round(own, 4), calls=calls) for own, name, calls in rows[:args.top]],
-               basis="wall time of one thread on an otherwise idle router; GIL held = wall - native - file reads")
+               basis="wall time of one thread on an otherwise idle router; GIL held = wall - native calls - "
+                     "file reads - SHA-256 (all timed in the unprofiled pass)")
     Path(args.out).write_text(json.dumps(out, indent=1))
     return {k: v for k, v in out.items() if k != "top"}
 
