@@ -143,8 +143,14 @@ def _landmark_blob(bounds_blob, count, library=None):
     (see `opennav_tiles_bounds_landmarks_build_v1`), bound to the bounds digest. None without landmarks."""
     from .native import _library, tile_library_path
 
-    lib = _library(library or tile_library_path())
-    if not count or not hasattr(lib, 'opennav_tiles_bounds_landmarks_build_v1'):
+    if not count:
+        return None
+    if library is None:
+        library = tile_library_path()
+        if not library.exists():  # no native library built: a sidecar without landmarks (plain bound settling)
+            return None
+    lib = _library(library)
+    if not hasattr(lib, 'opennav_tiles_bounds_landmarks_build_v1'):
         return None
     _, columns = decode_tile(bounds_blob)
     n_groups = len(columns['owners'])
