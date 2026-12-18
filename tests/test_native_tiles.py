@@ -110,7 +110,7 @@ def test_prepared_reuse_across_minutes_and_eviction(fx, tmp_path, evict):
     router = NativeTileRouter(store, params, pages=pages, cache_bytes=100_000)
     if evict:
         largest = max(size for _, size, _ in router.prepared.pages)
-        budget = (largest + router.prepared.bound_bytes) * 4 // 3 + 1
+        budget = (largest + router.prepared.bound_bytes + router.prepared.landmark_bytes) * 4 // 3 + 1
         router = NativeTileRouter(store, params, pages=pages, cache_bytes=budget)
     prepared = router.prepared
     assert prepared.bound_bytes

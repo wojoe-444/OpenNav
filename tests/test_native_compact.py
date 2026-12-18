@@ -1,0 +1,164 @@
+"""Compact (v2) sidecars and landmark (ALT) bound settling: the same routes as v1, bit for bit, and fail closed."""
+import ctypes as ct
+from dataclasses import replace
+from datetime import timedelta
+import os
+import random
+import shutil
+
+import numpy as np
+import pytest
+
+from opennav.engine.graph import build_graph
+from opennav.engine.profile import CostModel, Params
+from opennav.engine.search import Router
+from opennav.tiles import SnapError, TileIntegrityError, TileStore, build_tiles
+from opennav.tiles import compact
+from opennav.tiles.compact import convert_sidecar
+from opennav.tiles.native import NativeTileRouter, tile_library_path
+from opennav.tiles.native_pages import prepare_landmarks, prepare_pages
+from opennav.tiles.snap import write_snap_order
+from test_tiles import WHEN, grid_rows, oracle_route, write_parquet
+
+
+@pytest.fixture(scope='module', autouse=True)
+def native_library():
+    path = tile_library_path()
+    if not os.environ.get('OPENNAV_TILE_LIBRARY') and (
+            not path.is_file() or not hasattr(ct.PyDLL(str(path)), 'opennav_tiles_unpack_blocks_v1')):
+        pytest.skip('build native tiled release library first (native/tiles.md)')
+
+
+@pytest.fixture(scope='module')
+def grid(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp('compact')
+    rows, _ = grid_rows(random.Random(31), nx=12, ny=10)
+    for row in rows:  # a quiet residential north: tiles without traffic (every urban weight 0)
+        if int(row['id'].rsplit('_', 1)[1]) >= 5:
+            row['class'] = 'residential'
+    graph = build_graph(write_parquet(rows, tmp / 'grid.parquet'))
+    params = Params(dir_weight=0.6, urban_radius_m=150.0)
+    root = tmp / 'pkg'
+    build_tiles(graph, root, params=params, tile_target_edges=25)
+    write_snap_order(graph, root)
+    store = TileStore(root)
+    v1 = tmp / 'v1'
+    prepare_pages(store, v1, params, fine_bounds=True, snap_index=True, transit_core=True)
+    plain = tmp / 'v1-plain'  # no landmarks: the reference search order
+    shutil.copytree(v1, plain)
+    prepare_landmarks(store, plain, params, count=0)
+    return dict(tmp=tmp, g=graph, params=params, store=store, v1=v1, plain=plain,
+                oracle=Router(graph, CostModel(graph, params)))
+
+
+def _convert(grid, name, monkeypatch, detail_edges=8, block_bytes=300):
+    monkeypatch.setattr(compact, 'DETAIL_EDGES', detail_edges)
+    out = grid['tmp'] / name
+    if not out.exists():
+        convert_sidecar(grid['store'], grid['v1'], out, grid['params'], block_bytes=block_bytes)
+    return out
+
+
+def _queries(rng, count):
+    def point():
+        return 33 + rng.uniform(0, 0.036), -0.018 + rng.uniform(0, 0.044)
+    for index in range(count):
+        traffic = index % 4 != 0
+        yield point(), point(), (WHEN + timedelta(minutes=index * 53) if traffic else None), traffic
+
+
+def test_compact_and_landmarks_match_v1_bit_for_bit(grid, monkeypatch):
+    store, params = grid['store'], grid['params']
+    pages = _convert(grid, 'v2', monkeypatch)
+    stats = convert_sidecar(store, grid['v1'], grid['tmp'] / 'v2-default', params)  # default block sizes
+    assert stats['pages_v2'] + stats['details'] < stats['pages_v1']
+    assert stats['static_pages'] and stats['static_cores'] and stats['unpack_blocks']
+    budgets = (0, 48_000, 4_000_000)
+    # the reference: v1, no landmarks, same budget (a budget below the bound graph searches without bounds)
+    references = [NativeTileRouter(store, params, pages=grid['plain'], cache_bytes=b) for b in budgets]
+    reference = references[-1]
+    assert reference.prepared.landmarks == 0
+    landmarks_v1 = NativeTileRouter(store, params, pages=grid['v1'], cache_bytes=4_000_000)
+    assert landmarks_v1.prepared.landmarks > 0
+    routers = [landmarks_v1] + [NativeTileRouter(store, params, pages=pages, cache_bytes=b) for b in budgets]
+    expect = [reference] + references
+    assert all(r.prepared.compact for r in routers[1:]) and routers[-1].prepared.landmarks > 0
+    compared = 0
+    for origin, destination, when, traffic in _queries(random.Random(7), 40):
+        source, target = reference.snap(*origin), reference.snap(*destination)
+        if source.tie or target.tie:
+            continue
+        try:
+            want = reference.search(source, target, when, traffic=traffic)
+        except SnapError:
+            for router in routers:
+                with pytest.raises(SnapError):
+                    router.search(source, target, when, traffic=traffic)
+            continue
+        oracle = oracle_route(grid, origin, destination, when, traffic)
+        assert [ref.key for ref in want.edges] == oracle['keys']
+        for router, base in zip(routers, expect):
+            got = router.search(source, target, when, traffic=traffic)
+            assert got.edges == want.edges
+            assert (got.cost, got.distance_m, got.duration_s) == (want.cost, want.distance_m, want.duration_s)
+            # the same route, fractions and swept tiles; only the label count (`states`) may differ, because with
+            # landmarks the in-tile exit bound prunes less (it is still a valid bound: see `exit_bound`)
+            assert replace(got, states=0) == replace(base.search(source, target, when, traffic=traffic), states=0)
+        compared += 1
+    assert compared >= 15
+    warm = routers[-1].prepared
+    assert warm.detail_reads > 0 and warm.transit_reads > 0
+    tight = routers[2]
+    assert tight.peak_page_bytes <= tight.page_budget
+    assert routers[1].peak_page_bytes == 0 and routers[1].prepared.total_resident == 0
+    # the compact sidecar reads fewer bytes than v1 for the same queries
+    v1_bytes = landmarks_v1.prepared.bytes_read + landmarks_v1.prepared.transit_bytes_read
+    v2_bytes = warm.bytes_read + warm.transit_bytes_read
+    assert v2_bytes < v1_bytes
+
+
+def test_compact_fails_closed(grid, monkeypatch):
+    store, params = grid['store'], grid['params']
+    pages = _convert(grid, 'v2-tamper', monkeypatch)
+    router = NativeTileRouter(store, params, pages=pages, cache_bytes=0)
+    rng = random.Random(3)
+    for origin, destination, when, traffic in _queries(rng, 40):
+        source, target = router.snap(*origin), router.snap(*destination)
+        try:
+            route = router.search(source, target, when, traffic=traffic)
+        except SnapError:
+            continue
+        if route.tiles_touched >= 3:
+            break
+    else:
+        pytest.fail('no multi-tile route')
+    for name in ('details.bin', 'transit.bin'):
+        path = pages / name
+        original = path.read_bytes()
+        failures = 0
+        # flip one byte in each of several places: every flip that the query reads must fail closed
+        for at in np.linspace(0, len(original) - 1, 24).astype(int).tolist():
+            data = bytearray(original)
+            data[at] ^= 0x41
+            path.write_bytes(bytes(data))
+            fresh = NativeTileRouter(store, params, pages=pages, cache_bytes=0)
+            try:
+                got = fresh.search(source, target, when, traffic=traffic)
+            except TileIntegrityError:
+                failures += 1
+                continue
+            assert (got.edges, got.cost, got.duration_s) == (route.edges, route.cost, route.duration_s)
+        path.write_bytes(original)
+        assert failures > 0, name
+    path = pages / 'landmarks.bin'
+    original = path.read_bytes()
+    path.write_bytes(original[:-8] + bytes(8))
+    with pytest.raises(TileIntegrityError, match='landmark'):
+        NativeTileRouter(store, params, pages=pages)
+    path.write_bytes(original)
+    path = pages / 'details.bin'
+    original = path.read_bytes()
+    path.write_bytes(original[:-1])
+    with pytest.raises(TileIntegrityError):
+        NativeTileRouter(store, params, pages=pages)
+    path.write_bytes(original)

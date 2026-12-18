@@ -290,22 +290,28 @@ python -m benchmarks.procmon --out us-build.json --watch D:\opennav\us-pkg --wat
 python -m benchmarks.procmon --out us-prepare.json --watch D:\opennav\us-pages --min-free-gb 15 -- `
   python -m benchmarks.multistate prepare D:\opennav\us-pkg D:\opennav\us-pages --workers 14 --bounds-cell 0.05 `
   --max-tiles 100000 --max-ghosts 10000000 --max-groups 2000000 --max-arcs 100000000
-# 3. trips, G7a/G8 on one process, then the 2-worker batch under the meter
+# 2b. landmarks into us-pages, then the compact v2 sidecar (section 11; ~40 min estimated, one process, ~250 MB)
+python -m benchmarks.procmon --out us-compact.json --watch D:\opennav\us-pages-v2 --min-free-gb 15 -- `
+  python -m benchmarks.multistate compact D:\opennav\us-pkg D:\opennav\us-pages D:\opennav\us-pages-v2 --landmarks 8
+# 3. trips, G7a/G8 on one process, then the 2-worker batch under the meter (all on the v2 sidecar)
 python -m benchmarks.multistate trips D:\opennav\us-pkg us-trips.csv --n 100000 --pool 400000 --seed 52
-python -m benchmarks.multistate native D:\opennav\us-pkg D:\opennav\us-pages us-trips.csv us-g7a.json --limit 5000
-python -m opennav.measure --engine native-tiles --package D:\opennav\us-pkg --pages D:\opennav\us-pages `
+python -m benchmarks.multistate native D:\opennav\us-pkg D:\opennav\us-pages-v2 us-trips.csv us-g7a.json --limit 5000
+python -m benchmarks.multistate diskread D:\opennav\us-pages-v2\details.bin --block 40960 --n 2000 --seed 52
+python -m opennav.measure --engine native-tiles --package D:\opennav\us-pkg --pages D:\opennav\us-pages-v2 `
   --trips us-trips.csv --workers 2 --chunk 500 --cache-bytes 150000000 --memory-max 1000000000 `
   --disk-label "NVMe, local" --report us-g9.json
 ```
 
 - **Disk:** the input is about 5-7 GB, the package about 39 GB and the sidecar about 60 GB, so about 105 GB
-  persist. The build adds about 41 GB of spills on top of the package, which are deleted before preparation
+  persist. The v2 sidecar (section 11) adds about 12 GB (*estimate*). After step 2b, v1's `pages.bin` and
+  `transit.bin` may be deleted if no bounds rebuild is planned. The build adds about 41 GB of spills on top of the package, which are deleted before preparation
   starts. That fits in 140 GB with about 30 GB spare, but leaves no room for a second sidecar variant: rebuild
   bounds in place with `bounds` instead.
 - **Time for #52:** at the measured 71 CPU-ms/trip, 100,000 trips take 7,100 CPU-s, which is 3,550 s on 2 workers
   with no slack against the 3,600 s limit. Long national trips cost more, so **G9 is expected to fail on time
   unless the kernel gets faster** (section 4). After section 10 the multi-state mean is about 48 ms, but the
   *estimated* national mean is still 75-110 ms (3,750-5,500 s on 2 vCPUs): G9 is still expected to fail on time.
+  After section 11 (landmarks, compact sidecar) the *estimate* is 47-68 ms (2,350-3,400 s): expected to pass.
 - **Memory:** G9 needs a Linux cgroup host (R9). Windows runs are proxies only.
 - **Anchors:** the national anchor list (metro boxes or CBSA) is still open (R4). Traffic outside the anchors is
   free flow.
@@ -424,3 +430,184 @@ is 35 % local, 35 % regional and 30 % long, with long trips up to 5,000 km.
 - **G8 nationally:** long trips read about 11.6 MB here at a 510 km mean. At national lengths that would be
   roughly 25-30 MB, so a national mean of roughly 11 MB/trip and about 300 MB/s needed. That **fails G8** on
   this disk unless bytes per trip fall. This is the same lever as above.
+
+## 11. Long trips and bytes per trip: landmarks and a compact sidecar (#56)
+
+Long-trip CPU grew about linearly with trip length (section 10: 19.8 + 0.141 ms/km), and bytes per trip grew
+too (6.24 MB mean, 11.6 MB on long trips). Both are national blockers (G9 time, G8). This PR adds two exact
+changes. [native/tiles.md](../native/tiles.md) describes them in detail.
+
+1. **Goal-directed bound settling (ALT, `landmarks.bin`).** The lower-bound graph is settled in `dist + pot`
+   order, with 8 landmarks, instead of plain Dijkstra order. So it settles a corridor, not a disk around the
+   goal. Settled distances are still exact, and each tile is still chosen only on an exact key. So the tile
+   order, every prune and every route are unchanged. A sweep's exit bound no longer settles extra groups.
+2. **Compact sidecar (format v2).** It holds the same values bit for bit, in smaller checked pieces:
+   - narrowed page columns;
+   - pages without traffic drop their traffic columns;
+   - edge keys and lengths move to checked 1,024-edge blocks (`details.bin`);
+   - cores without traffic drop their affine columns;
+   - unpack data is flattened per core arc into checked blocks of about 8 KB, so a path reads only the blocks
+     of the arcs it uses. One native call expands all of a path's blocks.
+
+**Exactness.** On all 2,400 trips, each of the three new runs was compared with the base run of the same pair
+(`benchmarks.multistate compare`). Results: 2,395 identical, `path_diff 0`, `numeric_diff 0`, ETA deviation
+max 0. The same 5 trips were `no_route`. `tests/test_native_compact.py` checks v2 + landmarks against v1
+without landmarks bit for bit, at three page budgets. The label count (`states`) is the one field that may
+differ (see native/tiles.md).
+
+### Package and sidecar (rebuilt)
+
+**Package.** It was rebuilt at `2fa4c39` (graph build 2, #116; the same tree as `8d19bb5`), because the old
+`ms-pkg` predated graph build 2. Inputs: the six anchors of section 1 (Atlanta, Birmingham, Charleston,
+Charlotte, Nashville, Raleigh), `--tile-edges 15000 --workers 4 --memory-mb 3000 --national --data-version
+multistate-2026-11-18.0`.
+- 1,667 tiles, 24,998,416 edges, 635,347 ghost arcs, 6,186,786,400 bytes.
+- 1,026 s wall, 2,135 MB peak process-tree RSS, minimum free disk 12.9 GB.
+- `verify`: OK, 1,667 tiles in 29.7 s.
+
+The old `ms-pkg` and its sidecar were deleted. There is **no snap-order sidecar**: `write_snap_order` needs the
+monolithic graph, which `build-streaming` never has (25 M edges). So snap ties are flagged
+(`TileSnap.tie`), as before.
+
+**v1 sidecar** (`prepare --workers 4 --bounds-cell 0.02 --max-tiles 100000 --max-ghosts 5000000 --max-groups
+1000000 --max-arcs 60000000`, then 8 landmarks):
+- 2,376 s wall, 752 MB peak;
+- `pages.bin` 1,908,723,392; `snap.bin` 7,100,704,208; `transit.bin` 479,347,462; `bounds.bin` 28,408,280;
+  `landmarks.bin` 4,421,184.
+
+**v2** (`python -m benchmarks.multistate compact ms2-pkg ms2-pages ms2-pages-v2 --landmarks 8`):
+- 364 s wall, 217 MB peak, one process.
+- New files: `pages.bin` 729,034,721; `details.bin` 399,974,656; `transit.bin` 761,100,876 (1.89 GB in all).
+  `snap.bin`, `bounds.bin` and `landmarks.bin` are hard links to v1. 1,297 of 1,667 tiles have no traffic.
+- The v2 `transit.bin` is *larger* than v1's: flattened unpack blocks store each transit edge. A query reads
+  far less of it.
+
+### G7a: three interleaved pairs
+
+**Method.**
+- Frozen copies of the code and DLL, so no edit could reach a run.
+  - Base: default branch `da43410` with the v1 sidecar.
+  - New: this PR with v2.
+- Runs alternate base, new, base, new, ...
+- 2,400 trips, 200 MB page budget, one process each.
+- The host was shared (another agent's tile gates, a game, Defender). The load column is system-wide CPU,
+  including this run's own share. It fell during the series, so **compare within a pair**. Pair 3 had the
+  most similar load.
+
+| Run | Host busy | Mean CPU ms/trip | Local / regional / long ms | p99 latency ms | Cold start | Bytes/trip | Reads/trip |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| base-1 | 98 % | 55.1 | 28.3 / 39.8 / 104.4 | 344 | 4.9 s | 6,244,013 | 40.7 |
+| **new-1** | 96 % | **41.4** | 26.4 / 33.9 / 67.7 | 199 | 4.8 s | **1,707,671** | 42.4 |
+| base-2 | 98 % | 52.0 | 25.7 / 37.7 / 99.4 | 376 | 3.3 s | 6,244,013 | 40.7 |
+| **new-2** | 88 % | **30.0** | 19.2 / 24.2 / 49.6 | 172 | 6.0 s | 1,707,671 | 42.4 |
+| base-3 | 85 % | 36.9 | 18.4 / 26.6 / 70.5 | 184 | 2.5 s | 6,244,013 | 40.7 |
+| **new-3** | 87 % | **29.3** | 18.1 / 23.3 / 49.6 | 171 | 2.5 s | 1,707,671 | 42.4 |
+
+Means over the three runs of each:
+
+| | Base | New | Ratio |
+|---|---:|---:|---:|
+| mean CPU ms/trip | 48.0 | 33.6 | 1.43x |
+| local / regional ms | 24.1 / 34.7 | 21.2 / 27.1 | 1.14x / 1.28x |
+| **long ms** (720 trips, mean 510 km) | 91.4 | 55.6 | **1.64x** (pair 3: 70.5 → 49.6, 1.42x) |
+| long fit, ms | 20.4 + 0.139 / km | 16.3 + 0.077 / km | slope 1.8x (pair 3: 0.110 → 0.069, 1.6x) |
+| long 900-1,300 km (45 trips) | 161.1 ms | 94.8 ms | 1.70x |
+| **bytes/trip** | 6.24 MB | 1.71 MB | **3.66x** |
+| long-trip bytes | 11.56 MB (3.15 + 0.0165 MB/km) | 1.91 MB (1.74 + 0.0003 MB/km) | 6.1x |
+| mean read | 153 KB | 40 KB | |
+
+**Targets.**
+- Bytes/trip at least 2x lower: **met** (3.66x, and long-trip bytes now almost flat with length).
+- Long-trip CPU at least 2x lower: **not met**. It is 1.64x on 3-run means and 1.42x in the closest-loaded
+  pair; the slope per km is 1.6-1.8x lower.
+  - **What is left** (profile of 179 long trips, thread CPU, busy host, 97 ms/trip in all):
+    - core sweeps (`run_cores`) about 32 ms. This is about the same as before: the swept tiles (117 per long
+      trip) are unchanged by construction.
+    - snapping 12 ms;
+    - endpoint tiles (`add_start` + `add_goal`) 12 ms;
+    - unpacking 14 ms.
+  - The bound search fell from 40.5k to 11.2k settled groups and from 1.25 M to 0.31 M arcs per long trip.
+  - Halving long trips again needs fewer swept tiles, which is not exact under today's pop order (the
+    level-2 skeleton of the design).
+- G7a mean at most 50 ms with margin, aiming for 35 or less: **met**. 41.4 / 30.0 / 29.3 ms. The 41.4 run had
+  a 96 % busy host.
+
+| G7a clause | Gate | Base (3 runs) | New (3 runs) | Result |
+|---|---|---|---|---|
+| mean CPU per trip | <= 50 ms | 55.1 / 52.0 / 36.9 | **41.4 / 30.0 / 29.3** | pass |
+| p99 latency | <= 500 ms | 344 / 376 / 184 | **199 / 172 / 171** | pass |
+| cold start | <= 30 s | 4.9 / 3.3 / 2.5 s | **4.8 / 6.0 / 2.5 s** | pass |
+| ETA deviation at p99 from time-key quantisation | <= 0.5 % | 0 | **0** (identical ETAs) | pass |
+
+The base runs fail the mean clause on this busier host (55.1 and 52.0 ms); section 10 measured 46-49 ms at
+82-85 % load.
+
+### G8
+
+- **Bytes reading:** 100,000 trips x 1.71 MB in 3,600 s needs **47.4 MB/s** (before: 173 MB/s).
+- **Disk rate at the new mean read size** (40 KB): `diskread --block 40960 --n 2000`, seeds 52-54.
+  - `snap.bin`: 37.5, 102.6 and 117.7 MB/s. `details.bin`: 118.7, 134.6 and 143.1 MB/s.
+  - The disk was busy with other processes: 9-67 MB/s of background I/O was sampled right after. The 160 KiB
+    rate measured 74-174 MB/s in the same window, against 407-424 in section 10.
+  - Other block sizes on `snap.bin`, three runs each, MB/s:
+    - 16 KiB: 61 / 56 / 49;
+    - 32 KiB: 94 / 94 / 107;
+    - 64 KiB: 186 / 72 / 79.
+- **Result:**
+  - 0.5 x the median 40 KB reading (102.6, `snap.bin`) allows 51.3 MB/s: **pass, narrowly**.
+  - 0.5 x the `details.bin` readings allows 59-72 MB/s: pass.
+  - 0.5 x the slowest reading (37.5 MB/s, taken during the background I/O) allows 18.8 MB/s: **fail**.
+  - Under the same contended disk, the old format would need 173 MB/s against 37-87 allowed (0.5 x 74-174 at
+    160 KiB): a clear fail.
+  - Small reads are latency-bound at one outstanding read (about 0.25 ms each). G8 in MB/s at a 40 KB read is
+    therefore a harsh reading. The need in reads is 100,000 x 42.4 / 3,600 = 1,180 reads/s, against about
+    2,900-3,500 measured at QD1.
+- **Sustained:** one unthrottled worker reads 31-42 logical MB/s (base: 73-145). So 2 workers read 63-84 MB/s,
+  around 0.5 x the disk rate. Two such workers would finish 100,000 trips in about 35 minutes.
+
+### Parity at scale (Atlanta, Charlotte) and P8, on the rebuilt package with v2
+
+Method as in section 3: native on `ms2-pkg` + v2 with `--keep-keys`, then `oracle --parquet` on each clip
+(graph build 2 from the clip parquet), then `compare`.
+
+| | Atlanta | Charlotte |
+|---|---|---|
+| trips / routed by native | 300 / 298 | CLT_ROUTED |
+| failures | 1 `no_route` (id 58), 1 no road within 2 km (id 264): **the oracle fails the same two** | CLT_FAIL |
+| matched snaps: identical routes | **298 / 298** (ETA deviation max 0) | CLT_MATCHED |
+| routes leaving the clip | 0 | CLT_LEAVE |
+| independent snaps: endpoints same / fraction-only / other edges | 582 / 0 / 16 of 598 (all 16 flagged ties) | CLT_SNAPS |
+
+Per-area projection (R5, #116) removed the fraction-only differences of section 3 (517 and 510 there). What
+remains are snap ties, which a snap-order sidecar would settle; see above for why there is none.
+
+**P8** (Atlanta-only package rebuilt at the same code: `build-streaming .../atlanta/segments.parquet atl2-pkg
+--tile-edges 15000 --workers 2 --memory-mb 800 --national --anchor atlanta=-84.75,33.50,-84.20,34.05
+--data-version atlanta-2026-11-18.0`; 68 tiles, 1,010,903 edges, 98 s; then `prepare --workers 2
+--bounds-cell 0.02`):
+- **Columns:** all 1,010,903 edges were found. `urban`, `inbound`, `dist_core_km`, `length_m`, speed, class,
+  flags, bearings and `rev_key` are bit-identical. As before, 1,399 `dst_node_key` values differ at the clip
+  boundary.
+- **Routes, own snaps:** Atlanta-only (v1 sidecar) and multi-state (v2) give **298 / 298 identical paths and
+  bit-identical ETAs**, with 0 snap differences. The same 2 trips fail in both.
+- **Routes, replayed snaps:** also **298 / 298 identical**.
+- **P8 passes.**
+
+### National projection (*estimate*, not measured)
+
+- **Long trips.** The new fit is 16.3 + 0.077 ms/km (3-run means; pair 3: 14.5 + 0.069). At about 1,300 km,
+  that gives 104-116 ms. Allowing for growth beyond the fitted range (to 1,229 km), call it **100-170 ms**
+  (before: 180-300).
+- **National mean.** With the `trips` mix (35 % local, 35 % regional, 30 % long):
+  0.35 x 21.2 + 0.35 x 27.1 + 0.30 x (100-170) is about **47-68 CPU-ms/trip** (before: 75-110).
+- **100,000 trips on 2 vCPUs:** 4,700-6,800 CPU-s, so **about 2,350-3,400 s** against G9's 3,600 s (before:
+  3,750-5,500 s). G9 on time is now *expected to pass*, with little margin at the top of the range. Local and
+  regional trips are now most of the cost, mainly snapping and the endpoint tiles.
+- **Bytes.** Long-trip bytes are nearly flat with length (1.74 + 0.0003 MB/km). So a national mean is
+  estimated at about **1.8-2.2 MB/trip**: 50-61 MB/s at 100,000 trips/hour (before: about 11 MB/trip and
+  300 MB/s). Against 0.5 x a 40 KB QD1 rate of about 100-140 MB/s on this NVMe, that passes narrowly. On a
+  quieter disk it passes with margin. G8 depends on the disk class at small reads; report it with step 9.
+- **Disk for the national sidecar.** v2 adds about 20 % of the v1 sidecar's bytes: here, 1.89 GB on top of
+  9.5 GB. Nationally (package about 39 GB, so about 6.3x this one), that is roughly 12 GB more.
+  After conversion, v1's `pages.bin` and `transit.bin` can be deleted: v2 does not read them, and the hard
+  links keep snap, bounds and landmarks. But `bounds` (re-preparing the bound graph) needs a v1 sidecar.

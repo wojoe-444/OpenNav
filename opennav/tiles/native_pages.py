@@ -5,6 +5,7 @@ from collections import OrderedDict
 from contextlib import nullcontext
 import ctypes as ct
 from dataclasses import asdict
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -21,6 +22,7 @@ from .fileio import BoundedReader
 from .format import decode_tile, encode_tile, layout_columns, tile_layout
 from .keys import NONE32, TileIntegrityError, TileMismatchError, sha256_bytes
 from .snap_pages import INDEX_KEY as SNAP_INDEX_KEY, snap_page_parts, write_snap_parts
+from . import compact
 
 
 class _CorePage(ct.Structure):
@@ -111,6 +113,71 @@ def _copy_view(ptr, count, dtype):
 # Default bound-graph limits, sized for small (metro) packages. A larger package skips the bound graph
 # unless prepare_pages() is given a coarser `bounds_cell_deg` and higher limits (see native/tiles.md).
 BOUND_LIMITS = dict(max_tiles=8192, max_ghosts=250_000, max_groups=8192, max_arcs=500_000)
+
+# Landmarks (ALT) per bound graph: the query settles the bound graph goal-directed (A*), with the same exact
+# distances. 8 cost 8 x 2 x 4 bytes per group; 16 settled ~10 % fewer groups on the multi-state package.
+LANDMARKS = 8
+
+
+def _bounds_graph(library, columns, n_tiles):
+    """A Rust `BoundsGraph` handle for decoded `bounds.bin` columns (the caller frees it)."""
+    handle = ct.c_void_p()
+    indptr = np.ascontiguousarray(columns['indptr'], dtype=np.int32)
+    indices = np.ascontiguousarray(columns['indices'], dtype=np.int32)
+    bdata = np.ascontiguousarray(columns['data'], dtype=np.float64)
+    lookup = np.ascontiguousarray(columns['lookup'], dtype=np.int32)
+    sizes = np.ascontiguousarray(columns['sizes'], dtype=np.uint32)
+    rc = library.opennav_tiles_bounds_graph_new_v1(
+        len(columns['owners']), sizes.ctypes.data, n_tiles,
+        lookup.ctypes.data if len(lookup) else 0, len(lookup),
+        indptr.ctypes.data, indices.ctypes.data if len(indices) else 0,
+        bdata.ctypes.data if len(bdata) else 0, len(bdata), ct.byref(handle),
+    )
+    if rc != 0:
+        raise TileIntegrityError('invalid native bounds graph')
+    return handle
+
+
+def _landmark_blob(bounds_blob, count, library=None):
+    """`landmarks.bin` for a bound graph (its `bounds.bin` bytes): up to `count` landmarks and their distance table
+    (see `opennav_tiles_bounds_landmarks_build_v1`), bound to the bounds digest. None without landmarks."""
+    from .native import _library, tile_library_path
+
+    lib = _library(library or tile_library_path())
+    if not count or not hasattr(lib, 'opennav_tiles_bounds_landmarks_build_v1'):
+        return None
+    _, columns = decode_tile(bounds_blob)
+    n_groups = len(columns['owners'])
+    handle = _bounds_graph(lib, columns, len(columns['sizes']))
+    try:
+        ids = np.zeros(count, dtype=np.uint32)
+        table = np.zeros(n_groups * 2 * count, dtype=np.uint32)
+        got = ct.c_size_t()
+        rc = lib.opennav_tiles_bounds_landmarks_build_v1(handle, count, ids.ctypes.data, table.ctypes.data,
+                                                         ct.byref(got))
+        if rc != 0:
+            raise TileIntegrityError('landmark build failed')
+    finally:
+        lib.opennav_tiles_bounds_graph_free_v1(handle)
+    k = int(got.value)
+    if not k:
+        return None
+    return encode_tile(dict(kind='landmarks', count=k, scale=16, groups=n_groups,
+                            bounds_sha256=sha256_bytes(bounds_blob)),
+                       dict(ids=ids[:k], table=table[:n_groups * 2 * k]))
+
+
+def _write_landmarks(directory, index, bounds_blob, count, library, stats):
+    (directory / 'landmarks.bin').unlink(missing_ok=True)
+    index.pop('landmarks', None)
+    blob = _landmark_blob(bounds_blob, count, library) if bounds_blob else None
+    if blob is None:
+        stats['landmarks'] = 0
+        return
+    (directory / 'landmarks.bin').write_bytes(blob)
+    index['landmarks'] = [len(blob), sha256_bytes(blob)]
+    stats['landmarks'] = int(decode_tile(blob)[0]['count'])
+    stats['landmark_bytes'] = len(blob)
 
 
 def _groups(tile, fine, cell_deg=None):
@@ -430,7 +497,14 @@ def _build_transit_cores(store, directory, params, pages, stats, library=None, l
 
 
 def _identity(store, params):
-    return dict(format='native-car-pages-v1', package=store.manifest['manifest_hash'], params=asdict(params))
+    return dict(format=compact.FORMAT_V1, package=store.manifest['manifest_hash'], params=asdict(params))
+
+
+def _identity_matches(index, store, params):
+    """A v1 or a compact (v2) sidecar of this package and parameters."""
+    wanted = _identity(store, params)
+    return (index.get('format') in (compact.FORMAT_V1, compact.FORMAT_V2)
+            and all(index[key] == value for key, value in wanted.items() if key != 'format'))
 
 
 # Order matters: the first differing field is the most fundamental reason (design 7.5).
@@ -536,7 +610,8 @@ def _groups_task(task):
 
 
 def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_index=False,
-                  transit_core=False, library=None, bounds_cell_deg=None, bounds_limits=None, workers=1, log=None):
+                  transit_core=False, library=None, bounds_cell_deg=None, bounds_limits=None, workers=1, log=None,
+                  landmarks=LANDMARKS):
     """Write a new immutable sidecar directory, publishing its index last.
 
     The optional lower-bound graph groups each tile's incoming ghosts by geographic cells of 0.01 degree
@@ -592,6 +667,7 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
             index['bounds'] = [len(overlay), sha256_bytes(overlay)]
             if bounds_cell_deg:
                 index['bounds_cell_deg'] = bounds_cell_deg
+            _write_landmarks(directory, index, overlay, landmarks, library, stats)
         if log:
             log(f"bounds: {stats.get('bound_groups')} groups, {stats.get('bound_arcs')} arcs, "
                 f"skipped: {stats.get('bounds_skipped')}")
@@ -603,7 +679,8 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
     return stats
 
 
-def prepare_bounds(store, directory, params=None, *, cell_deg, limits=None, workers=1, log=None):
+def prepare_bounds(store, directory, params=None, *, cell_deg, limits=None, workers=1, log=None,
+                   landmarks=LANDMARKS, library=None):
     """Recompute only the lower-bound graph of an existing sidecar with another cell size (offline; no router
     may have the sidecar open). Pages, snap blocks and transit cores are untouched; the index is re-hashed
     and replaced atomically. Returns the same statistics as `prepare_pages`."""
@@ -617,7 +694,9 @@ def prepare_bounds(store, directory, params=None, *, cell_deg, limits=None, work
     stats = dict(page_reads=0, page_bytes_read=0)
     index.pop('bounds', None)
     index.pop('bounds_cell_deg', None)
+    index.pop('landmarks', None)
     (directory / 'bounds.bin').unlink(missing_ok=True)
+    (directory / 'landmarks.bin').unlink(missing_ok=True)
     if _bounds_wanted(store, limits):
         if workers > 1:
             pool = _pool(workers)
@@ -635,6 +714,7 @@ def prepare_bounds(store, directory, params=None, *, cell_deg, limits=None, work
             (directory / 'bounds.bin').write_bytes(overlay)
             index['bounds'] = [len(overlay), sha256_bytes(overlay)]
             index['bounds_cell_deg'] = cell_deg
+            _write_landmarks(directory, index, overlay, landmarks, library, stats)
     else:
         stats['bounds_skipped'] = 'tile or ghost count above limits'
     index['manifest_hash'] = manifest_hash(index)
@@ -644,12 +724,47 @@ def prepare_bounds(store, directory, params=None, *, cell_deg, limits=None, work
     return stats
 
 
-class _TransitCoreEntry:
-    __slots__ = ('data', 'page', 'size')
+def _read_index(store, directory, params):
+    index = json.loads((directory / 'index.json').read_text())
+    if index['manifest_hash'] != manifest_hash(index) or len(index['pages']) != store.n_tiles:
+        raise TileIntegrityError('invalid native page index')
+    if not _identity_matches(index, store, params):
+        raise TileMismatchError('rebuild native pages for this package and profile')
+    return index
 
-    def __init__(self, header, data, layout, size):
+
+def _publish_index(directory, index):
+    index['manifest_hash'] = manifest_hash(index)
+    tmp = directory / 'index.json.tmp'
+    tmp.write_text(json.dumps(index, sort_keys=True))
+    tmp.replace(directory / 'index.json')
+
+
+def prepare_landmarks(store, directory, params=None, *, count=LANDMARKS, library=None):
+    """(Re)compute only `landmarks.bin` of an existing sidecar from its `bounds.bin` (offline; no router may have
+    the sidecar open). `count=0` removes them. Returns the statistics (`landmarks`, `landmark_bytes`)."""
+    params = params or Params.load()
+    directory = Path(directory)
+    index = _read_index(store, directory, params)
+    if 'bounds' not in index:
+        raise ValueError('the sidecar has no bound graph')
+    size, digest = index['bounds']
+    blob = (directory / 'bounds.bin').read_bytes()
+    if len(blob) != size or sha256_bytes(blob) != digest:
+        raise TileIntegrityError('invalid native bounds digest')
+    stats = {}
+    _write_landmarks(directory, index, blob, count, library, stats)
+    _publish_index(directory, index)
+    return stats
+
+
+class _TransitCoreEntry:
+    __slots__ = ('data', 'page', 'size', 'ub_root', 'ub_off', 'ub_size', 'ub_sha')
+
+    def __init__(self, header, data, layout, size, compact_format=False):
         self.data = data
         self.size = size
+        self.ub_root = self.ub_off = self.ub_size = self.ub_sha = None
         core_edges = int(header['core_edges'])
         ghosts = int(header['ghosts'])
         shape = layout['arc_out'][1]
@@ -664,13 +779,33 @@ class _TransitCoreEntry:
                 raise TileIntegrityError('invalid transit core column')
             return addr
 
+        if compact_format:
+            # v2: a core without traffic has no affine columns (null pointers: the weight is c0), and carries
+            # the directory of its unpack blocks
+            if header.get('core_format') != 2 or bool(header.get('static')) != ('ca' not in layout) \
+                    or ('ca' in layout) != ('cb' in layout):
+                raise TileIntegrityError('invalid compact transit core')
+            directory = layout_columns(data, {k: layout[k] for k in ('ub_root', 'ub_off', 'ub_size', 'ub_sha')})
+            ub_root, ub_off, ub_size, ub_sha = (directory[k] for k in ('ub_root', 'ub_off', 'ub_size', 'ub_sha'))
+            n_blocks = len(ub_root) - 1
+            if (ub_root.dtype != np.uint32 or ub_off.dtype != np.uint64 or ub_size.dtype != np.uint32
+                    or ub_sha.dtype != np.uint8 or ub_root.ndim != 1 or n_blocks < 0
+                    or ub_off.shape != (n_blocks,) or ub_size.shape != (n_blocks,) or ub_sha.shape != (n_blocks, 32)
+                    or int(ub_root[0]) != 0 or int(ub_root[-1]) != core_arcs
+                    or (n_blocks and not (np.diff(ub_root.astype(np.int64)) > 0).all())):
+                raise TileIntegrityError('invalid unpack block directory')
+            self.ub_root, self.ub_off, self.ub_size, self.ub_sha = ub_root, ub_off, ub_size, ub_sha
+            affine = 'ca' in layout
+        else:
+            affine = True
+
         self.page = _CorePage(
             int(header['tile_id']), int(header['orig_edges']), core_edges, ghosts, core_arcs,
             address('arc_off', np.int64, core_edges + ghosts + 1),
             address('arc_out', np.uint32, core_arcs),
             address('c0', np.float64, core_arcs),
-            address('ca', np.float64, core_arcs),
-            address('cb', np.float64, core_arcs),
+            address('ca', np.float64, core_arcs) if affine else None,
+            address('cb', np.float64, core_arcs) if affine else None,
             address('dst_tile', np.uint32, core_edges),
             address('dst_slot', np.uint32, core_edges),
         )
@@ -690,19 +825,28 @@ class QueryPages:
                 detail = f' (stale tiles {stale})' if stale else ''
                 raise TileMismatchError(f"shortcut validity key mismatch: {', '.join(fields)}{detail}; "
                                         'rebuild native pages for this package, profile and parameters')
-            if any(index[key] != value for key, value in _identity(store, params).items()):
+            if not _identity_matches(index, store, params):
                 raise TileMismatchError('rebuild native pages for this package and profile')
+            self.compact = index['format'] == compact.FORMAT_V2
+            if self.compact and not (library is not None and hasattr(library, 'opennav_tiles_unpack_blocks_v1')
+                                     and hasattr(library, 'opennav_tiles_reweight_v1')):
+                raise TileMismatchError('a compact sidecar needs the native tile library with unpack blocks')
             self.pages = index['pages']
             self.snap_entries = index.get('snap_blocks_v1')  # v1 (Python reader); v2 below (native)
             self.snap_entries_v2 = index.get(SNAP_INDEX_KEY)
-            self.transit_entries = index.get('transit_core_v1')
+            self.transit_entries = index.get('transit_core_v2' if self.compact else 'transit_core_v1')
             self.path = self.directory / 'pages.bin'
             if self.path.stat().st_size != sum(size for _, size, _ in self.pages):
                 raise TileIntegrityError('incorrect native page file size')
+            self.details_path = self.directory / 'details.bin' if self.compact else None
+            if self.compact and (index.get('detail_edges') != compact.DETAIL_EDGES
+                                 or self.details_path.stat().st_size != index['details']):
+                raise TileIntegrityError('incorrect native detail file')
             self.transit_path = self.directory / 'transit.bin' if self.transit_entries is not None else None
             if self.transit_entries is not None:
                 if len(self.transit_entries) != store.n_tiles:
                     raise TileIntegrityError('incorrect transit core entry count')
+                # v1: [core entry, unpack entry]; v2: [core entry, [first block offset, block bytes]]
                 expected_size = sum(
                     c[1] + u[1] for pair in self.transit_entries if pair is not None for c, u in (pair,)
                 )
@@ -711,6 +855,7 @@ class QueryPages:
         except (KeyError, ValueError, TypeError, OSError) as error:
             raise TileIntegrityError('cannot open native page index') from error
         self.params = params
+        self.budget = budget
         self.tiles = store.tiles
         self._cw_vec = np.ascontiguousarray(_vec(params.class_weight), dtype=np.float64)
         self.reads = self.bytes_read = 0
@@ -722,11 +867,15 @@ class QueryPages:
         self.core_table = (ct.c_void_p * store.n_tiles)() if self.transit_entries is not None else None
         self.transit_resident = self.transit_reads = self.transit_bytes_read = 0
         self.transit_hits = self.transit_evictions = 0
+        self.detail_reads = self.detail_hits = 0
+        self._details_stream = None
+        self._details_fin = None
         self._pages_stream = None
         self._pages_fin = None
         self._transit_stream = None
         self._transit_fin = None
         self.bound_bytes = 0
+        self.landmarks = self.landmark_bytes = 0
         self.bounds_handle = None
         self._bounds_fin = None
         if 'bounds' in index and index['bounds'][0] <= budget:
@@ -748,21 +897,32 @@ class QueryPages:
                                       shape=(len(self.owners), len(self.owners)))
             self.bound_bytes = size
             if library is not None and hasattr(library, 'opennav_tiles_bounds_graph_new_v1'):
-                handle = ct.c_void_p()
-                indptr = np.ascontiguousarray(columns['indptr'], dtype=np.int32)
-                indices = np.ascontiguousarray(columns['indices'], dtype=np.int32)
-                bdata = np.ascontiguousarray(columns['data'], dtype=np.float64)
-                lookup = np.ascontiguousarray(self.lookup, dtype=np.int32)
-                rc = library.opennav_tiles_bounds_graph_new_v1(
-                    len(self.owners), self.sizes.ctypes.data, len(expected),
-                    lookup.ctypes.data if len(lookup) else 0, len(lookup),
-                    indptr.ctypes.data, indices.ctypes.data if len(indices) else 0,
-                    bdata.ctypes.data if len(bdata) else 0, len(bdata), ct.byref(handle),
-                )
-                if rc != 0:
-                    raise TileIntegrityError('invalid native bounds graph')
+                handle = _bounds_graph(library, columns, len(expected))
                 self.bounds_handle = handle
                 self._bounds_fin = weakref.finalize(self, library.opennav_tiles_bounds_graph_free_v1, handle)
+                if 'landmarks' in index and hasattr(library, 'opennav_tiles_bounds_graph_set_landmarks_v1') \
+                        and size + index['landmarks'][0] <= budget:
+                    self._load_landmarks(library, index, digest, len(self.owners))
+
+    def _load_landmarks(self, library, index, bounds_digest, n_groups):
+        size, digest = index['landmarks']
+        with BoundedReader(self.directory / 'landmarks.bin') as stream:
+            data = stream.read(size + 1)
+        if len(data) != size or sha256_bytes(data) != digest:
+            raise TileIntegrityError('invalid landmark digest')
+        header, columns = decode_tile(data)
+        count, table = int(header.get('count', 0)), columns.get('table')
+        if (header.get('kind') != 'landmarks' or header.get('bounds_sha256') != bounds_digest
+                or header.get('scale') != 16 or header.get('groups') != n_groups or table is None
+                or table.dtype != np.uint32 or table.shape != (n_groups * 2 * count,)):
+            raise TileIntegrityError('landmarks do not match the bound graph')
+        table = np.ascontiguousarray(table)
+        rc = library.opennav_tiles_bounds_graph_set_landmarks_v1(self.bounds_handle, count,
+                                                                  table.ctypes.data if len(table) else 0, len(table))
+        if rc != 0:
+            raise TileIntegrityError('invalid landmark table')
+        self.landmarks = count
+        self.landmark_bytes = table.nbytes  # only the Rust copy is kept
 
     def _get_pages_stream(self):
         if self._pages_stream is None or self._pages_stream.closed:
@@ -777,6 +937,137 @@ class QueryPages:
             self._transit_stream = stream
             self._transit_fin = weakref.finalize(self, stream.close)
         return self._transit_stream
+
+    def _get_details_stream(self):
+        if self._details_stream is None or self._details_stream.closed:
+            stream = BoundedReader(self.details_path)
+            self._details_stream = stream
+            self._details_fin = weakref.finalize(self, stream.close)
+        return self._details_stream
+
+    # Small checked pieces (detail and unpack blocks) are read in runs of consecutive blocks: one read and one
+    # admission per run, each block still checked by its own SHA-256. A block run never spans a gap, so the
+    # bytes read are exactly the blocks used.
+    _RUN_BYTES = 256 * 1024
+
+    @staticmethod
+    def _runs(blocks, spans):
+        """Consecutive blocks (sorted ids) grouped into runs whose file ranges touch, up to `_RUN_BYTES`."""
+        runs, run = [], []
+        for b in blocks:
+            if run and (b != run[-1] + 1 or spans[b][1] - spans[run[0]][0] > QueryPages._RUN_BYTES):
+                runs.append(run)
+                run = []
+            run.append(b)
+        if run:
+            runs.append(run)
+        return runs
+
+    def _admit_many(self, items, admit):
+        """Keep checked pieces `[(key, size, value)]` in the transit LRU while the budget allows."""
+        total = sum(size for _, size, _ in items)
+        available, pinned = admit(total)
+        if total <= available:
+            self.trim(available - total, pinned=pinned)
+        for key, size, value in items:
+            if self.resident + self.transit_resident + size <= available:
+                self.transit_cache[key] = (size, value)
+                self.transit_resident += size
+
+    def details(self, owner, columns, blocks, admit):
+        """{block: (edge keys, lengths)} for detail blocks `blocks` of compact page `owner` (`columns`, already
+        checked). `admit(size)` makes room and returns (available bytes, pinned pages)."""
+        out, missing = {}, []
+        cache = self.transit_cache
+        for block in blocks:
+            hit = cache.get(('detail', (owner, block)))
+            if hit is None:
+                missing.append(block)
+            else:
+                cache.move_to_end(('detail', (owner, block)))
+                self.detail_hits += 1
+                out[block] = hit[1]
+        if not missing:
+            return out
+        edges = int(self.tiles[owner]['edges'])
+        offsets, shas = columns['detail_off'], columns['detail_sha']
+        n_blocks = -(-edges // compact.DETAIL_EDGES)
+        if (offsets.dtype != np.uint64 or offsets.shape != (n_blocks + 1,) or shas.dtype != np.uint8
+                or shas.shape != (n_blocks, 32) or min(missing) < 0 or max(missing) >= n_blocks):
+            raise TileIntegrityError(f'native page {owner}: invalid detail directory')
+        spans = {b: (int(offsets[b]), int(offsets[b + 1])) for b in missing}
+        if any(not 0 <= lo <= hi for lo, hi in spans.values()):
+            raise TileIntegrityError(f'native page {owner}: invalid detail directory')
+        stream = self._get_details_stream()
+        items = []
+        for run in self._runs(sorted(missing), spans):
+            first = spans[run[0]][0]
+            stream.seek(first)
+            data = stream.read(spans[run[-1]][1] - first)
+            self.detail_reads += 1
+            self.bytes_read += len(data)
+            view = memoryview(data)
+            for b in run:
+                lo, hi = spans[b]
+                value = compact.detail_block(view[lo - first:hi - first], shas[b], owner, b, edges)
+                out[b] = value
+                items.append((('detail', (owner, b)), hi - lo, value))
+        self._admit_many(items, admit)
+        return out
+
+    def unpack_blocks(self, requests, admit):
+        """{(owner, block): checked bytes (an aligned u8 array)} for `requests`, a list of (owner, compact core of
+        that tile, sorted block ids). Missing blocks are read in runs of consecutive blocks and admitted once."""
+        out = {}
+        cache = self.transit_cache
+        items = []
+        stream = None
+        for owner, core, blocks in requests:
+            missing = []
+            for block in blocks:
+                key = ('ublock', (owner, block))
+                hit = cache.get(key)
+                if hit is None:
+                    missing.append(block)
+                else:
+                    cache.move_to_end(key)
+                    self.transit_hits += 1
+                    out[(owner, block)] = hit[1]
+            if not missing:
+                continue
+            if missing[0] < 0 or missing[-1] >= len(core.ub_size):
+                raise TileIntegrityError(f'transit unpack {owner}: no such block')
+            first_byte, total = self.transit_entries[owner][1]
+            spans = {}
+            for b in missing:
+                lo = int(core.ub_off[b])
+                hi = lo + int(core.ub_size[b])
+                if not first_byte <= lo <= hi <= first_byte + total:
+                    raise TileIntegrityError(f'transit unpack {owner}: block {b} outside the tile span')
+                spans[b] = (lo, hi)
+            if stream is None:
+                stream = self._get_transit_stream()
+            for run in self._runs(missing, spans):
+                first, last = spans[run[0]][0], spans[run[-1]][1]
+                stream.seek(first)
+                data = stream.read(last - first)
+                if len(data) != last - first:
+                    raise TileIntegrityError(f'transit unpack {owner}: short read')
+                self.transit_reads += 1
+                self.transit_bytes_read += len(data)
+                whole = np.frombuffer(data, dtype=np.uint8)
+                for b in run:
+                    lo, hi = spans[b]
+                    piece = whole[lo - first:hi - first]
+                    if hashlib.sha256(piece).digest() != core.ub_sha[b].tobytes():
+                        raise TileIntegrityError(f'transit unpack {owner}: block {b} does not match')
+                    if piece.ctypes.data % 8:
+                        piece = piece.copy()
+                    out[(owner, b)] = piece
+                    items.append((('ublock', (owner, b)), hi - lo, piece))
+        if items:
+            self._admit_many(items, admit)
+        return out
 
     @property
     def total_resident(self):
@@ -865,7 +1156,8 @@ class QueryPages:
             raise TileIntegrityError(f'incorrect transit {kind} header for tile {owner}')
         self.transit_reads += 1
         self.transit_bytes_read += size
-        obj = _TransitCoreEntry(header, data, layout, size) if kind == 'core' else _UnpackColumns(data, layout)
+        obj = (_TransitCoreEntry(header, data, layout, size, self.compact) if kind == 'core'
+               else _UnpackColumns(data, layout))
         if size <= available:
             self.trim(available - size, pinned=pinned)
             if self.resident + self.transit_resident + size <= available:
@@ -893,11 +1185,42 @@ class QueryPages:
         pm = scale * pm
         return am, pm, am + pm, am - pm, 1
 
-    def reweight(self, owner, columns, departure, traffic, library=None):
+    def _widen(self, owner, columns, details):
+        """Search columns of a compact page in the v1 types (query-local copies), with lazy edge keys and
+        lengths. Returns (columns, bytes of the copies)."""
+        out = dict(columns)
+        out['arc_off'] = compact.widen_offsets(columns['arc_off'])
+        for key in ('arc_out', 'dst_tile', 'dst_slot'):
+            out[key] = compact.widen_u32(columns[key])
+        extra = sum(out[key].nbytes for key in ('arc_off', 'arc_out', 'dst_tile', 'dst_slot')
+                    if out[key] is not columns[key])
+        edges = int(self.tiles[owner]['edges'])
+        if details is None:
+            def details(blocks):
+                return self.details(owner, columns, blocks, lambda size: (self.budget, ()))
+        resolved = {}  # blocks this query has already checked, shared by both columns
+        out['edge_key'] = compact.DetailColumn(details, 0, edges, resolved)
+        out['length_m'] = compact.DetailColumn(details, 1, edges, resolved)
+        return out, extra
+
+    def reweight(self, owner, columns, departure, traffic, library=None, details=None):
         counts = self.tiles[owner]
         edges, arcs = counts['edges'], counts['arcs']
+        extra = 0
+        static = False
+        if self.compact:
+            columns, extra = self._widen(owner, columns, details)
+            static = 'urban' not in columns
+            if library is None or not hasattr(library, 'opennav_tiles_reweight_v1'):
+                raise TileMismatchError('a compact sidecar needs the native tile library')
         if library is not None and hasattr(library, 'opennav_tiles_reweight_v1'):
             am, pm, _, _, has_traffic = self.peak_scalars(departure, traffic)
+            if static:
+                # every urban weight is 0, so each traffic factor is exactly 1 and the time is the free time:
+                # the same bits as reweighting with the dropped columns. The column pointers are not read.
+                has_traffic = 0
+                columns = dict(columns, cls=columns['free'], urban=columns['free'], inbound=columns['free'],
+                               dist_core_km=columns['free'])
             times = np.empty(edges, dtype=np.float64)
             weights = np.empty(arcs, dtype=np.float64)
             route = columns['route']
@@ -930,5 +1253,5 @@ class QueryPages:
             weights = columns['route'][columns['route_id']] + times[columns['arc_out']]
             np.maximum(weights, 1e-6, out=weights)
         tile = SimpleNamespace(id=owner, n_edges=edges, n_ghosts=counts['ghosts'],
-                               n_arcs=arcs, c=columns)
+                               n_arcs=arcs, c=columns, extra_nbytes=extra)
         return tile, times, weights

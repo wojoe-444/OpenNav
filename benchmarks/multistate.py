@@ -105,6 +105,27 @@ def prepare(args):
                 peak_wset_mb=getattr(info, "peak_wset", info.rss) / 1e6, **stats)
 
 
+def compact_sidecar(args):
+    """Landmarks for the bound graph of a v1 sidecar (in place), then a compact (v2) copy of it."""
+    import psutil
+    from opennav.tiles import TileStore
+    from opennav.tiles.compact import convert_sidecar
+    from opennav.tiles.native_pages import prepare_landmarks
+
+    proc = psutil.Process()
+    t0, c0 = time.perf_counter(), time.process_time()
+    store = TileStore(args.pkg)
+    log = (lambda m: print(f"[{time.perf_counter() - t0:8.1f}s] {m}", flush=True))
+    landmarks = prepare_landmarks(store, args.src, count=args.landmarks) if args.landmarks is not None else {}
+    log(f"landmarks: {landmarks}")
+    stats = convert_sidecar(store, args.src, args.dst, log=log)
+    files = {f.name: f.stat().st_size for f in Path(args.dst).iterdir()}
+    info = proc.memory_info()
+    return dict(wall_s=time.perf_counter() - t0, cpu_s=time.process_time() - c0, tiles=store.n_tiles,
+                sidecar_files=files, sidecar_bytes=sum(files.values()), landmarks=landmarks,
+                peak_wset_mb=getattr(info, "peak_wset", info.rss) / 1e6, **stats)
+
+
 # ---------------------------------------------------------------------------------------------- trips
 def trips(args):
     import numpy as np
@@ -334,9 +355,13 @@ def native(args):
 
     def counters():
         io = proc.io_counters()
+        # logical reads: whole pages, detail blocks (compact), transit chunks or unpack blocks, snap blocks
+        reads = (router.cache.stats.get("misses", 0) + (prepared.reads + getattr(prepared, "detail_reads", 0)
+                                                         + prepared.transit_reads if prepared else 0)
+                 + (blocks.reads if blocks is not None else 0))
         return (router.cache.stats.get("bytes_read", 0), prepared.bytes_read if prepared else 0,
                 prepared.transit_bytes_read if prepared and prepared.transit_entries is not None else 0,
-                blocks.bytes_read if blocks is not None else 0, io.read_bytes, io.read_count)
+                blocks.bytes_read if blocks is not None else 0, io.read_bytes, io.read_count, reads)
 
     results = []
     first_query_s = None
@@ -372,7 +397,7 @@ def native(args):
         rec["cpu_s"] = time.process_time() - c0
         rec["wall_s"] = time.perf_counter() - w0
         rec["raw_bytes"], rec["page_bytes"], rec["transit_bytes"], rec["snap_bytes"], rec["os_read_bytes"], \
-            rec["os_reads"] = (b - a for a, b in zip(k0, k1))
+            rec["os_reads"], rec["logical_reads"] = (b - a for a, b in zip(k0, k1))
         if first_query_s is None:
             first_query_s = rec["wall_s"]
         results.append(rec)
@@ -409,6 +434,10 @@ def summarize(results):
     out = dict(trips=n, status=status, cpu_ms_mean=float(np.mean(cpu)), cpu_ms=_percentiles(cpu),
                latency_ms_mean=float(np.mean(lat)), latency_ms=_percentiles(lat),
                logical_bytes_per_trip_mean=float(np.mean(byts)), logical_bytes=_percentiles(byts),
+               logical_reads_per_trip_mean=float(np.mean([r.get("logical_reads", 0) for r in results])),
+               page_bytes_per_trip_mean=float(np.mean([r["page_bytes"] for r in results])),
+               transit_bytes_per_trip_mean=float(np.mean([r["transit_bytes"] for r in results])),
+               snap_bytes_per_trip_mean=float(np.mean([r["snap_bytes"] for r in results])),
                os_read_bytes_per_trip_mean=float(np.mean([r["os_read_bytes"] for r in results])),
                logical_mb_per_s=float(sum(byts) / 1e6 / max(1e-9, sum(r["wall_s"] for r in results))),
                os_mb_per_s=float(sum(r["os_read_bytes"] for r in results) / 1e6 /
@@ -736,6 +765,9 @@ def main(argv=None):
         p.add_argument("--max-groups", type=int, default=8192)
         p.add_argument("--max-arcs", type=int, default=500_000)
         p.add_argument("--workers", type=int, default=1)
+    p = sub.add_parser("compact", help="landmarks for a v1 sidecar, then a compact (v2) copy")
+    p.add_argument("pkg"); p.add_argument("src"); p.add_argument("dst")
+    p.add_argument("--landmarks", type=int, default=8, help="landmark count written to SRC first (0: none)")
     p = sub.add_parser("trips")
     p.add_argument("pkg"); p.add_argument("out")
     p.add_argument("--n", type=int, default=2000)
@@ -780,7 +812,7 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=2); p.add_argument("--cache-bytes", type=int, default=150_000_000)
     p.add_argument("--limit", type=int)
     a = ap.parse_args(argv)
-    fn = {"clip": clip, "prepare": prepare, "bounds": prepare, "trips": trips, "stress": stress, "native": native, "oracle": oracle,
+    fn = {"clip": clip, "prepare": prepare, "bounds": prepare, "compact": compact_sidecar, "trips": trips, "stress": stress, "native": native, "oracle": oracle,
           "compare": compare, "columns": columns, "diskread": diskread, "workers": workers}[a.phase]
     res = fn(a)
     print(json.dumps(res, indent=1, default=str))

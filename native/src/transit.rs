@@ -220,6 +220,11 @@ pub struct BoundsGraph {
     indptr: Vec<i32>,
     indices: Vec<i32>,
     data: Vec<f64>,
+    /// Optional landmark (ALT) table: per group `2 * lm_count` values in units of `1 / LM_SCALE` seconds,
+    /// `[d(L_0 -> g) .. d(L_k -> g), d(g -> L_0) .. d(g -> L_k)]` on the *forward* bound graph (crossing
+    /// direction), computed on weights rounded down to that grid and capped at `u32::MAX`. See `landmarks`.
+    lm_count: usize,
+    lm: Vec<u32>,
 }
 
 impl BoundsGraph {
@@ -264,6 +269,8 @@ impl BoundsGraph {
             indptr: indptr.to_vec(),
             indices: indices.to_vec(),
             data: data.to_vec(),
+            lm_count: 0,
+            lm: Vec::new(),
         })
     }
 
@@ -307,6 +314,212 @@ unsafe extern "C" fn opennav_tiles_bounds_graph_free_v1(handle: *mut BoundsGraph
     if !handle.is_null() {
         drop(Box::from_raw(handle));
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Landmarks (ALT) for a goal-directed, still exact, bound solve.
+//
+// The query settles the reverse bound graph from the target. With a potential `pi(g)` that lower-bounds the
+// forward bound distance from the trip's origin groups to `g`, it can settle groups in A* order
+// (`dist + pi`) instead of Dijkstra order. Settled distances stay exact as long as `pi` is *consistent*
+// (`pi(u) <= w + pi(v)` for every reverse arc `u -> v` of weight `w`). The landmark potential
+// `max_l max(d(L_l, g) - max_o d(L_l, o), min_o d(o, L_l) - d(g, L_l))` is consistent by the triangle
+// inequality of the distances it is built from. To keep that exact in floating point, the distances are
+// computed in integers on weights rounded *down* to 1/LM_SCALE s (a lower-weight graph, so its triangle
+// inequality implies consistency for the real weights) and capped at u32::MAX (capping keeps it too).
+// ---------------------------------------------------------------------------------------------------------
+
+/// Landmark distances are integers in units of 1/LM_SCALE seconds (a power of two: exact in f64).
+const LM_SCALE: f64 = 16.0;
+const LM_CAP: u64 = u32::MAX as u64;
+
+/// Dijkstra in integers on a CSR graph; `dist` gets `u64::MAX` where unreachable.
+fn int_dijkstra(indptr: &[usize], indices: &[u32], weights: &[u64], source: usize, dist: &mut Vec<u64>) {
+    use std::cmp::Reverse;
+    let n = indptr.len() - 1;
+    dist.clear();
+    dist.resize(n, u64::MAX);
+    let mut heap = BinaryHeap::new();
+    dist[source] = 0;
+    heap.push(Reverse((0u64, source as u32)));
+    while let Some(Reverse((d, u))) = heap.pop() {
+        let u = u as usize;
+        if d > dist[u] {
+            continue;
+        }
+        for a in indptr[u]..indptr[u + 1] {
+            let v = indices[a] as usize;
+            let nd = d.saturating_add(weights[a]);
+            if nd < dist[v] {
+                dist[v] = nd;
+                heap.push(Reverse((nd, v as u32)));
+            }
+        }
+    }
+}
+
+impl BoundsGraph {
+    /// Choose up to `count` landmarks (farthest-first, deterministic) and return `(ids, table)` with the table
+    /// laid out as in `lm` (stride `2 * ids.len()`).
+    fn build_landmarks(&self, count: usize) -> (Vec<u32>, Vec<u32>) {
+        let n = self.n_groups;
+        if n == 0 || count == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        // The stored CSR is the reverse graph: an arc u -> v of weight w is a crossing from v into u.
+        let rev_ptr: Vec<usize> = self.indptr.iter().map(|&x| x as usize).collect();
+        let rev_idx: Vec<u32> = self.indices.iter().map(|&x| x as u32).collect();
+        let rev_w: Vec<u64> = self.data.iter().map(|&w| (w * LM_SCALE).floor() as u64).collect();
+        let mut fwd_ptr = vec![0usize; n + 1];
+        for &v in &rev_idx {
+            fwd_ptr[v as usize + 1] += 1;
+        }
+        for i in 0..n {
+            fwd_ptr[i + 1] += fwd_ptr[i];
+        }
+        let mut fill = fwd_ptr.clone();
+        let mut fwd_idx = vec![0u32; rev_idx.len()];
+        let mut fwd_w = vec![0u64; rev_idx.len()];
+        for u in 0..n {
+            for a in rev_ptr[u]..rev_ptr[u + 1] {
+                let v = rev_idx[a] as usize;
+                fwd_idx[fill[v]] = u as u32;
+                fwd_w[fill[v]] = rev_w[a];
+                fill[v] += 1;
+            }
+        }
+        let (mut from, mut to) = (Vec::new(), Vec::new());
+        // d(L -> g): forward graph from L; d(g -> L): reverse graph from L.
+        let solve = |l: usize, from: &mut Vec<u64>, to: &mut Vec<u64>| {
+            int_dijkstra(&fwd_ptr, &fwd_idx, &fwd_w, l, from);
+            int_dijkstra(&rev_ptr, &rev_idx, &rev_w, l, to);
+        };
+        // First landmark: the group farthest (there and back) from group 0 among those it connects to both ways.
+        solve(0, &mut from, &mut to);
+        let mut first = 0usize;
+        let mut far = 0u64;
+        for g in 0..n {
+            if from[g] != u64::MAX && to[g] != u64::MAX && from[g] + to[g] > far {
+                far = from[g] + to[g];
+                first = g;
+            }
+        }
+        let mut ids: Vec<u32> = Vec::new();
+        let mut cols: Vec<(Vec<u64>, Vec<u64>)> = Vec::new();
+        // Candidates: groups strongly connected with the first landmark; `mind` is the smallest round trip to a
+        // chosen landmark, and the next landmark maximises it (ties: smallest id).
+        let mut mind = vec![u64::MAX; n];
+        let mut connected = vec![false; n];
+        let mut next = Some(first);
+        while let Some(l) = next {
+            solve(l, &mut from, &mut to);
+            if ids.is_empty() {
+                for g in 0..n {
+                    connected[g] = from[g] != u64::MAX && to[g] != u64::MAX;
+                }
+            }
+            for g in 0..n {
+                if connected[g] {
+                    mind[g] = mind[g].min(from[g] + to[g]);
+                }
+            }
+            ids.push(l as u32);
+            cols.push((from.clone(), to.clone()));
+            next = None;
+            if ids.len() < count {
+                let mut best = 0u64;
+                for g in 0..n {
+                    if connected[g] && mind[g] > best {
+                        best = mind[g];
+                        next = Some(g);
+                    }
+                }
+            }
+        }
+        let k = ids.len();
+        let mut table = vec![0u32; n * 2 * k];
+        for (i, (from, to)) in cols.iter().enumerate() {
+            for g in 0..n {
+                table[g * 2 * k + i] = from[g].min(LM_CAP) as u32;
+                table[g * 2 * k + k + i] = to[g].min(LM_CAP) as u32;
+            }
+        }
+        (ids, table)
+    }
+}
+
+/// Build up to `count` landmarks of a bound graph. `out_ids` holds `count` values and `out_table`
+/// `n_groups * 2 * count`; the first `*out_count` ids and `n_groups * 2 * *out_count` table values are written.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_bounds_landmarks_build_v1(
+    handle: *const BoundsGraph,
+    count: usize,
+    out_ids: *mut u32,
+    out_table: *mut u32,
+    out_count: *mut usize,
+) -> i32 {
+    status(|| {
+        let bg = handle.as_ref().ok_or(INVALID)?;
+        let (ids, table) = bg.build_landmarks(count);
+        if ids.len() > count {
+            return Err(INVALID);
+        }
+        if !ids.is_empty() {
+            slice::from_raw_parts_mut(out_ids, ids.len()).copy_from_slice(&ids);
+            slice::from_raw_parts_mut(out_table, table.len()).copy_from_slice(&table);
+        }
+        *out_count = ids.len();
+        Ok(())
+    })
+}
+
+/// Attach a landmark table (`n_groups * 2 * count` values, as built above) to a bound graph. Call before any
+/// query uses the graph.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_bounds_graph_set_landmarks_v1(
+    handle: *mut BoundsGraph,
+    count: usize,
+    table: *const u32,
+    len: usize,
+) -> i32 {
+    status(|| {
+        let bg = handle.as_mut().ok_or(INVALID)?;
+        if len != bg.n_groups * 2 * count || (len > 0 && table.is_null()) {
+            return Err(INVALID);
+        }
+        bg.lm = if len == 0 { Vec::new() } else { slice::from_raw_parts(table, len).to_vec() };
+        bg.lm_count = if len == 0 { 0 } else { count };
+        Ok(())
+    })
+}
+
+/// `a - b`, rounded down far enough that it never exceeds the exact difference of the real numbers that `a` and
+/// `b` (each a rounded sum such as `dist + pot`) approximate. Exact when `b == 0`.
+#[inline]
+fn sub_down(a: f64, b: f64) -> f64 {
+    if b == 0.0 {
+        a
+    } else {
+        (a - b) - 4.0 * f64::EPSILON * (a.abs() + b.abs())
+    }
+}
+
+/// Landmark potential of group `g`, cached in `pot` (NaN = not computed yet). `a[l]` is the largest
+/// `d(L_l -> o)` and `b[l]` the smallest `d(o -> L_l)` over the origin groups `o`.
+#[inline]
+fn landmark_potential(pot: &mut [f64], lm: &[u32], k: usize, a: &[i64], b: &[i64], g: usize) -> f64 {
+    let p = pot[g];
+    if !p.is_nan() {
+        return p;
+    }
+    let row = &lm[g * 2 * k..(g + 1) * 2 * k];
+    let mut best = 0i64;
+    for l in 0..k {
+        best = best.max(row[l] as i64 - a[l]).max(b[l] - row[k + l] as i64);
+    }
+    let p = best as f64 / LM_SCALE;
+    pot[g] = p;
+    p
 }
 
 // ============================================================================
@@ -1436,6 +1649,14 @@ pub struct QueryV2 {
     local_heap: IndexedHeap, // scratch for the endpoint tiles' local Dijkstras
     group_mark: Vec<u32>, // per group: epoch of the current exit scan / tile resolution
     mark_epoch: u32,
+    // Goal direction (A*) of the bound solve with landmark potentials, when the bound graph has landmarks:
+    // the heap is keyed by `dist + pot`, so its minimum `F` bounds every unsettled group `g` by
+    // `F - pot(g)` instead of by `F`. Off (`pot` == 0, plain Dijkstra order) until `init_origin`.
+    lm_on: bool,
+    origin_done: bool,
+    pot: Vec<f64>,
+    lm_a: Vec<i64>,
+    lm_b: Vec<i64>,
     /// Profile counters, see `opennav_tiles_v2_stats_v1`.
     stats: [u64; STATS],
     tile_heap: BinaryHeap<Item>, // (tile minimum, tile), lazily deleted
@@ -1475,6 +1696,11 @@ impl QueryV2 {
             local_heap: IndexedHeap::new(),
             group_mark: Vec::new(),
             mark_epoch: 0,
+            lm_on: false,
+            origin_done: false,
+            pot: Vec::new(),
+            lm_a: Vec::new(),
+            lm_b: Vec::new(),
             stats: [0; STATS],
             tile_heap: BinaryHeap::new(),
             bounds,
@@ -1639,35 +1865,102 @@ impl QueryV2 {
         bg.group_of(tile, ghost).ok_or(INVALID)
     }
 
-    /// The smallest queued distance of the bound Dijkstra: a lower bound on the distance of every unsettled
-    /// group. `None` once every reachable group is settled.
+    /// The smallest key of the bound heap (`dist + pot`; with landmarks off just `dist`). Every unsettled group
+    /// `g` has a distance of at least `floor - pot(g)`. `None` once every reachable group is settled.
     #[inline]
     fn bound_floor(&mut self) -> Option<f64> {
         self.group_heap.peek().map(|(cost, _)| cost)
     }
 
-    /// Settle the next group of the reverse bound Dijkstra; `None` when exhausted.
+    /// The landmark potential of group `g` (0 when goal direction is off).
+    #[inline]
+    unsafe fn pot(&mut self, g: usize) -> f64 {
+        if !self.lm_on {
+            return 0.0;
+        }
+        let bg = &*self.bounds.unwrap_unchecked();
+        landmark_potential(&mut self.pot, &bg.lm, bg.lm_count, &self.lm_a, &self.lm_b, g)
+    }
+
+    /// Lower bound on the distance of unsettled group `g` given the heap minimum `floor`.
+    #[inline]
+    unsafe fn lower_of(&mut self, g: usize, floor: f64) -> f64 {
+        sub_down(floor, self.pot(g)).max(0.0)
+    }
+
+    /// Turn on goal direction for this query: `origin` are the bound groups the search can first arrive at
+    /// (the start tile's exits). Only before any group is settled, and only if the graph has landmarks; the
+    /// seeds already queued are re-keyed. Settled distances stay exact (consistent potential, see
+    /// `landmark_potential`); only the order in which groups settle changes.
+    unsafe fn init_origin(&mut self, origin: &[usize]) {
+        self.origin_done = true;
+        let Some(bg_ptr) = self.bounds else {
+            return;
+        };
+        let bg = &*bg_ptr;
+        let k = bg.lm_count;
+        if k == 0 || origin.is_empty() || self.stats[0] > 0 || self.group_dist.len() != bg.n_groups {
+            return;
+        }
+        let mut a = vec![i64::MIN; k];
+        let mut b = vec![i64::MAX; k];
+        for &o in origin {
+            let row = &bg.lm[o * 2 * k..(o + 1) * 2 * k];
+            for l in 0..k {
+                a[l] = a[l].max(row[l] as i64);
+                b[l] = b[l].min(row[k + l] as i64);
+            }
+        }
+        self.lm_a = a;
+        self.lm_b = b;
+        self.pot.clear();
+        self.pot.resize(bg.n_groups, f64::NAN);
+        self.lm_on = true;
+        let queued: Vec<u32> = self.group_heap.nodes().collect();
+        self.group_heap.reset(bg.n_groups);
+        for g in queued {
+            let key = self.group_dist[g as usize] + self.pot(g as usize);
+            self.group_heap.push_or_decrease(g, key);
+        }
+    }
+
+    /// Settle the next group of the reverse bound search; `None` when exhausted.
     #[inline]
     unsafe fn settle_next(&mut self) -> Option<(usize, f64)> {
         let bg = &*self.bounds?;
-        let (cost, u) = self.group_heap.pop()?;
+        let (_, u) = self.group_heap.pop()?;
         let u = u as usize;
+        let cost = self.group_dist[u];
         self.group_done[u] = true;
         self.stats[0] += 1;
         let (lo, hi) = (bg.indptr[u] as usize, bg.indptr[u + 1] as usize);
         self.stats[1] += (hi - lo) as u64;
-        // Arc weights are >= 0 (checked when the graph is built), so for a settled `v` the new distance
-        // `cost + w >= cost >= dist[v]` never improves it: no `done` test is needed here.
+        // Arc weights are >= 0 (checked when the graph is built) and the potential is consistent, so a settled
+        // `v` is never improved: no `done` test is needed here.
         let (indices, data) = (&bg.indices[lo..hi], &bg.data[lo..hi]);
-        let dist = &mut self.group_dist;
-        for (&v, &w) in indices.iter().zip(data) {
-            let v = v as usize;
-            let nd = cost + w;
-            // SAFETY: every index was checked against n_groups (= dist.len()) in `from_slices`
-            let slot = dist.get_unchecked_mut(v);
-            if nd < *slot {
-                *slot = nd;
-                self.group_heap.push_or_decrease(v as u32, nd);
+        if self.lm_on {
+            let (k, lm) = (bg.lm_count, &bg.lm[..]);
+            for (&v, &w) in indices.iter().zip(data) {
+                let v = v as usize;
+                let nd = cost + w;
+                let slot = self.group_dist.get_unchecked_mut(v);
+                if nd < *slot {
+                    *slot = nd;
+                    let p = landmark_potential(&mut self.pot, lm, k, &self.lm_a, &self.lm_b, v);
+                    self.group_heap.push_or_decrease(v as u32, nd + p);
+                }
+            }
+        } else {
+            let dist = &mut self.group_dist;
+            for (&v, &w) in indices.iter().zip(data) {
+                let v = v as usize;
+                let nd = cost + w;
+                // SAFETY: every index was checked against n_groups (= dist.len()) in `from_slices`
+                let slot = dist.get_unchecked_mut(v);
+                if nd < *slot {
+                    *slot = nd;
+                    self.group_heap.push_or_decrease(v as u32, nd);
+                }
             }
         }
         Some((u, cost))
@@ -1684,7 +1977,7 @@ impl QueryV2 {
             let Some(floor) = self.bound_floor() else {
                 return (f64::INFINITY, true); // unreachable in the bound graph: no route continues from here
             };
-            let lower = bounded(cost, floor);
+            let lower = bounded(cost, self.lower_of(grp, floor));
             if lower >= limit || limit == f64::INFINITY {
                 // decided, or no route yet: the floor is a valid provisional bound (see `resolve_tile`)
                 return (lower, false);
@@ -1696,6 +1989,12 @@ impl QueryV2 {
     /// Smallest lower bound over the exits of a tile (`exits` yields (head tile, head slot)), as the eager
     /// scan computed it: the exact minimum when it is below `best`, otherwise some value >= `best`. 0.0 when
     /// no exit has a finite bound (no pruning).
+    ///
+    /// With goal direction (landmarks) it settles nothing: the result is the smallest settled exit or
+    /// `floor - max pot` over the open ones, whichever is smaller. That is still a valid lower bound, and it only
+    /// prunes labels whose completion would exceed `best`, so routes and ties are unchanged. Settling on would be
+    /// expensive here: an open exit is only bounded by `floor - pot`, so deciding it took the bound search well
+    /// past `best` (about 24k extra groups per long multi-state trip, more than the whole goal-directed search).
     unsafe fn exit_bound(&mut self, exits: &mut dyn Iterator<Item = (u32, u32)>) -> f64 {
         self.stats[4] += 1;
         self.mark_epoch = self.mark_epoch.wrapping_add(1);
@@ -1706,6 +2005,8 @@ impl QueryV2 {
         let epoch = self.mark_epoch;
         let mut best_exit = f64::INFINITY;
         let mut open = 0usize;
+        // Every open exit group `g` has distance >= floor - pot(g) >= floor - max_pot.
+        let mut max_pot = 0.0f64;
         for (head, slot) in exits {
             let Ok(grp) = self.group_of_slot(head as usize, slot) else {
                 continue;
@@ -1715,14 +2016,16 @@ impl QueryV2 {
             } else if self.group_mark[grp] != epoch {
                 self.group_mark[grp] = epoch;
                 open += 1;
+                max_pot = max_pot.max(self.pot(grp));
             }
         }
         while open > 0 {
             let Some(floor) = self.bound_floor() else {
                 break; // the open exits are unreachable: infinite
             };
-            if floor >= best_exit.min(self.best) {
-                best_exit = best_exit.min(floor);
+            let lower = sub_down(floor, max_pot).max(0.0);
+            if lower >= best_exit.min(self.best) || self.lm_on {
+                best_exit = best_exit.min(lower);
                 break;
             }
             if let Some((u, d)) = self.settle_next() {
@@ -1760,7 +2063,16 @@ impl QueryV2 {
         pending.clear();
         let mut order: Vec<(f64, u32)> = open.iter().map(|(&g, &c)| (c, g)).collect();
         order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        // With goal direction an open arrival (c, g) is bounded by `bounded(c, floor - pot(g))`. The smallest of
+        // those is at least `max(min c, (min (c - pot) + floor) * (1 - slack))`, so the arrivals are also kept in
+        // `(c - pot)` order. Without landmarks pot == 0 and both orders agree (the bound is `bounded(min c, floor)`).
+        let mut by_reduced: Vec<(f64, u32)> = Vec::new();
+        if self.lm_on {
+            by_reduced = order.iter().map(|&(c, g)| (sub_down(c, self.pot(g as usize)), g)).collect();
+            by_reduced.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        }
         let mut first = 0usize;
+        let mut first_reduced = 0usize;
         let mut reachable = true;
         loop {
             while first < order.len() && self.group_done[order[first].1 as usize] {
@@ -1773,7 +2085,16 @@ impl QueryV2 {
                 reachable = false; // every reachable group is settled: the open arrivals cannot reach the target
                 break;
             };
-            if bounded(order[first].0, floor) >= exact.min(self.best) {
+            let lower = if self.lm_on {
+                while self.group_done[by_reduced[first_reduced].1 as usize] {
+                    first_reduced += 1; // terminates: some arrival is still open (`first` above)
+                }
+                let reduced = by_reduced[first_reduced].0;
+                order[first].0.max(sub_down(floor, -reduced) * (1.0 - BOUND_ROUNDING_SLACK))
+            } else {
+                bounded(order[first].0, floor)
+            };
+            if lower >= exact.min(self.best) {
                 break; // every open arrival is at least the key (or at least `best`)
             }
             match self.settle_next() {
@@ -1796,7 +2117,17 @@ impl QueryV2 {
                 }
             }
             if let (Some(&(c, _)), Some(floor)) = (pending.first(), self.bound_floor()) {
-                key = key.min(bounded(c, floor));
+                if self.lm_on {
+                    let reduced = by_reduced[first_reduced..]
+                        .iter()
+                        .filter(|(_, g)| !self.group_done[*g as usize])
+                        .map(|&(r, _)| r)
+                        .next()
+                        .unwrap_or(f64::INFINITY);
+                    key = key.min(c.max(sub_down(floor, -reduced) * (1.0 - BOUND_ROUNDING_SLACK)));
+                } else {
+                    key = key.min(bounded(c, floor));
+                }
             }
         }
         let w = &mut self.work[t];
@@ -1915,6 +2246,28 @@ impl QueryV2 {
         let weights = if arcs == 0 { &[] } else { slice::from_raw_parts(page.weights, arcs) };
         let heads = if edges == 0 { &[] } else { slice::from_raw_parts(page.heads, edges) };
         let dst_slots = if edges == 0 { &[] } else { slice::from_raw_parts(page.slots_at_head, edges) };
+
+        if !self.origin_done && self.bounds.is_some() {
+            // Goal direction for the bound solve: every route first arrives at a ghost that an exit of a start
+            // tile (or a start edge itself) leads to. The first start tile is enough (others only lose some
+            // pruning, never exactness).
+            let mut origin = Vec::new();
+            for e in 0..edges {
+                if heads[e] != page.tile && dst_slots[e] != NONE {
+                    if let Ok(g) = self.group_of_slot(heads[e] as usize, dst_slots[e]) {
+                        origin.push(g);
+                    }
+                }
+            }
+            for s in &self.starts {
+                if s.slot != NONE && s.head != s.edge.tile {
+                    if let Ok(g) = self.group_of_slot(s.head as usize, s.slot) {
+                        origin.push(g);
+                    }
+                }
+            }
+            self.init_origin(&origin);
+        }
 
         let mut dist = vec![f64::INFINITY; edges];
         let mut pred_edge = vec![NONE; edges];
@@ -2113,8 +2466,11 @@ impl QueryV2 {
         let offsets = slice::from_raw_parts(page.offsets, total_slots + 1);
         let outgoing = if arcs == 0 { &[] } else { slice::from_raw_parts(page.outgoing, arcs) };
         let c0 = if arcs == 0 { &[] } else { slice::from_raw_parts(page.c0, arcs) };
-        let ca = if arcs == 0 { &[] } else { slice::from_raw_parts(page.ca, arcs) };
-        let cb = if arcs == 0 { &[] } else { slice::from_raw_parts(page.cb, arcs) };
+        // A core without affine columns (a tile without traffic) has ca == cb == 0, so its weight is c0 itself:
+        // `c0 + alpha * 0 + beta * 0` is exactly `c0` (adding a signed zero to a positive value).
+        let affine = arcs > 0 && !page.ca.is_null() && !page.cb.is_null();
+        let ca = if affine { slice::from_raw_parts(page.ca, arcs) } else { &[] };
+        let cb = if affine { slice::from_raw_parts(page.cb, arcs) } else { &[] };
         let heads = if core_edges == 0 { &[] } else { slice::from_raw_parts(page.heads, core_edges) };
         let slots = if core_edges == 0 { &[] } else { slice::from_raw_parts(page.slots_at_head, core_edges) };
 
@@ -2161,7 +2517,7 @@ impl QueryV2 {
             let e = offsets[core_slot + 1] as usize;
             for a in s..e {
                 let v = outgoing[a] as usize;
-                let w = c0[a] + alpha * ca[a] + beta * cb[a];
+                let w = if affine { c0[a] + alpha * ca[a] + beta * cb[a] } else { c0[a] };
                 let ncost = item.cost + w;
                 let id = ids[v];
                 if ncost >= self.best || (id != NONE && ncost >= self.labels[id as usize].cost) {
@@ -2594,6 +2950,9 @@ impl QueryV2 {
             + vec_bytes(&self.group_dist)
             + vec_bytes(&self.group_done)
             + vec_bytes(&self.group_mark)
+            + vec_bytes(&self.pot)
+            + vec_bytes(&self.lm_a)
+            + vec_bytes(&self.lm_b)
             + self.group_heap.capacity_bytes()
             + self.local_heap.capacity_bytes()
             + self.tile_heap.capacity() * std::mem::size_of::<Item>()
@@ -2735,6 +3094,192 @@ unsafe extern "C" fn opennav_tiles_unpack_run_v1(
                 *out_time.add(count) = time;
                 *out_turn.add(count) = *c.eta.add(eta_id);
                 count += 1;
+            }
+        }
+        Ok(count as i64)
+    };
+    match catch_unwind(AssertUnwindSafe(call)) {
+        Ok(Ok(n)) => n,
+        Ok(Err(code)) => code as i64,
+        Err(_) => INVALID as i64,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Unpack blocks (compact sidecar): a tile's contraction trees, flattened per root (core arc) into its transit
+// edges in path order, cut into blocks of consecutive roots. Each block is self-contained (its own transit-edge
+// and ETA-turn tables) and checked by its own SHA-256, so a path reads only the blocks of the roots it uses.
+//
+// Layout (little-endian; every array starts at a multiple of 8 bytes; the length must match exactly):
+//   0  magic b"ONUB", 4 version u16 (1), 6 flags u16 (bit 0: t_u/t_krad present, bit 1: t_local is u32),
+//   8  n_roots u32, 12 n_leaves u32, 16 n_te u32, 20 n_eta u32, 24 first_root u32, 28 tile u32,
+//   32 t_key u64[n_te], t_length f64[n_te], t_free f64[n_te], [t_u f64[n_te], t_krad f64[n_te]],
+//      eta f64[n_eta], root_off u32[n_roots + 1], t_local (u16|u32)[n_te], leaf_te u16[n_leaves],
+//      leaf_eta u16[n_leaves]
+// ---------------------------------------------------------------------------------------------------------
+
+const UNPACK_BLOCK_MAGIC: &[u8; 4] = b"ONUB";
+
+struct UnpackBlock<'a> {
+    n_roots: usize,
+    first_root: u32,
+    traffic: bool,
+    t_key: &'a [u64],
+    t_length: &'a [f64],
+    t_free: &'a [f64],
+    t_u: &'a [f64],
+    t_krad: &'a [f64],
+    eta: &'a [f64],
+    root_off: &'a [u32],
+    t_local16: &'a [u16],
+    t_local32: &'a [u32],
+    leaf_te: &'a [u16],
+    leaf_eta: &'a [u16],
+}
+
+#[inline]
+fn align8(x: usize) -> usize {
+    (x + 7) & !7
+}
+
+/// Parse and check a block (header, sizes, alignment and every index), or INVALID.
+unsafe fn parse_unpack_block<'a>(ptr: *const u8, len: usize, tile: u32) -> Result<UnpackBlock<'a>, i32> {
+    if ptr.is_null() || len < 32 || (ptr as usize) % 8 != 0 {
+        return Err(INVALID);
+    }
+    let head = slice::from_raw_parts(ptr, 32);
+    let u16_at = |o: usize| u16::from_le_bytes([head[o], head[o + 1]]);
+    let u32_at = |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]);
+    if &head[0..4] != UNPACK_BLOCK_MAGIC || u16_at(4) != 1 || u16_at(6) & !3 != 0 || u32_at(28) != tile {
+        return Err(INVALID);
+    }
+    let flags = u16_at(6);
+    let traffic = flags & 1 != 0;
+    let wide = flags & 2 != 0;
+    let (n_roots, n_leaves, n_te, n_eta) = (u32_at(8) as usize, u32_at(12) as usize, u32_at(16) as usize, u32_at(20) as usize);
+    let mut off = 32usize;
+    let mut take = |bytes: usize| -> Result<usize, i32> {
+        let at = align8(off);
+        let end = at.checked_add(bytes).ok_or(INVALID)?;
+        if end > len {
+            return Err(INVALID);
+        }
+        off = end;
+        Ok(at)
+    };
+    let f64s = n_te.checked_mul(8).ok_or(INVALID)?;
+    let o_key = take(f64s)?;
+    let o_len = take(f64s)?;
+    let o_free = take(f64s)?;
+    let (o_u, o_krad) = if traffic { (take(f64s)?, take(f64s)?) } else { (0, 0) };
+    let o_eta = take(n_eta.checked_mul(8).ok_or(INVALID)?)?;
+    let o_root = take((n_roots + 1).checked_mul(4).ok_or(INVALID)?)?;
+    let o_local = take(n_te.checked_mul(if wide { 4 } else { 2 }).ok_or(INVALID)?)?;
+    let o_lte = take(n_leaves.checked_mul(2).ok_or(INVALID)?)?;
+    let o_leta = take(n_leaves.checked_mul(2).ok_or(INVALID)?)?;
+    if off != len {
+        return Err(INVALID);
+    }
+    let at = |o: usize| ptr.add(o);
+    let b = UnpackBlock {
+        n_roots,
+        first_root: u32_at(24),
+        traffic,
+        t_key: slice::from_raw_parts(at(o_key) as *const u64, n_te),
+        t_length: slice::from_raw_parts(at(o_len) as *const f64, n_te),
+        t_free: slice::from_raw_parts(at(o_free) as *const f64, n_te),
+        t_u: if traffic { slice::from_raw_parts(at(o_u) as *const f64, n_te) } else { &[] },
+        t_krad: if traffic { slice::from_raw_parts(at(o_krad) as *const f64, n_te) } else { &[] },
+        eta: slice::from_raw_parts(at(o_eta) as *const f64, n_eta),
+        root_off: slice::from_raw_parts(at(o_root) as *const u32, n_roots + 1),
+        t_local16: if wide { &[] } else { slice::from_raw_parts(at(o_local) as *const u16, n_te) },
+        t_local32: if wide { slice::from_raw_parts(at(o_local) as *const u32, n_te) } else { &[] },
+        leaf_te: slice::from_raw_parts(at(o_lte) as *const u16, n_leaves),
+        leaf_eta: slice::from_raw_parts(at(o_leta) as *const u16, n_leaves),
+    };
+    if b.root_off[0] != 0 || b.root_off[n_roots] as usize != n_leaves || b.root_off.windows(2).any(|w| w[0] > w[1])
+        || b.leaf_te.iter().any(|&x| x as usize >= n_te)
+        || b.leaf_eta.iter().any(|&x| x as usize >= n_eta)
+    {
+        return Err(INVALID);
+    }
+    Ok(b)
+}
+
+/// Expand core arcs `roots` (tile-level ids, in path order) from checked unpack blocks, exactly like
+/// `opennav_tiles_unpack_run_v1`: local edge id, key, length, time at the query minute
+/// (`free * clip(1 + u * (alpha + krad * beta), 0.8, 4.0)`; `free` for a block without traffic columns, where
+/// `u == 0` and the factor is exactly 1) and the real (ETA) turn cost into the edge. `blocks`/`lens` are the
+/// blocks the roots use, `block_tile[j]` the tile block `j` must belong to, and `which[i]` the index (into
+/// `blocks`) of the block holding `roots[i]`; the roots of a whole path (several tiles) go in one call.
+/// `out_end[i]` (if not null) receives the output count after root `i`. Each block is parsed and checked once
+/// per call. Returns the count, -4 if `capacity` is too small (nothing is valid then), -1 on invalid data.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_unpack_blocks_v1(
+    blocks: *const *const u8,
+    lens: *const usize,
+    block_tile: *const u32,
+    n_blocks: usize,
+    roots: *const u32,
+    which: *const u32,
+    n_roots: usize,
+    alpha: f64,
+    beta: f64,
+    has_traffic: i32,
+    out_local: *mut u32,
+    out_key: *mut u64,
+    out_length: *mut f64,
+    out_time: *mut f64,
+    out_turn: *mut f64,
+    out_end: *mut u32,
+    capacity: usize,
+) -> i64 {
+    let call = || -> Result<i64, i32> {
+        if n_blocks == 0 && n_roots > 0 {
+            return Err(INVALID);
+        }
+        let ptrs = if n_blocks == 0 { &[][..] } else { slice::from_raw_parts(blocks, n_blocks) };
+        let sizes = if n_blocks == 0 { &[][..] } else { slice::from_raw_parts(lens, n_blocks) };
+        let tiles = if n_blocks == 0 { &[][..] } else { slice::from_raw_parts(block_tile, n_blocks) };
+        let mut parsed: Vec<Option<UnpackBlock>> = (0..n_blocks).map(|_| None).collect();
+        let roots = if n_roots == 0 { &[][..] } else { slice::from_raw_parts(roots, n_roots) };
+        let which = if n_roots == 0 { &[][..] } else { slice::from_raw_parts(which, n_roots) };
+        let mut count = 0usize;
+        for (i, (&root, &w)) in roots.iter().zip(which).enumerate() {
+            let w = w as usize;
+            if w >= n_blocks {
+                return Err(INVALID);
+            }
+            if parsed[w].is_none() {
+                parsed[w] = Some(parse_unpack_block(ptrs[w], sizes[w], tiles[w])?);
+            }
+            let b = parsed[w].as_ref().unwrap_unchecked();
+            let r = root.checked_sub(b.first_root).ok_or(INVALID)? as usize;
+            if r >= b.n_roots {
+                return Err(INVALID);
+            }
+            let (lo, hi) = (b.root_off[r] as usize, b.root_off[r + 1] as usize);
+            if count + (hi - lo) > capacity {
+                return Err(-4);
+            }
+            for leaf in lo..hi {
+                let te = b.leaf_te[leaf] as usize;
+                let free = b.t_free[te];
+                let time = if has_traffic != 0 && b.traffic {
+                    let f = 1.0 + b.t_u[te] * (alpha + b.t_krad[te] * beta);
+                    free * f.max(0.8).min(4.0)
+                } else {
+                    free
+                };
+                *out_local.add(count) = if b.t_local32.is_empty() { b.t_local16[te] as u32 } else { b.t_local32[te] };
+                *out_key.add(count) = b.t_key[te];
+                *out_length.add(count) = b.t_length[te];
+                *out_time.add(count) = time;
+                *out_turn.add(count) = b.eta[b.leaf_eta[leaf] as usize];
+                count += 1;
+            }
+            if !out_end.is_null() {
+                *out_end.add(i) = u32::try_from(count).map_err(|_| INVALID)?;
             }
         }
         Ok(count as i64)
@@ -2899,6 +3444,109 @@ mod tests {
             .map(|&l| res.t_local[res.leaf_edge[l as usize] as usize])
             .collect();
         assert_eq!(edges_out, vec![0, 1, 2]);
+    }
+
+    /// Random bound graph: A* with landmark potentials settles every group with exactly the Dijkstra distance,
+    /// and `floor - pot(g)` never exceeds the distance of an unsettled group.
+    #[test]
+    fn landmark_astar_settles_exact_distances() {
+        let n = 600usize;
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // reverse CSR: arcs u -> v (crossing from v into u); a ring keeps most groups connected
+        let mut adj: Vec<Vec<(i32, f64)>> = vec![Vec::new(); n];
+        for u in 0..n {
+            adj[u].push((((u + 1) % n) as i32, 1.0 + (rnd() % 1000) as f64 / 7.0));
+            for _ in 0..(rnd() % 5) {
+                let v = (rnd() % n as u64) as i32;
+                let w = match rnd() % 4 {
+                    0 => (rnd() % 100) as f64 / 3000.0, // below the 1/16 s landmark grid
+                    _ => (rnd() % 100_000) as f64 / 97.0,
+                };
+                adj[u].push((v, w));
+            }
+        }
+        // a few groups with no arcs at all (unreachable both ways)
+        for u in (n - 5)..n {
+            adj[u].clear();
+        }
+        let mut indptr = vec![0i32];
+        let (mut indices, mut data) = (Vec::new(), Vec::new());
+        for row in &adj {
+            for &(v, w) in row {
+                if v as usize >= n - 5 {
+                    continue;
+                }
+                indices.push(v);
+                data.push(w);
+            }
+            indptr.push(indices.len() as i32);
+        }
+        let lookup: Vec<i32> = (0..n as i32).collect();
+        let mut bg = BoundsGraph::from_slices(n, &[[0, n as u32]], &lookup, &indptr, &indices, &data).unwrap();
+        let (ids, table) = bg.build_landmarks(6);
+        assert!(!ids.is_empty() && table.len() == n * 2 * ids.len());
+        bg.lm = table;
+        bg.lm_count = ids.len();
+
+        // reference distances (plain Dijkstra on the reverse CSR from the seeds)
+        let seeds = [(7usize, 3.5f64), (300, 0.0), (451, 12.25)];
+        let mut reference = vec![f64::INFINITY; n];
+        let mut heap = BinaryHeap::new();
+        for &(g, d) in &seeds {
+            reference[g] = d;
+            heap.push(Item { cost: d, node: g as u32 });
+        }
+        while let Some(Item { cost, node }) = heap.pop() {
+            let u = node as usize;
+            if cost > reference[u] {
+                continue;
+            }
+            for a in indptr[u] as usize..indptr[u + 1] as usize {
+                let v = indices[a] as usize;
+                if cost + data[a] < reference[v] {
+                    reference[v] = cost + data[a];
+                    heap.push(Item { cost: cost + data[a], node: v as u32 });
+                }
+            }
+        }
+
+        for (landmarks, origin) in [(false, vec![]), (true, vec![42usize, 77, 512]), (true, vec![n - 1])] {
+            let endpoint = Endpoint { edge: Edge { tile: 0, local: 0 }, head: 0, slot: NONE, fraction: 0.0, seconds: 1.0 };
+            let mut q = QueryV2::create(1, 1000, &[endpoint], &[endpoint], Some(&bg as *const BoundsGraph)).unwrap();
+            q.group_dist = vec![f64::INFINITY; n];
+            q.group_done = vec![false; n];
+            q.group_mark = vec![0; n];
+            q.group_heap.reset(n);
+            for &(g, d) in &seeds {
+                q.group_dist[g] = d;
+                q.group_heap.push_or_decrease(g as u32, d);
+            }
+            if landmarks {
+                unsafe { q.init_origin(&origin) };
+                assert!(q.lm_on);
+            }
+            let mut settled = 0;
+            loop {
+                if let Some(floor) = q.bound_floor() {
+                    for g in (0..n).step_by(17) {
+                        if !q.group_done[g] {
+                            let lower = unsafe { q.lower_of(g, floor) };
+                            assert!(lower <= reference[g], "group {g}: lower {lower} > {}", reference[g]);
+                        }
+                    }
+                }
+                let Some((u, d)) = (unsafe { q.settle_next() }) else { break };
+                assert_eq!(d.to_bits(), reference[u].to_bits(), "group {u}");
+                settled += 1;
+            }
+            assert_eq!(settled, reference.iter().filter(|d| d.is_finite()).count());
+        }
     }
 
     #[test]
