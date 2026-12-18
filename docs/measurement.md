@@ -54,10 +54,12 @@ and library reads on the CI runner, charged once per group).
 **Batch scheduling (design 9.2/9.4, `opennav/measure/schedule.py`).** With `--workers N`, the default
 `--schedule od` is a two-level OD-locality schedule, shared with `opennav.tiles.batch`:
 
-1. *Order.* Origins are grouped into supercells of 32 consecutive package tiles (tiles are contiguous Morton
-   ranges). Inside a supercell, trips are sorted by the destination's Morton code, then origin tile and input
-   index, so consecutive trips share destination pages and the cores between the two regions. The destination
-   sweep alternates direction between supercells. Without a package, a 256 x 256 Morton cell groups origins.
+1. *Order.* Origins are grouped into supercells of 256 consecutive package tiles (tiles are contiguous Morton
+   ranges; `OPENNAV_SUPER_TILES=N` sets another size, 32 before WP-E). Inside a supercell, trips are sorted by the
+   destination's Morton code, then origin tile and input index, so consecutive trips share destination pages and
+   the cores between the two regions. The destination sweep alternates direction between supercells. Without a
+   package, a 256 x 256 Morton cell groups origins. The report's `workload.schedule.super_tiles` is the size used.
+   Why 256 and not a share of the package: [multistate-results.md](multistate-results.md) section 14.
 2. *Dispatch.* The order is cut into 2N to 32 macro-blocks of equal estimated cost (`1 + great-circle km / 200`
    per trip). Worker w owns a contiguous range of blocks. Each piece comes from the front of the worker's current
    block. It holds at most `--chunk` trips, weighs at most `--chunk` average trips, and is guided: at most half the
@@ -84,7 +86,8 @@ calls release the GIL). By default (`--thread-cache shared`) the threads share o
 `--workers x --cache-bytes`: the same total as N processes, and the bound graph is charged once instead of N
 times. `--thread-cache own` gives each thread its own cache of `--cache-bytes`. Results are written by trip index,
 so the output is bitwise identical to process mode (tested; CI checks the SHA-256). In the report:
-`workload.worker_mode`, `workload.threads` (cache budget, eviction order, `duplicate_reads`), one ledger (one
+`workload.worker_mode`, `workload.threads` (cache budget, eviction order (`OPENNAV_PAGE_EVICTION`: `pages-first`,
+the default, `lru` or `segmented`; [native/tiles.md](../native/tiles.md)), `duplicate_reads`), one ledger (one
 process), per-trip CPU from `time.thread_time()`, and `file_io_routing` reported once under worker 0 (the counters
 are per process). A thread that fails outside a trip (a `MemoryError`) is listed in `workload.fatal`; its
 unfinished trips are `not routed` rows and the other threads take the rest of the schedule. A native abort ends the

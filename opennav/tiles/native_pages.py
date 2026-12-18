@@ -1289,8 +1289,12 @@ class PageCache:
         self._probation.pop(key, None)
         self._protected[key] = None
         self._protected_bytes += self.transit_cache[key][0]
-        cap = SEGMENTED_PROTECTED * self.budget
-        while self._protected_bytes > cap and len(self._protected) > 1:
+        self._demote(SEGMENTED_PROTECTED * self.budget, keep=1)
+
+    def _demote(self, cap, keep=0):
+        """Move the oldest protected entries to the newest end of probation until at most `cap` bytes (and at
+        least `keep` entries) stay protected."""
+        while self._protected_bytes > cap and len(self._protected) > keep:
             old, _ = self._protected.popitem(last=False)
             self._protected_bytes -= self.transit_cache[old][0]
             self._probation[old] = None
@@ -1329,6 +1333,8 @@ class PageCache:
             return
         pins = self.pinned(pinned) if self.decoded else ()
         policy = self.policy
+        if policy == 'segmented':  # protect at most a share of what the cache may hold now (live queries' bytes
+            self._demote(SEGMENTED_PROTECTED * available)   # come out of the same budget)
         while self.total > available:
             victim = next((o for o in self.decoded if o not in pins), None) if self.decoded else None
             if policy == 'segmented':
