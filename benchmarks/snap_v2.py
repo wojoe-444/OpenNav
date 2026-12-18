@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
 import sys
@@ -57,9 +58,10 @@ def sidecar(args):
     store = TileStore(args.pkg)
     src, dst = Path(args.src), Path(args.dst)
     dst.mkdir(parents=True, exist_ok=False)
-    for name in ('pages.bin', 'bounds.bin', 'landmarks.bin', 'components.bin', 'transit.bin'):
-        if (src / name).exists():
-            os.link(src / name, dst / name)
+    # every sidecar file but the snap blocks, whatever the layout: a compact (v2) sidecar also needs details.bin
+    for path in sorted(src.glob('*.bin')):
+        if path.name != 'snap.bin':
+            os.link(path, dst / path.name)
     index = json.loads((src / 'index.json').read_text())
     index.pop(INDEX_KEY_V1, None)
     index[INDEX_KEY] = []
@@ -67,12 +69,21 @@ def sidecar(args):
     tasks = [(str(store.root), t) for t in range(store.n_tiles)]
     with (dst / 'snap.bin').open('xb') as stream:
         if args.workers > 1:
+            # tiles are written in order; a bounded window of submitted tiles keeps finished tiles that wait
+            # for a slower earlier one from piling up in this process (Executor.map submits every tile at once:
+            # 10.3 GB on the 11,848-tile national package)
+            window = collections.deque()
             with ProcessPoolExecutor(args.workers) as pool:
-                for t, (parts, cpu) in enumerate(pool.map(_encode, tasks, chunksize=4)):
-                    index[INDEX_KEY].append(write_snap_parts(t, *parts, stream))
-                    cpu_parts += cpu
-                    if args.progress and (t + 1) % args.progress == 0:
-                        print(f'{t + 1}/{store.n_tiles}', file=sys.stderr, flush=True)
+                for t in range(store.n_tiles + 1):
+                    if t < store.n_tiles:
+                        window.append(pool.submit(_encode, tasks[t]))
+                    while window and (len(window) > 4 * args.workers or t == store.n_tiles):
+                        done = len(index[INDEX_KEY])
+                        parts, cpu = window.popleft().result()
+                        index[INDEX_KEY].append(write_snap_parts(done, *parts, stream))
+                        cpu_parts += cpu
+                        if args.progress and (done + 1) % args.progress == 0:
+                            print(f'{done + 1}/{store.n_tiles}', file=sys.stderr, flush=True)
         else:
             for t in range(store.n_tiles):
                 parts, cpu = _encode(tasks[t])
