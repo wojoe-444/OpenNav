@@ -1508,6 +1508,11 @@ mean of 2 runs: base 21.1 s, new v2 18.2 s (−14 %), new v3 16.1 s (−24 %). A
 | 2,000 trips, threads, mmap pinned, **v3** | 119.4 / 120.6 MB | −0.112 / −0.125 | 10.41 / 10.45 | 812 / 811 KB | 0.190 |
 
 - **All six G6 gate runs pass.** Each mode is level with or slightly better than its v2 runs on the same runner.
+- **The rebased head** (run 50255766428, after WP-B) gives the same SHA-256 values, and every gate passes again:
+  - G6 peaks: processes 129.9-131.5 MB (v3 130.2), threads 107.6-108.6 MB (v3 108.1).
+  - 2,000-trip peaks: 137.2 / 120.2 MB (v2) and 137.6 / 140.0 MB (v3).
+  - The 2,000-trip peak moves between about 120 and 140 MB from run to run in both formats, so **no peak
+    difference between v2 and v3 is claimed**.
 - **Against the run that merged WP-A** (50245301357; a different runner, so a rough comparison only):
   - G6 thread mode now peaks at 106.8-108.3 MB (was 100.8-101.7 MB) and reads 1.30 MB/trip (was 1.44 MB/trip).
     The thread router's 8 MB snap budget now buys pages, as intended.
