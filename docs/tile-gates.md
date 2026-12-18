@@ -407,13 +407,15 @@ the projection constant matches the oracle's exactly. Routing on this package wa
 ### Still open
 
 * P5 for production f32/f16 columns: they do not exist; only the f64 half is measured.
-* P1-P6 above were measured with graph build 1 packages; with graph build 2 only P1 (64 tiles, car and
-  hgv), P7 and P8 were re-run. The car graph's edges, costs and turns are unchanged, so P2-P6 are expected
-  to hold, but that is not measured.
-* Multi-state snaps: the 48 + 54 tie-flagged differences above are tie-break order, not projection. Making
-  them match would need a snap-order sidecar that orders ties as each metro's oracle does. None was written
-  (the package is shared and was used read-only), and one order for overlapping metros is not designed.
-* Atlanta only for the gates; the multi-state package is checked for snapping only.
+* P1-P6 above were measured with graph build 1 packages. They were re-run on graph build 2 at all three
+  cuts ([multistate-results.md](multistate-results.md) section 19). The counts are the same, apart from P3 items
+  that moved with the shifted nodes; every path difference is an exact tie. **Closed.**
+* Multi-state snaps: the 48 + 54 tie-flagged differences above are tie-break order, not projection. A package
+  built with `build-streaming --snap-order` resolves them exactly: 0 differences in 41,184 points over two
+  metros, and the snap order equals each clip oracle's edge order with 0 rank inversions
+  ([multistate-results.md](multistate-results.md) section 19). **Closed** for packages built with
+  `--snap-order`.
+* Atlanta only for P1-P3 and P5-P6; the multi-state package is checked for snapping (P4) and G4 only.
 
 ## Reproduce
 

@@ -669,18 +669,19 @@ All gates are measured, reported with the commit, host, kernel, disk class, and 
    their own profile key.
 8. Query kernel + multi-state package, G6/G7/G8 measurements (needs data download: **separate,
    approved step**, see 14).
-   *Status:* measured on a 24,998,416-edge, 1,667-tile package (GA, AL, SC, TN, NC and fringes) in
-   [multistate-results.md](multistate-results.md). These gates pass: G7a p99 latency, G7a cold start and G8 (narrowly,
-   on this host's NVMe, by bytes per trip; results section 10 notes that the faster kernel's unthrottled read rate
-   exceeds the limit). G7a mean CPU per trip failed at 71 ms against 50. After exact kernel work it passes
-   narrowly: 46.4-49.2 ms in three runs with identical routes (results section 10). The national per-trip cost is
-   *estimated* at 75-110 ms, so G9 time remains at risk. The G6 proxy is Windows only, so it is not a gate
-   result. G7b is reported as a linear extrapolation. Review 2 WP-B (results section 16) makes the bound graph
-   tighter without changing routes: separate groups for motorway and trunk entrances, and traffic deltas. Measured
-   on the multi-state package's long rush-hour trips: −33 % states and −19 % CPU against its 0.02-degree bounds,
-   −71 % states against the 0.05-degree free-flow bounds the national sidecar uses. The national bounds are rebuilt
-   in place with `benchmarks.multistate bounds` (results section 9, step 2c). Their effect nationally is an
-   *estimate*.
+   *Status:* **closed at `de32cda`** (all of review 2 merged). The final gate table is
+   [multistate-results.md](multistate-results.md) section 19. It measures the 24,998,416-edge, 1,667-tile
+   package (GA, AL, SC, TN, NC and fringes) with the recommended sidecar: v3 search cores, WP-B bounds, landmarks,
+   components. That sidecar is byte-identical whether it is prepared as v3 directly or upgraded from v2, and v2 and
+   v3 give identical routes on 2,991 trips. *Measured* on this host: G7a passes all four clauses (mean CPU 19.9-23.6
+   ms/trip, p99 latency 63-76 ms, cold start 0.9-1.7 s, time-key deviation 0). G8 passes at ratio 0.46 by logical
+   bytes per trip; physical reads on a cold national disk are measured on Linux only. G4 finds 0 disallowed edges
+   in 14,323 multi-state routes. G5 gives one output for 1 worker, 2 processes and 2 threads. A rebuild with
+   `--snap-order` is byte-identical to the package. On Atlanta with graph build 2, P1-P6 and G4 pass at 16, 64
+   and 256 tiles, with exact ties listed (results section 19). G6 passes on Linux cgroup v2 only (106-131 MB
+   against 350); the Windows figures are proxies. G7b is an *extrapolation* (~24 GB sidecar, 20-30 min on 14
+   workers). With snap-order, multi-state P4 is exact: 0 snap differences in 41,184 points, against 690 tie-flagged
+   differences without it. Every national figure remains an *estimate* until step 9.
 9. Batch CLI, package verify/diff tools, then #52's national run.
 
 ---
