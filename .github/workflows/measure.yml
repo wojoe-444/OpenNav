@@ -103,13 +103,7 @@ jobs:
           python -m benchmarks.native_tiles_atlanta prepare $W/atl64 --pages $W/atl64-pages --fine-bounds --snap-index --transit-core --compact
           # WP-D check on real data: v1 prepare + parallel conversion (2 workers) gives the same files
           python -m benchmarks.native_tiles_atlanta prepare $W/atl64 --pages $W/atl64-pages-v1 --fine-bounds --snap-index --transit-core
-          python - "$W" <<'PY'
-          import sys, pathlib
-          from opennav.tiles import TileStore
-          from opennav.tiles.compact import convert_sidecar
-          w = pathlib.Path(sys.argv[1])
-          print(convert_sidecar(TileStore(w / "atl64"), w / "atl64-pages-v1", w / "atl64-pages-conv", workers=2))
-          PY
+          python -m benchmarks.native_tiles_atlanta convert $W/atl64 --pages $W/atl64-pages-v1 --out $W/atl64-pages-conv --workers 2
           (cd $W/atl64-pages && sha256sum * | tee $W/v2-direct.sha256)
           (cd $W/atl64-pages-conv && sha256sum * > $W/v2-converted.sha256)
           diff $W/v2-direct.sha256 $W/v2-converted.sha256

@@ -121,7 +121,8 @@ $env:PATH = "$HOME\.cargo\bin;$env:PATH"
 cargo build --offline --release --lib --manifest-path native/Cargo.toml --target-dir native/target/measure
 $env:OPENNAV_TILE_LIBRARY = "$PWD\native\target\measure\release\opennav_shortcuts.dll"
 python -m benchmarks.native_tiles_atlanta build  $env:TEMP\atl64 --rows 100 --seed 52     # 64 tiles + trips.csv
-python -m benchmarks.native_tiles_atlanta prepare $env:TEMP\atl64 --pages $env:TEMP\atl64-pages --fine-bounds --snap-index --transit-core
+python -m benchmarks.native_tiles_atlanta prepare $env:TEMP\atl64 --pages $env:TEMP\atl64-pages --fine-bounds --snap-index --transit-core --compact
+# --compact: the compact (v2) sidecar CI measures since WP-D (#132); without it, the v1 sidecar of earlier runs
 # G0: monolith load + 100 routes
 opennav tiles measure --engine monolith --graph "$env:APPDATA\opennav\regions\atlanta\graph.pkl" `
   --trips $env:TEMP\atl64\trips.csv --limit 100 --memory-max 2000000000 --report g0.json
