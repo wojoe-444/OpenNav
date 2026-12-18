@@ -132,6 +132,43 @@ def detail_block(data, digest, owner, block, edges):
     return np.frombuffer(data, dtype='<u8', count=n), np.frombuffer(data, dtype='<f8', count=n, offset=8 * n)
 
 
+def expand_page(page, read, owner):
+    """The v1 search columns of a v2 page, for preparation (bounds, transit cores): narrowed columns widened,
+    edge keys and lengths from its checked detail blocks (`read(offset, size)` reads details.bin), and the four
+    traffic columns of a static page as zeros. Zeros give the same bound and transit-core bytes as the dropped
+    values: every `urban` of a static page is 0, so each traffic factor is exactly 1 (`1 + 0 * x`) and every
+    affine coefficient is a zero that a v2 core does not store (`compact_transit` drops `ca`/`cb` and the
+    blocks' traffic columns when they are all zero)."""
+    header, cols = decode_tile(page)
+    if header.get('tile_id') != owner or header.get('page_format') != 2:
+        raise TileIntegrityError(f'native page {owner}: not a compact page of this tile')
+    edges = int(header['edges'])
+    out = {key: cols[key] for key in ('free', 'route', 'route_id', 'eta', 'eta_id')}
+    out['arc_off'] = widen_offsets(cols['arc_off'])
+    for key in ('arc_out', 'dst_tile', 'dst_slot'):
+        out[key] = widen_u32(cols[key])
+    if header.get('static'):
+        out['cls'] = np.zeros(edges, dtype=np.int8)
+        for key in ('urban', 'inbound', 'dist_core_km'):
+            out[key] = np.zeros(edges, dtype=np.float64)
+    else:
+        out.update({key: cols[key] for key in TRAFFIC_COLUMNS})
+    offsets, shas = cols['detail_off'], cols['detail_sha']
+    keys, lengths = np.empty(edges, dtype='<u8'), np.empty(edges, dtype='<f8')
+    if len(offsets) > 1:
+        first = int(offsets[0])
+        data = read(first, int(offsets[-1]) - first)
+        for b in range(len(offsets) - 1):
+            lo, hi = int(offsets[b]) - first, int(offsets[b + 1]) - first
+            k, n = detail_block(data[lo:hi], shas[b], owner, b, edges)
+            keys[b * DETAIL_EDGES:b * DETAIL_EDGES + len(k)] = k
+            lengths[b * DETAIL_EDGES:b * DETAIL_EDGES + len(n)] = n
+    elif edges:
+        raise TileIntegrityError(f'native page {owner}: no detail blocks')
+    out['edge_key'], out['length_m'] = keys, lengths
+    return out
+
+
 class DetailColumn:
     """`edge_key` or `length_m` of a v2 page: indexable like the v1 column, loading only the blocks used.
     `fetch(blocks)` returns {block: (keys, lengths)}; `resolved` holds the blocks already fetched for this query
@@ -242,6 +279,22 @@ def _root_leaves(library, ucols):
     return out
 
 
+def rebase_core(core, base):
+    """A v2 core chunk made with its unpack blocks at offset 0 (`compact_transit(..., base=0)`), moved to blocks at
+    `base`: only the values of `ub_off` change (the header records dtypes, shapes and offsets, not values), so the
+    bytes equal `compact_transit(..., base=base)`. Lets workers compact tiles before their offsets are known."""
+    if not base:
+        return core
+    _header, layout = tile_layout(core)
+    dt, _shape, offset, count = layout['ub_off']
+    if dt != np.dtype('<u8'):
+        raise TileIntegrityError('invalid unpack block directory')
+    values = np.frombuffer(core, dtype='<u8', count=count, offset=offset) + np.uint64(base)
+    out = bytearray(core)
+    out[offset:offset + 8 * count] = values.tobytes()
+    return bytes(out)
+
+
 def compact_transit(core_blob, unpack_blob, owner, base, library, block_bytes=UNPACK_BLOCK_BYTES):
     """(blocks bytes, v2 core blob) for one tile's v1 transit chunks; the blocks start at `base` in
     transit.bin and the core chunk follows them."""
@@ -334,11 +387,114 @@ def _read(stream, entry, what):
     return data
 
 
-def convert_sidecar(store, src, dst, params=None, *, library=None, log=None, block_bytes=UNPACK_BLOCK_BYTES):
+_CONVERT = {}
+
+
+def unpack_library(library=None):
+    """The tile library with `opennav_tiles_unpack_core_v1` declared (cached per process and path)."""
+    from .native import _library, tile_library_path
+    if library is not None and not isinstance(library, (str, Path)):
+        lib = library
+    else:
+        key = str(library or tile_library_path())
+        lib = _CONVERT.get(key)
+        if lib is not None:
+            return lib
+        lib = _CONVERT[key] = _library(key)
+    lib.opennav_tiles_unpack_core_v1.argtypes = [ct.c_uint32, ct.c_void_p, ct.c_void_p, ct.c_size_t,
+                                                 ct.c_uint32, ct.c_size_t, ct.c_void_p, ct.c_size_t]
+    lib.opennav_tiles_unpack_core_v1.restype = ct.c_int32
+    return lib
+
+
+def _source(path):
+    """One open reader per process and file (conversion workers)."""
+    key = ('reader', str(path))
+    reader = _CONVERT.get(key)
+    if reader is None:
+        reader = _CONVERT[key] = BoundedReader(path)
+    return reader
+
+
+def _convert_page(task):
+    src, owner, entry, detail_base = task
+    blob = _read(_source(Path(src) / 'pages.bin'), entry, f'native page {owner}')
+    page, details = compact_page(blob, owner, detail_base)
+    return page, details, len(blob)
+
+
+def _convert_transit(task):
+    src, owner, pair, library, block_bytes = task
+    if pair is None:
+        return None
+    stream = _source(Path(src) / 'transit.bin')
+    core_blob = _read(stream, pair[0], f'transit core {owner}')
+    unpack_blob = _read(stream, pair[1], f'transit unpack {owner}')
+    blocks, core = compact_transit(core_blob, unpack_blob, owner, 0, unpack_library(library), block_bytes)
+    return blocks, core, len(core_blob) + len(unpack_blob)
+
+
+def _results(fn, tasks, workers):
+    """fn over tasks, in task order: in this process, or over `workers` processes with a bounded window."""
+    if workers <= 1:
+        for task in tasks:
+            yield fn(task)
+        return
+    from .native_pages import _ordered, _pool
+    pool = _pool(workers)
+    try:
+        yield from _ordered(pool, fn, tasks, workers)
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
+def detail_bases(store):
+    """Offset in details.bin of each page's first detail block: 16 bytes per edge (key + length), tile order."""
+    edges = np.array([int(tile['edges']) for tile in store.tiles], dtype=np.int64)
+    return (16 * (np.cumsum(edges) - edges)).tolist()
+
+
+class TransitV2Writer:
+    """Appends each tile's v2 unpack blocks and core chunk (made with blocks at 0) to transit.bin in tile order,
+    moving the core's block directory to where the blocks land; keeps the index entries."""
+
+    def __init__(self, path):
+        self.out = Path(path).open('xb')
+        self.entries = []
+        self.stats = dict(cores_v2=0, unpack_blocks=0, unpack_block_bytes=0, static_cores=0, transit_tiles=0)
+
+    def add(self, compacted):
+        if compacted is None:
+            self.entries.append(None)
+            return
+        blocks, core = compacted
+        base = self.out.tell()
+        core = rebase_core(core, base)
+        self.out.write(blocks)
+        core_at = self.out.tell()
+        self.out.write(core)
+        self.entries.append([[core_at, len(core), sha256_bytes(core)], [base, len(blocks)]])
+        core_header, core_layout = tile_layout(core)
+        st = self.stats
+        st['cores_v2'] += len(core)
+        st['unpack_block_bytes'] += len(blocks)
+        st['unpack_blocks'] += int(core_layout['ub_size'][3])
+        st['static_cores'] += int(core_header['static'])
+        st['transit_tiles'] += 1
+
+    def close(self):
+        self.out.close()
+
+
+def convert_sidecar(store, src, dst, params=None, *, library=None, log=None, block_bytes=UNPACK_BLOCK_BYTES,
+                    workers=1):
     """Write a compact (v2) sidecar `dst` from the v1 sidecar `src` of the same package and parameters. The
     bound graph, landmarks, weak components and snap blocks are shared (hard-linked where the file system allows). Returns
-    size statistics."""
-    from .native import _library, tile_library_path
+    size statistics.
+
+    `workers > 1` compacts pages and transit chunks in that many processes; the files are written in tile order
+    and are byte-identical to `workers=1` (detail offsets are 16 bytes per edge, known in advance; each core is
+    made with its blocks at offset 0 and moved by `rebase_core`)."""
     from .native_pages import _publish_index, _read_index
     from ..engine.profile import Params
 
@@ -347,53 +503,51 @@ def convert_sidecar(store, src, dst, params=None, *, library=None, log=None, blo
     index = _read_index(store, src, params)
     if index.get('format') != FORMAT_V1:
         raise TileMismatchError('the source sidecar is not a v1 sidecar')
-    library = library if library is not None and not isinstance(library, (str, Path)) else _library(
-        library or tile_library_path())
-    library.opennav_tiles_unpack_core_v1.argtypes = [ct.c_uint32, ct.c_void_p, ct.c_void_p, ct.c_size_t,
-                                                     ct.c_uint32, ct.c_size_t, ct.c_void_p, ct.c_size_t]
-    library.opennav_tiles_unpack_core_v1.restype = ct.c_int32
+    if workers <= 1:
+        library = unpack_library(library)
+    elif library is not None and not isinstance(library, (str, Path)):
+        library = getattr(library, '_name', None)  # workers load the library themselves, by path
     dst.mkdir(parents=True, exist_ok=False)
     stats = dict(pages_v1=0, pages_v2=0, details=0, static_pages=0, transit_v1=0, cores_v2=0, unpack_blocks=0,
                  unpack_block_bytes=0, static_cores=0)
     pages = []
-    with BoundedReader(src / 'pages.bin') as stream, (dst / 'pages.bin').open('xb') as out_pages, \
-            (dst / 'details.bin').open('xb') as out_details:
-        for owner, entry in enumerate(index['pages']):
-            blob = _read(stream, entry, f'native page {owner}')
-            page, details = compact_page(blob, owner, out_details.tell())
-            out_details.write(details)
-            pages.append([out_pages.tell(), len(page), sha256_bytes(page)])
-            out_pages.write(page)
-            stats['pages_v1'] += len(blob)
-            stats['pages_v2'] += len(page)
-            stats['details'] += len(details)
-            stats['static_pages'] += int(tile_layout(page)[0]['static'])
-            if log and (owner + 1) % 200 == 0:
-                log(f'compact pages: {owner + 1}/{len(index["pages"])}')
-    transit = None
-    if index.get('transit_core_v1') is not None:
-        transit = []
-        with BoundedReader(src / 'transit.bin') as stream, (dst / 'transit.bin').open('xb') as out:
-            for owner, pair in enumerate(index['transit_core_v1']):
-                if pair is None:
-                    transit.append(None)
-                    continue
-                core_blob = _read(stream, pair[0], f'transit core {owner}')
-                unpack_blob = _read(stream, pair[1], f'transit unpack {owner}')
-                base = out.tell()
-                blocks, core = compact_transit(core_blob, unpack_blob, owner, base, library, block_bytes)
-                out.write(blocks)
-                core_at = out.tell()
-                out.write(core)
-                transit.append([[core_at, len(core), sha256_bytes(core)], [base, len(blocks)]])
-                stats['transit_v1'] += len(core_blob) + len(unpack_blob)
-                stats['cores_v2'] += len(core)
-                stats['unpack_block_bytes'] += len(blocks)
-                core_header, core_layout = tile_layout(core)
-                stats['unpack_blocks'] += int(core_layout['ub_size'][3])
-                stats['static_cores'] += int(core_header['static'])
+    bases = detail_bases(store)
+    try:
+        with (dst / 'pages.bin').open('xb') as out_pages, (dst / 'details.bin').open('xb') as out_details:
+            tasks = ((str(src), owner, entry, bases[owner]) for owner, entry in enumerate(index['pages']))
+            for owner, (page, details, v1_bytes) in enumerate(_results(_convert_page, tasks, workers)):
+                if out_details.tell() != bases[owner]:
+                    raise TileIntegrityError(f'native page {owner}: edge count does not match the package')
+                out_details.write(details)
+                pages.append([out_pages.tell(), len(page), sha256_bytes(page)])
+                out_pages.write(page)
+                stats['pages_v1'] += v1_bytes
+                stats['pages_v2'] += len(page)
+                stats['details'] += len(details)
+                stats['static_pages'] += int(tile_layout(page)[0]['static'])
                 if log and (owner + 1) % 200 == 0:
-                    log(f'compact transit: {owner + 1}/{len(index["transit_core_v1"])}')
+                    log(f'compact pages: {owner + 1}/{len(index["pages"])}')
+        transit = None
+        if index.get('transit_core_v1') is not None:
+            writer = TransitV2Writer(dst / 'transit.bin')
+            try:
+                tasks = ((str(src), owner, pair, library if workers <= 1 else (str(library) if library else None),
+                          block_bytes) for owner, pair in enumerate(index['transit_core_v1']))
+                for owner, got in enumerate(_results(_convert_transit, tasks, workers)):
+                    if got is not None:
+                        stats['transit_v1'] += got[2]
+                        got = got[:2]
+                    writer.add(got)
+                    if log and (owner + 1) % 200 == 0:
+                        log(f'compact transit: {owner + 1}/{len(index["transit_core_v1"])}')
+            finally:
+                writer.close()
+            transit = writer.entries
+            for key in ('cores_v2', 'unpack_blocks', 'unpack_block_bytes', 'static_cores'):
+                stats[key] = writer.stats[key]
+    finally:
+        for key in [k for k in _CONVERT if isinstance(k, tuple)]:
+            _CONVERT.pop(key).close()
     for name in ('snap.bin', 'bounds.bin', 'landmarks.bin', 'components.bin'):
         if (src / name).exists():
             _link_or_copy(src / name, dst / name)

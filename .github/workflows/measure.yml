@@ -7,7 +7,9 @@ name: Measure
 #          real groups (memory.max, memory.swap.max=0, 2 CPUs), kills an over-limit canary, and measures a
 #          2-worker tile batch.
 # atlanta: manual (workflow_dispatch) or a PR labelled `measure-atlanta`. Downloads Atlanta from Overture
-#          (~450 MB), builds the graph, a 64-tile package and prepared pages, then measures G0 (monolith load +
+#          (~450 MB), builds the graph, a 64-tile package and the compact (v2) sidecar the national pipeline uses
+#          (written directly; snap.bin v2, landmarks.bin, components.bin; checked byte for byte against a v1
+#          prepare + parallel conversion), then measures G0 (monolith load +
 #          100 routes) and G6 (64 tiles, 2 workers; 3 runs at a 350 MB cap, one at 1 GB, and one A/B run with
 #          the pre-8.3 behaviour) with the qualifying cgroup meter after dropping the page cache. Each G6 gate
 #          run is paired with the same run in thread mode (--worker-mode threads, WP2.2), and a 2,000-trip
@@ -91,12 +93,28 @@ jobs:
         run: cargo build --release --lib --manifest-path native/Cargo.toml
       - name: Download and build Atlanta (network; the only step that uses it)
         run: python -m opennav data build --region atlanta
-      - name: Cut 64 tiles, write 100 seeded Atlanta trips, prepare pages
+      - name: Cut 64 tiles, write 100 seeded Atlanta trips, prepare the compact (v2) sidecar
         run: |
           set -eux
           mkdir -p $W
           python -m benchmarks.native_tiles_atlanta build $W/atl64 --rows 100 --seed 52
-          python -m benchmarks.native_tiles_atlanta prepare $W/atl64 --pages $W/atl64-pages --fine-bounds --snap-index --transit-core
+          # the sidecar every run below measures: compact (v2) pages, details, transit cores and unpack blocks,
+          # snap.bin v2, bounds + landmarks.bin, components.bin, written directly (no v1 pages)
+          python -m benchmarks.native_tiles_atlanta prepare $W/atl64 --pages $W/atl64-pages --fine-bounds --snap-index --transit-core --compact
+          # WP-D check on real data: v1 prepare + parallel conversion (2 workers) gives the same files
+          python -m benchmarks.native_tiles_atlanta prepare $W/atl64 --pages $W/atl64-pages-v1 --fine-bounds --snap-index --transit-core
+          python - "$W" <<'PY'
+          import sys, pathlib
+          from opennav.tiles import TileStore
+          from opennav.tiles.compact import convert_sidecar
+          w = pathlib.Path(sys.argv[1])
+          print(convert_sidecar(TileStore(w / "atl64"), w / "atl64-pages-v1", w / "atl64-pages-conv", workers=2))
+          PY
+          (cd $W/atl64-pages && sha256sum * | tee $W/v2-direct.sha256)
+          (cd $W/atl64-pages-conv && sha256sum * > $W/v2-converted.sha256)
+          diff $W/v2-direct.sha256 $W/v2-converted.sha256
+          python -c 'import json,sys; i=json.load(open(sys.argv[1])); print(i["format"], sorted(k for k in i if k in ("bounds","landmarks","components","snap_blocks_v2","transit_core_v2"))); assert i["format"]=="native-car-pages-v2" and {"bounds","landmarks","components","snap_blocks_v2","transit_core_v2"} <= set(i)' $W/atl64-pages/index.json
+          rm -rf $W/atl64-pages-v1 $W/atl64-pages-conv
           # worst-case trips (not a gate): coast-to-coast across the cut and island pairs
           python -m benchmarks.multistate stress $W/atl64 $W/stress-trips.csv --coast 20 --islands 20 | tee $W/stress-trips.json
           du -sh $OPENNAV_DATA_DIR/regions/atlanta $W/atl64 $W/atl64-pages

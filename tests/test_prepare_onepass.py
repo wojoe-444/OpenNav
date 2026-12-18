@@ -8,21 +8,25 @@ from opennav.tiles.native_pages import _build_transit_cores, _overlay, prepare_p
 from test_native_wp1 import islands, native_library  # noqa: F401 (fixtures)
 
 
-def two_passes(store, groups, directory, params, pages, stats, limits=None, library=None, workers=1, log=None):
-    overlay = _overlay(store, groups, directory, params, pages, stats, limits, workers, log)
-    return overlay, _build_transit_cores(store, directory, params, pages, stats, library, log=log, workers=workers)
+def two_passes(store, groups, directory, params, pages, stats, limits=None, library=None, workers=1, log=None,
+               compact_pages=False):
+    overlay = _overlay(store, groups, directory, params, pages, stats, limits, workers, log, compact_pages)
+    return overlay, _build_transit_cores(store, directory, params, pages, stats, library, log=log, workers=workers,
+                                         compact_pages=compact_pages)
 
 
 def files(directory):
     return {p.name: p.read_bytes() for p in sorted(directory.iterdir())}
 
 
-@pytest.mark.parametrize('workers, limits', [(1, None), (2, None), (1, {'max_arcs': 40})])
-def test_one_pass_sidecar_is_byte_identical_to_two_passes(islands, tmp_path, monkeypatch, workers, limits):
+@pytest.mark.parametrize('workers, limits, compact', [(1, None, False), (2, None, False), (1, {'max_arcs': 40}, False),
+                                                      (1, None, True), (2, {'max_arcs': 40}, True)])
+def test_one_pass_sidecar_is_byte_identical_to_two_passes(islands, tmp_path, monkeypatch, workers, limits, compact):
     store, params = islands['store'], islands['params']
-    one = prepare_pages(store, tmp_path / 'one', params, transit_core=True, workers=workers, bounds_limits=limits)
+    kw = dict(transit_core=True, workers=workers, bounds_limits=limits, compact_pages=compact)
+    one = prepare_pages(store, tmp_path / 'one', params, **kw)
     monkeypatch.setattr(native_pages, '_overlay_and_transit', two_passes)
-    two = prepare_pages(store, tmp_path / 'two', params, transit_core=True, workers=workers, bounds_limits=limits)
+    two = prepare_pages(store, tmp_path / 'two', params, **kw)
     got, want = files(tmp_path / 'one'), files(tmp_path / 'two')
     assert got.keys() == want.keys() and 'transit.bin' in got
     assert ('bounds.bin' in got) == (limits is None)

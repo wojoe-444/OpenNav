@@ -442,10 +442,9 @@ def _overlay_tile(columns, owner, ids, sizes, bases, lookup, params):
 
 
 def _overlay_task(task):
-    directory, owner, entry, ids, params = task
+    directory, owner, entry, ids, params, compact_pages = task
     w = _WORKER
-    with BoundedReader(Path(directory) / 'pages.bin') as stream:
-        columns = _columns(stream, owner, {owner: entry})
+    columns = _page_columns(directory, owner, entry, compact_pages)
     return _overlay_tile(columns, owner, ids, w['sizes'], w['bases'], w['lookup'], params)
 
 
@@ -496,8 +495,9 @@ def _overlay_finish(acc, stats):
                                 data=reverse.data, indices=reverse.indices, indptr=reverse.indptr))
 
 
-def _overlay(store, groups, directory, params, pages, stats, limits=None, workers=1, log=None):
-    """Collapse nearby entrances within a tile for a relaxed, directed lower bound only."""
+def _overlay(store, groups, directory, params, pages, stats, limits=None, workers=1, log=None, compact_pages=False):
+    """Collapse nearby entrances within a tile for a relaxed, directed lower bound only. Reads v1 pages, or v2
+    pages and their detail blocks (`compact_pages`): the same columns, so the same bound graph."""
     acc = _overlay_setup(store, groups, limits, stats)
     if acc is None:
         return None
@@ -506,11 +506,12 @@ def _overlay(store, groups, directory, params, pages, stats, limits=None, worker
     if workers > 1:
         pool = _pool(workers, _overlay_init, (sizes, bases, lookup))
         results = _ordered(pool, _overlay_task,
-                           ((str(directory), owner, pages[owner], groups[owner], params) for owner in todo), workers)
+                           ((str(directory), owner, pages[owner], groups[owner], params, compact_pages)
+                            for owner in todo), workers)
     else:
         pool = None
-        stream = BoundedReader(directory / 'pages.bin')
-        results = (_overlay_tile(_columns(stream, owner, pages), owner, groups[owner], sizes, bases, lookup, params)
+        stream = _PageSource(directory, pages, compact_pages)
+        results = (_overlay_tile(stream.columns(owner), owner, groups[owner], sizes, bases, lookup, params)
                    for owner in todo)
     try:
         for done, (owner, parts) in enumerate(zip(todo, results), start=1):
@@ -654,11 +655,33 @@ def _transit_blobs(lib, hull, cw_vec, columns, counts, owner, params):
 
 
 def _transit_task(task):
-    directory, owner, entry, counts, params, library = task
-    with BoundedReader(Path(directory) / 'pages.bin') as stream:
-        columns = _columns(stream, owner, {owner: entry})
-    return _transit_blobs(_transit_lib(library), _traffic_hull(params), _vec(params.class_weight), columns, counts,
-                          owner, params)
+    directory, owner, entry, counts, params, library, compact_pages = task
+    columns = _page_columns(directory, owner, entry, compact_pages)
+    return _transit_out(_transit_blobs(_transit_lib(library), _traffic_hull(params), _vec(params.class_weight), columns,
+                                       counts, owner, params), owner, library, compact_pages)
+
+
+def _transit_out(blobs, owner, library, compact_pages):
+    """v1 (core, unpack) chunks as built, or for a compact sidecar their v2 form (unpack blocks, core chunk) made
+    with the blocks at offset 0 (`compact.TransitV2Writer` moves them): what `convert_sidecar` makes of them."""
+    if blobs is None or not compact_pages:
+        return blobs
+    return compact.compact_transit(*blobs, owner, 0, compact.unpack_library(library))
+
+
+def _transit_writer(directory, compact_pages):
+    return compact.TransitV2Writer(directory / 'transit.bin') if compact_pages else _TransitWriter(directory)
+
+
+def _close_transit(writer, stats):
+    if isinstance(writer, _TransitWriter):
+        return writer.close(stats)
+    writer.close()
+    st = writer.stats
+    stats.update(transit_tiles=st['transit_tiles'], transit_core_bytes=st['cores_v2'],
+                 transit_unpack_bytes=st['unpack_block_bytes'], unpack_blocks=st['unpack_blocks'],
+                 static_cores=st['static_cores'])
+    return writer.entries
 
 
 class _TransitWriter:
@@ -692,19 +715,21 @@ class _TransitWriter:
         return self.entries
 
 
-def _build_transit_cores(store, directory, params, pages, stats, library=None, log=None, workers=1):
+def _build_transit_cores(store, directory, params, pages, stats, library=None, log=None, workers=1,
+                         compact_pages=False):
     """Build exact traffic-invariant affine transit cores (search chunk + unpack chunk) per tile."""
     if workers > 1:
         pool = _pool(workers)
         results = _ordered(pool, _transit_task, ((str(directory), owner, pages[owner], store.tiles[owner], params,
-                                                  library) for owner in range(store.n_tiles)), workers)
+                                                  library, compact_pages) for owner in range(store.n_tiles)), workers)
     else:
         pool = None
         lib, hull, cw_vec = _transit_lib(library), _traffic_hull(params), _vec(params.class_weight)
-        stream = BoundedReader(directory / 'pages.bin')
-        results = (_transit_blobs(lib, hull, cw_vec, _columns(stream, owner, pages), store.tiles[owner], owner, params)
+        stream = _PageSource(directory, pages, compact_pages)
+        results = (_transit_out(_transit_blobs(lib, hull, cw_vec, stream.columns(owner), store.tiles[owner], owner,
+                                               params), owner, library, compact_pages)
                    for owner in range(store.n_tiles))
-    writer = _TransitWriter(directory)
+    writer = _transit_writer(directory, compact_pages)
     try:
         for owner, blobs in enumerate(results):
             stats['page_reads'] += 1
@@ -714,7 +739,7 @@ def _build_transit_cores(store, directory, params, pages, stats, library=None, l
             if log and (owner + 1) % 100 == 0:
                 log(f'transit: {owner + 1}/{store.n_tiles}')
     finally:
-        entries = writer.close(stats)
+        entries = _close_transit(writer, stats)
         if pool is not None:
             pool.shutdown(cancel_futures=True)
         else:
@@ -722,42 +747,43 @@ def _build_transit_cores(store, directory, params, pages, stats, library=None, l
     return entries
 
 
-def _bounds_transit_tile(columns, owner, ids, counts, params, library, sizes, bases, lookup):
+def _bounds_transit_tile(columns, owner, ids, counts, params, library, sizes, bases, lookup, compact_pages=False):
     parts = _overlay_tile(columns, owner, ids, sizes, bases, lookup, params) if ids is not None else None
     blobs = _transit_blobs(_transit_lib(library), _traffic_hull(params), _vec(params.class_weight), columns, counts,
                            owner, params)
-    return parts, blobs
+    return parts, _transit_out(blobs, owner, library, compact_pages)
 
 
 def _bounds_transit_task(task):
-    directory, owner, entry, ids, counts, params, library = task
+    directory, owner, entry, ids, counts, params, library, compact_pages = task
     w = _WORKER
-    with BoundedReader(Path(directory) / 'pages.bin') as stream:
-        columns = _columns(stream, owner, {owner: entry})
-    return _bounds_transit_tile(columns, owner, ids, counts, params, library, w['sizes'], w['bases'], w['lookup'])
+    columns = _page_columns(directory, owner, entry, compact_pages)
+    return _bounds_transit_tile(columns, owner, ids, counts, params, library, w['sizes'], w['bases'], w['lookup'],
+                                compact_pages)
 
 
 def _overlay_and_transit(store, groups, directory, params, pages, stats, limits=None, library=None, workers=1,
-                         log=None):
+                         log=None, compact_pages=False):
     """`_overlay` and `_build_transit_cores` in one pass over `pages.bin` (WP4.1): each page is read and
     checked once for both. Returns (bounds blob or None, transit entries); the files are byte-identical to the
     two passes."""
     acc = _overlay_setup(store, groups, limits, stats)
     if acc is None:
-        return None, _build_transit_cores(store, directory, params, pages, stats, library, log=log, workers=workers)
+        return None, _build_transit_cores(store, directory, params, pages, stats, library, log=log, workers=workers,
+                                          compact_pages=compact_pages)
     sizes, bases, lookup = acc['sizes'], acc['bases'], acc['lookup']
     tasks = ((owner, groups[owner] if len(groups[owner]) else None) for owner in range(store.n_tiles))
     if workers > 1:
         pool = _pool(workers, _overlay_init, (sizes, bases, lookup))
         results = _ordered(pool, _bounds_transit_task,
-                           ((str(directory), owner, pages[owner], ids, store.tiles[owner], params, library)
-                            for owner, ids in tasks), workers)
+                           ((str(directory), owner, pages[owner], ids, store.tiles[owner], params, library,
+                             compact_pages) for owner, ids in tasks), workers)
     else:
         pool = None
-        stream = BoundedReader(directory / 'pages.bin')
-        results = (_bounds_transit_tile(_columns(stream, owner, pages), owner, ids, store.tiles[owner], params,
-                                        library, sizes, bases, lookup) for owner, ids in tasks)
-    writer = _TransitWriter(directory)
+        stream = _PageSource(directory, pages, compact_pages)
+        results = (_bounds_transit_tile(stream.columns(owner), owner, ids, store.tiles[owner], params,
+                                        library, sizes, bases, lookup, compact_pages) for owner, ids in tasks)
+    writer = _transit_writer(directory, compact_pages)
     bounds_alive = True
     try:
         for owner, (parts, blobs) in enumerate(results):
@@ -772,7 +798,7 @@ def _overlay_and_transit(store, groups, directory, params, pages, stats, limits=
                 log(f'bounds + transit: {owner + 1}/{store.n_tiles}'
                     + (f', {acc["n_values"]} bound arcs' if bounds_alive else ''))
     finally:
-        entries = writer.close(stats)
+        entries = _close_transit(writer, stats)
         if pool is not None:
             pool.shutdown(cancel_futures=True)
         else:
@@ -855,6 +881,48 @@ def _columns(stream, owner, pages):
     return columns
 
 
+class _PageSource:
+    """The v1 search columns of each page of a sidecar being prepared: read from v1 `pages.bin`, or rebuilt from a
+    v2 page and its detail blocks (`compact.expand_page`). Every read is checked against the index."""
+
+    def __init__(self, directory, pages, compact_pages=False):
+        directory = Path(directory)
+        self.pages = pages
+        self.compact = bool(compact_pages)
+        self.stream = BoundedReader(directory / 'pages.bin')
+        self.details = BoundedReader(directory / 'details.bin') if self.compact else None
+
+    def columns(self, owner):
+        if not self.compact:
+            return _columns(self.stream, owner, self.pages)
+        offset, size, digest = self.pages[owner]
+        self.stream.seek(offset)
+        data = self.stream.read(size)
+        if len(data) != size or sha256_bytes(data) != digest:
+            raise TileIntegrityError(f'native page {owner}: SHA-256 does not match the index')
+
+        def read(at, n):
+            self.details.seek(at)
+            got = self.details.read(n)
+            if len(got) != n:
+                raise TileIntegrityError(f'native page {owner}: details.bin is too short')
+            return got
+        return compact.expand_page(data, read, owner)
+
+    def close(self):
+        self.stream.close()
+        if self.details is not None:
+            self.details.close()
+
+
+def _page_columns(directory, owner, entry, compact_pages=False):
+    source = _PageSource(directory, {owner: entry}, compact_pages)
+    try:
+        return source.columns(owner)
+    finally:
+        source.close()
+
+
 def _encode(tile, params):
     shell = tile.shell(params)
     columns = {key: tile.c[key] for key in ('edge_key', 'length_m', 'arc_off', 'arc_out', 'dst_tile',
@@ -876,12 +944,18 @@ def _bounds_wanted(store, limits):
             and sum(tile['ghosts'] for tile in store.tiles) <= limits['max_ghosts'])
 
 
-def _tile_parts(store, owner, params, fine_bounds, cell_deg, snap_index, want_groups, want_components=False):
+def _tile_parts(store, owner, params, fine_bounds, cell_deg, snap_index, want_groups, want_components=False,
+                detail_base=None):
+    """(page, snap parts, bound groups, component parts) of one tile; the page is the v1 blob, or with
+    `detail_base` (compact sidecar) the pair (v2 page, its detail blocks at that offset) `convert_sidecar` makes."""
     tile = store.load(owner)
     snap = snap_page_parts(tile) if snap_index else None
     groups = _groups(tile, fine_bounds, cell_deg) if want_groups else None
     parts = _tile_components(tile) if want_components else None
-    return _encode(tile, params), snap, groups, parts
+    page = _encode(tile, params)
+    if detail_base is not None:
+        page = compact.compact_page(page, owner, detail_base)
+    return page, snap, groups, parts
 
 
 def _tile_parts_task(task):
@@ -896,7 +970,7 @@ def _groups_task(task):
 
 def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_index=False,
                   transit_core=False, library=None, bounds_cell_deg=None, bounds_limits=None, workers=1, log=None,
-                  landmarks=LANDMARKS, components=True):
+                  landmarks=LANDMARKS, components=True, compact_pages=False):
     """Write a new immutable sidecar directory, publishing its index last.
 
     With `components` (default) it also writes `components.bin`, the weak components of the search graph:
@@ -909,7 +983,11 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
 
     `workers > 1` spreads the per-tile work over that many processes (each opens the package itself, so
     `store` must be an unmodified package on disk). Files are written in tile order: the sidecar is
-    byte-identical to `workers=1`."""
+    byte-identical to `workers=1`.
+
+    `compact_pages=True` writes the compact (v2) sidecar directly, without the v1 pages and transit chunks: the
+    files are byte-identical to `prepare_pages(...)` followed by `compact.convert_sidecar` (pages and detail blocks
+    are compacted per tile; bounds and transit cores read the v2 pages back through `compact.expand_page`)."""
     params = params or Params.load()
     store.check_params(params)
     if not store.check_tiles:
@@ -919,6 +997,7 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
     index = _identity(store, params)
     index['validity'] = validity_key(store, params)
     index['pages'] = []
+    bases = compact.detail_bases(store) if compact_pages else None
     groups = [] if _bounds_wanted(store, bounds_limits) else None
     if snap_index:
         index[SNAP_INDEX_KEY] = []
@@ -926,13 +1005,14 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
     component_parts = [] if components else None
     pool = _pool(workers) if workers > 1 else None
     if pool is not None:
-        parts = _ordered(pool, _tile_parts_task, ((str(store.root), owner, *args) for owner in range(store.n_tiles)),
-                         workers)
+        parts = _ordered(pool, _tile_parts_task, ((str(store.root), owner, *args, bases and bases[owner])
+                                                  for owner in range(store.n_tiles)), workers)
     else:
-        parts = (_tile_parts(store, owner, *args) for owner in range(store.n_tiles))
+        parts = (_tile_parts(store, owner, *args, bases and bases[owner]) for owner in range(store.n_tiles))
     snap_file = (directory / 'snap.bin').open('xb') if snap_index else nullcontext()
+    details_file = (directory / 'details.bin').open('xb') if compact_pages else nullcontext()
     try:
-        with snap_file as blocks, (directory / 'pages.bin').open('xb') as stream:
+        with snap_file as blocks, details_file as details_out, (directory / 'pages.bin').open('xb') as stream:
             for owner, (data, snap, tile_groups, tile_parts) in enumerate(parts):
                 if component_parts is not None:
                     component_parts.append(tile_parts)
@@ -940,6 +1020,12 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
                     index[SNAP_INDEX_KEY].append(write_snap_parts(owner, *snap, blocks))
                 if groups is not None:
                     groups.append(tile_groups)
+                if details_out is not None:
+                    data, details = data
+                    if details_out.tell() != bases[owner]:
+                        raise TileIntegrityError(f'native page {owner}: edge count does not match the package')
+                    details_out.write(details)
+                    del details
                 index['pages'].append([stream.tell(), len(data), sha256_bytes(data)])
                 stream.write(data)
                 del data, snap
@@ -958,9 +1044,11 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
     else:
         if transit_core:  # one read of every page for both (WP4.1); same files as two passes
             overlay, transit_entries = _overlay_and_transit(store, groups, directory, params, index['pages'], stats,
-                                                            bounds_limits, library, workers, log)
+                                                            bounds_limits, library, workers, log,
+                                                            compact_pages=compact_pages)
         else:
-            overlay = _overlay(store, groups, directory, params, index['pages'], stats, bounds_limits, workers, log)
+            overlay = _overlay(store, groups, directory, params, index['pages'], stats, bounds_limits, workers, log,
+                               compact_pages)
         if overlay:
             (directory / 'bounds.bin').write_bytes(overlay)
             index['bounds'] = [len(overlay), sha256_bytes(overlay)]
@@ -973,8 +1061,11 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
     if transit_core:
         if transit_entries is None:
             transit_entries = _build_transit_cores(store, directory, params, index['pages'], stats, library, log=log,
-                                                   workers=workers)
-        index['transit_core_v1'] = transit_entries
+                                                   workers=workers, compact_pages=compact_pages)
+        index['transit_core_v2' if compact_pages else 'transit_core_v1'] = transit_entries
+    if compact_pages:  # the index `convert_sidecar` writes for the v1 sidecar
+        index.update(format=compact.FORMAT_V2, details=bases[-1] + 16 * int(store.tiles[-1]['edges'])
+                     if store.n_tiles else 0, detail_edges=compact.DETAIL_EDGES)
     index['manifest_hash'] = manifest_hash(index)
     (directory / 'index.json').write_text(json.dumps(index, sort_keys=True))
     return stats
@@ -984,14 +1075,14 @@ def prepare_bounds(store, directory, params=None, *, cell_deg, limits=None, work
                    landmarks=LANDMARKS, library=None):
     """Recompute only the lower-bound graph of an existing sidecar with another cell size (offline; no router
     may have the sidecar open). Pages, snap blocks and transit cores are untouched; the index is re-hashed
-    and replaced atomically. Returns the same statistics as `prepare_pages`."""
+    and replaced atomically. Returns the same statistics as `prepare_pages`.
+
+    Works on a v1 or a compact (v2) sidecar: on v2 the bound graph is computed from the v2 pages and their detail
+    blocks (`compact.expand_page`), and is byte-identical to the one computed from the v1 pages it came from."""
     params = params or Params.load()
     directory = Path(directory)
-    index = json.loads((directory / 'index.json').read_text())
-    if index['manifest_hash'] != manifest_hash(index) or len(index['pages']) != store.n_tiles:
-        raise TileIntegrityError('invalid native page index')
-    if any(index[key] != value for key, value in _identity(store, params).items()):
-        raise TileMismatchError('rebuild native pages for this package and profile')
+    index = _read_index(store, directory, params)
+    compact_pages = index.get('format') == compact.FORMAT_V2
     stats = dict(page_reads=0, page_bytes_read=0)
     index.pop('bounds', None)
     index.pop('bounds_cell_deg', None)
@@ -1010,7 +1101,8 @@ def prepare_bounds(store, directory, params=None, *, cell_deg, limits=None, work
             groups = [_groups(store.load(owner), False, cell_deg) for owner in range(store.n_tiles)]
         if log:
             log(f'bounds: grouped {store.n_tiles} tiles')
-        overlay = _overlay(store, groups, directory, params, index['pages'], stats, limits, workers, log)
+        overlay = _overlay(store, groups, directory, params, index['pages'], stats, limits, workers, log,
+                           compact_pages)
         if overlay:
             (directory / 'bounds.bin').write_bytes(overlay)
             index['bounds'] = [len(overlay), sha256_bytes(overlay)]

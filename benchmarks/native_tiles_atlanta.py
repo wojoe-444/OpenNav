@@ -96,7 +96,8 @@ def prepare(args, process):
     loaded_rss = process.memory_info().rss
     cpu = process_time()
     stats = prepare_pages(store, args.pages, fine_bounds=args.fine_bounds, snap_index=args.snap_index,
-                          transit_core=args.transit_core, library=args.library)
+                          transit_core=args.transit_core, library=args.library, compact_pages=args.compact,
+                          workers=args.workers)
     return dict(load_s=loaded-start, loaded_rss=loaded_rss, prepare_s=perf_counter()-loaded,
                 cpu_s=process_time()-cpu, reads=store.n_tiles, bytes_read=sum(t['bytes'] for t in store.tiles),
                 sidecar_bytes=sum(file.stat().st_size for file in args.pages.iterdir()), **stats, **peak(process))
@@ -305,6 +306,9 @@ def main():
     parser.add_argument('--fine-bounds', action='store_true', help='prepare: use 0.005-degree entrance cells')
     parser.add_argument('--snap-index', action='store_true', help='prepare: include checked spatial snap blocks')
     parser.add_argument('--transit-core', action='store_true', help='prepare: include exact affine transit cores')
+    parser.add_argument('--compact', action='store_true',
+                        help='prepare: write the compact (v2) sidecar directly (the bytes of prepare + convert_sidecar)')
+    parser.add_argument('--workers', type=int, default=1, help='prepare: processes (same bytes as 1)')
     parser.add_argument('--profile', action='store_true', help='native: record exclusive wall times')
     parser.add_argument('--snap-only', action='store_true', help='oracle/native: compare just endpoints, including failures')
     parser.add_argument('--limit', type=int, help='time a prefix of the saved trips')

@@ -246,6 +246,59 @@ def test_legacy_file_order_differs_only_in_row_order_choices(tmp_path):
     assert keys(a) == keys(b)
 
 
+# --------------------------------------------------------------------------------------------- snap-order
+def _order_files(root: Path) -> dict:
+    files = {"snap-order.json": (root / "snap-order.json").read_bytes()}
+    for f in sorted((root / "snap-order").iterdir()):
+        files[f.name] = f.read_bytes()
+    return files
+
+
+@pytest.mark.parametrize("national", [False, True])
+def test_streaming_snap_order_is_byte_identical_to_write_snap_order(tmp_path, national):
+    """`snap_order=True` writes what `write_snap_order(build_graph(parquet))` writes (index and every tile
+    file), without the graph, from many small batches over two input files; the tiles do not change."""
+    from opennav.tiles.snap import SnapOrder, write_snap_order
+    rows = rich_rows(random.Random(12), n=90)
+    one = write_parquet(rows, tmp_path / "one.parquet")
+    d = tmp_path / "parts"
+    d.mkdir()
+    write_parquet(rows[:40], d / "a.parquet")
+    write_parquet(rows[40:], d / "b.parquet")
+    kw = dict(params=Params(), tile_target_edges=10, data_version="t", log=Q, workers=1, tuning=TINY,
+              national=national, anchors=[("fx", (-1, 32, 1, 34))] if national else None)
+    ref, new = tmp_path / "ref", tmp_path / "new"
+    build_tiles_streaming(one, ref, **kw)
+    assert not (ref / "snap-order.json").exists() and not (ref / "snap-order").exists()
+    body = write_snap_order(build_graph(one, log=Q), ref)
+    m = build_tiles_streaming(d, new, snap_order=True, **kw)
+    assert m["build_stats"]["batches"] >= 4 and len(body["tiles"]) >= 4
+    assert same_package(ref, new)
+    assert _order_files(ref) == _order_files(new)
+    assert SnapOrder(TileStore(new)).ranks(0) is not None
+    # a rebuild removes the old sidecar (bound to the old manifest, it would fail closed when read)
+    build_tiles_streaming(d, new, **{**kw, "data_version": "t2"})
+    assert not (new / "snap-order.json").exists() and not (new / "snap-order").exists()
+
+
+def test_streaming_snap_order_with_workers_and_shuffled_rows(tmp_path):
+    """Two worker processes give the same sidecar; a shuffled input gives the same tiles (G2) and the
+    sidecar of its own row order (the oracle's edge index is row order by definition)."""
+    from opennav.tiles.snap import write_snap_order
+    rows = rich_rows(random.Random(13))
+    sh = rows[:]
+    random.Random(1).shuffle(sh)
+    for name, rs in (("a", rows), ("b", sh)):
+        pqt = write_parquet(rs, tmp_path / f"{name}.parquet")
+        ref, new = tmp_path / f"{name}-ref", tmp_path / f"{name}-new"
+        build_tiles_streaming(pqt, ref, params=Params(), tile_target_edges=10, log=Q, workers=1)
+        write_snap_order(build_graph(pqt, log=Q), ref)
+        build_tiles_streaming(pqt, new, params=Params(), tile_target_edges=10, log=Q, workers=2, snap_order=True,
+                              tuning={"batch_rows": 11, "H": 3, "C": 2, "group_edges": 20, "chunk": 7})
+        assert same_package(ref, new) and _order_files(ref) == _order_files(new)
+    assert same_package(tmp_path / "a-new", tmp_path / "b-new")
+
+
 # --------------------------------------------------------------------------------------------- national@1
 def _traffic_by_key(pkg: Path) -> dict:
     out = {}
@@ -368,6 +421,11 @@ def test_cli_build_streaming_then_verify(tmp_path, capsys):
     assert tiles_main(["verify", str(new)]) == 0
     assert "ok:" in capsys.readouterr().out
     assert same_package(old, new)
+    assert not (new / "snap-order.json").exists()
+    so = tmp_path / "so"
+    assert tiles_main(["build-streaming", str(pqt), str(so), "--tile-edges", "10", "--workers", "1",
+                       "--snap-order"]) == 0
+    assert same_package(old, so) and (so / "snap-order.json").exists()
     nat = tmp_path / "nat"
     assert tiles_main(["build-streaming", str(pqt), str(nat), "--tile-edges", "10", "--workers", "1", "--national",
                        "--anchor", "fx=-1,32,1,34"]) == 0
