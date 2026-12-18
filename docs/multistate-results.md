@@ -896,3 +896,84 @@ The sidecar should have v2 snap blocks and `components.bin`.
 - **If G9's time is the binding constraint and memory is not:** run threads without the mmap pin (3-8 % faster
   than processes, 7-10 % faster than with the pin). The ledger rule then fails: the arenas' retained blocks are
   real RSS that no ledger line owns.
+
+## 14. Pipeline: direct-v2 preparation, parallel conversion, streaming snap-order, CI on v2 (WP-D, #132)
+
+Review round 2 (Priority 6, WP-D) asked for four things: a compact (v2) sidecar without the v1 detour, a parallel
+`convert_sidecar`, `prepare_bounds` on a v2 sidecar, and a snap-order sidecar for packages from `build-streaming`.
+All four are exact. Every new path writes **the same bytes** as the old one, checked by SHA-256 on real data and
+in tests. No routing code changed.
+
+**What changed**
+- `prepare_pages(..., compact_pages=True)` (`multistate prepare --compact`, `native_tiles_atlanta prepare
+  --compact`) writes the v2 sidecar directly: no v1 `pages.bin` or `transit.bin`. Pages and detail blocks are
+  compacted per tile; detail offsets are 16 bytes per edge, so they are known in advance. Bounds and transit
+  cores read the v2 pages back through `compact.expand_page`. A page without traffic has dropped its four traffic
+  columns; they come back as zeros, which give the same bytes (every factor is `1 + 0 * x == 1`, and the all-zero
+  affine columns are not stored in v2).
+- `convert_sidecar(..., workers=N)` (`multistate compact --workers N`): pages and transit chunks are compacted
+  in N processes and written in tile order. Each core is made with its unpack blocks at offset 0; `rebase_core`
+  then rewrites only the `ub_off` values.
+- `prepare_bounds` reads v1 or v2. It is still the same scipy algorithm (WP-B replaces it), fed by the same reader.
+- `build-streaming --snap-order` (docs/tile-usage.md): the snap-order sidecar without the monolithic graph.
+
+**Measured.** Windows laptop, 8 cores, NVMe. The host was shared with other agents' benchmarks: system CPU was
+87-100 % busy during every run below, so the times are contended and only the interleaved pairs compare.
+
+| What | Result |
+|---|---|
+| ms2 `convert_sidecar`, 1 vs 4 workers (interleaved: 1, 4, 1, 4) | **154 / 191 s vs 55.6 / 49.5 s** (2.8-3.9x); CPU 137-145 s vs 159-161 s; 310 MB private per process |
+| ms2 conversion outputs | all 4 byte-identical, and identical to the existing `ms2-pages-v2` (made 2026-12-17 by the serial code) |
+| ms2 `prepare_bounds` 0.02°, 4 workers, on v2 vs v1 (one run each) | 116 s vs 93 s; `bounds.bin`, `landmarks.bin` and both indexes identical to the original ms2 files |
+| ms2 v1 prepare (4 workers, this tree) + conversion (4 workers) | 742.6 s + 60.1 s = 802.7 s; CPU 2,380 + 154 s; sidecar dirs 4.1 GB (v1) + 1.8 GB (v2's own files) |
+| ms2 direct-v2 prepare (4 workers; one run each, not interleaved) | **848.0 s**, CPU 2,517 s, 747 MB peak tree RSS; 3.3 GB on disk; **all 8 files identical** to prepare + conversion |
+| Atlanta (64 tiles), 4 workers: v1 prepare / conversion / direct-v2 | 41.3 s / 4.1 s / 42.7 s; direct = prepare + conversion on all 8 files |
+| Atlanta streaming snap-order vs `write_snap_order(build_graph(parquet))` | index and all 64 files identical (4,043,612 B); tiles and manifest unchanged |
+| Atlanta builder, snap-order off / on (interleaved, 4 workers) | 43.7 / 36.3 s off, 52.8 / 40.8 s on (noise: the map stage, which the change does not touch, varied 24-39 s); stage 3 spills +4.05 MB (4 B/edge); worker peaks 209-217 MB either way |
+| `build_graph` for the same snap-order (the old way) | 198 s, 2.09 GB peak |
+
+**Linux CI** (`measure-atlanta`, run 50240834880, on the direct-v2 Atlanta sidecar). The direct sidecar equals a
+v1 prepare plus a 2-worker conversion on all 8 files (`diff` of SHA-256 lists). CI prepare took 56.8 s direct
+and 57.4 s for v1. The table compares with #131's v1 run (section 13). That was a different day and possibly a
+different runner, so the bytes are the comparable column.
+
+| | route wall | CPU ms/trip | logical routing bytes | physical bytes/trip (G8) | `memory.peak` | ledger steady |
+|---|---|---:|---:|---:|---:|---:|
+| G6 processes, v2 (3 runs) | 0.84-0.85 s | 10.6 | 164.8 MB | **1.85 MB** (51.4 MB/s, ratio 0.195) | 130.4-130.5 MB | −0.09 |
+| G6 processes, v1 (#131) | 0.89-0.90 s | 14.2 | 256.2 MB | 2.70 MB | 129.0-133.2 MB | −0.08 to −0.09 |
+| G6 threads, mmap pinned, v2 (3 runs) | 0.83-0.86 s | 10.7-11.2 | 128.7-129.5 MB | **1.47 MB** (40.9 MB/s, ratio 0.155) | 100.9-101.7 MB | −0.09 to −0.10 |
+| G6 threads, mmap pinned, v1 (#131) | 0.90-0.91 s | 14.5 | 191-195 MB | 2.04-2.08 MB | 99.1-100.1 MB | −0.06 to −0.07 |
+| 2,000 trips, processes, v2 (2 runs) | 11.85 / 11.48 s | 8.4-8.8 | 1,748 MB | 0.99 MB | 181 MB | −0.17 to −0.18 (fails) |
+| 2,000 trips, threads, mmap pinned, v2 (2 runs) | 11.68 / 11.99 s | 8.8-9.1 | 1,570-1,578 MB | 0.89 MB | 145 MB | −0.15 (one fails, one passes) |
+
+- Every G6 gate run passed (`pass (qualifying cgroup v2 measurement)`). The output SHA-256 is `46f239fd…` in
+  every G6 variant, the same as the v1 runs of sections 12-13: the same routes.
+- **Bytes:** v2 reads 31-36 % fewer physical bytes per trip than v1 in G6, which is the compact format's gain
+  (section 11), now measured on the Linux gate. CPU per trip is also lower, but runner speed differs between the
+  two runs (*not attributed*).
+- **Ledger, an open item for WP-A:** at 2,000 trips on v2 the ledger undercounts anon by 15-23 %, against
+  8-13 % on v1. Those are A/B runs, not gates. The v2 reader's detail and unpack-block buffers are a likely
+  owner (*hypothesis, not measured*).
+
+**Direct-v2 is a disk saving, not a time saving.** On ms2 it used the same CPU as prepare + conversion (2,517 s
+against 2,534 s). Its wall time was 5.6 % longer, in one contended run each. The work is the same: the v1 page is
+still encoded per tile, and bounds and transit cores then read v2 pages plus details instead of v1 pages. What it
+saves is the v1 `pages.bin` and `transit.bin` (2.4 GB on ms2) and the conversion step.
+
+**National effect (*estimate*, not measured).** The national v1 prepare took 29.4 min (14 workers) and wrote
+13.6 GB `pages.bin` + 3.7 GB `transit.bin`, which are only an intermediate for v2. Direct-v2 should take about
+that long, without the 17.3 GB intermediate or the conversion. If v1 is still wanted, a 14-worker conversion
+should take a few minutes instead of the ~40 min estimated for one process (ms2 scaled 2.8-3.9x with 4 workers).
+
+**Where the review was wrong or imprecise**
+- "`prepare_bounds` reads full v1 `pages.bin` into Python+scipy, forcing operators to keep 17.3 GB of v1 files":
+  correct before this PR. It now runs on v2. But on ms2 it takes 1.5-2 min with 4 workers, not "15-30 min"
+  scaled down; the national time is not measured.
+- "Direct-v2 ~69 min → ~18-22 min": no. The v1 prepare itself (29 min) is most of that, and direct-v2 is not
+  faster than it (ms2: same CPU, +5.6 % wall). The saving is the conversion step (now parallel anyway) plus 17.3 GB
+  of disk.
+- "Streaming snap-order... zero extra passes": correct. The cost is 4 bytes per owned edge in the stage 3 spills
+  and one small file per tile. It is **opt-in** (`--snap-order`): with the sidecar, ties resolve in the oracle's
+  order instead of being flagged, which can move existing measured outputs.
+- "`stream.py:542` already computes exact parquet-order `eord`": yes. The monolithic index is simply the batch's
+  edge offset plus the edge's rank in its batch (edges are appended in `build_graph` order).
