@@ -1,5 +1,6 @@
 """Compact (v2) sidecars and landmark (ALT) bound settling: the same routes as v1, bit for bit, and fail closed."""
 import ctypes as ct
+import json
 from dataclasses import replace
 from datetime import timedelta
 import os
@@ -225,15 +226,28 @@ def test_prepare_bounds_on_a_v2_sidecar(grid):
     assert compared >= 8
 
 
-def test_prepare_bounds_on_v2_fails_closed(grid):
-    from opennav.tiles.native_pages import prepare_bounds
+@pytest.mark.parametrize('source', ['core', 'page'])
+def test_prepare_bounds_on_v2_fails_closed(grid, source):
+    """WP-B: bound arcs come from a tile's search core, or from its page and detail blocks for a tile without
+    one (`source='page'`: the index lists no cores). A corrupt chunk of either fails closed."""
+    from opennav.tiles.native_pages import _publish_index, prepare_bounds
     store, params, tmp = grid['store'], grid['params'], grid['tmp']
-    v2 = tmp / 'wpd-v2-corrupt'
+    v2 = tmp / f'wpd-v2-corrupt-{source}'
     convert_sidecar(store, grid['v1'], v2, params)
-    data = bytearray((v2 / 'details.bin').read_bytes())
-    data[len(data) // 2] ^= 1
-    (v2 / 'details.bin').unlink()  # a hard link may share it with another sidecar: replace, do not edit
-    (v2 / 'details.bin').write_bytes(bytes(data))
+    index = json.loads((v2 / 'index.json').read_text())
+    if source == 'core':
+        name = 'transit.bin'
+        offset, size, _ = next(entry[0] for entry in index['transit_core_v2'] if entry is not None)
+        at = offset + size // 2
+    else:
+        name = 'details.bin'
+        del index['transit_core_v2']
+        _publish_index(v2, index)
+        at = (v2 / name).stat().st_size // 2
+    data = bytearray((v2 / name).read_bytes())
+    data[at] ^= 1
+    (v2 / name).unlink()  # a hard link may share it with another sidecar: replace, do not edit
+    (v2 / name).write_bytes(bytes(data))
     with pytest.raises(TileIntegrityError):
         prepare_bounds(store, v2, params, cell_deg=0.004)
 

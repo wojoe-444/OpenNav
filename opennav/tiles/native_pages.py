@@ -963,11 +963,6 @@ def _tile_parts_task(task):
     return _tile_parts(_worker_store(root), owner, *rest)
 
 
-def _groups_task(task):
-    root, owner, cell_deg = task
-    return _groups(_worker_store(root).load(owner), False, cell_deg)
-
-
 def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_index=False,
                   transit_core=False, library=None, bounds_cell_deg=None, bounds_limits=None, workers=1, log=None,
                   landmarks=LANDMARKS, components=True, compact_pages=False):
@@ -1072,48 +1067,41 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
 
 
 def prepare_bounds(store, directory, params=None, *, cell_deg, limits=None, workers=1, log=None,
-                   landmarks=LANDMARKS, library=None):
-    """Recompute only the lower-bound graph of an existing sidecar with another cell size (offline; no router
-    may have the sidecar open). Pages, snap blocks and transit cores are untouched; the index is re-hashed
-    and replaced atomically. Returns the same statistics as `prepare_pages`.
+                   landmarks=LANDMARKS, library=None, major_cell_deg=None, traffic=True):
+    """Recompute only the lower-bound graph of an existing sidecar, v1 or compact v2 (offline; no router may have
+    the sidecar open). Pages, snap blocks and transit cores are untouched; the index is re-hashed and replaced
+    atomically. Returns the statistics.
 
-    Works on a v1 or a compact (v2) sidecar: on v2 the bound graph is computed from the v2 pages and their detail
-    blocks (`compact.expand_page`), and is byte-identical to the one computed from the v1 pages it came from."""
+    The bound arcs come from the transit cores (`bounds_prep`; a tile without a core uses its page), so this
+    reads the package tiles (for the ghost positions) and the search cores, not the pages. `major_cell_deg`
+    gives motorway and trunk ghosts groups of their own on that grid; `traffic` adds the traffic deltas that
+    tighten the bound at traffic minutes. Both only change how tight the (always valid) bound is."""
+    from . import bounds_prep
     params = params or Params.load()
     directory = Path(directory)
     index = _read_index(store, directory, params)
-    compact_pages = index.get('format') == compact.FORMAT_V2
     stats = dict(page_reads=0, page_bytes_read=0)
-    index.pop('bounds', None)
-    index.pop('bounds_cell_deg', None)
-    index.pop('landmarks', None)
+    for key in ('bounds', 'bounds_cell_deg', 'bounds_grouping', 'landmarks'):
+        index.pop(key, None)
     (directory / 'bounds.bin').unlink(missing_ok=True)
     (directory / 'landmarks.bin').unlink(missing_ok=True)
     if _bounds_wanted(store, limits):
-        if workers > 1:
-            pool = _pool(workers)
-            try:
-                groups = list(_ordered(pool, _groups_task,
-                                       ((str(store.root), owner, cell_deg) for owner in range(store.n_tiles)), workers))
-            finally:
-                pool.shutdown(cancel_futures=True)
-        else:
-            groups = [_groups(store.load(owner), False, cell_deg) for owner in range(store.n_tiles)]
-        if log:
-            log(f'bounds: grouped {store.n_tiles} tiles')
-        overlay = _overlay(store, groups, directory, params, index['pages'], stats, limits, workers, log,
-                           compact_pages)
+        overlay = bounds_prep.prepare_bounds(store, directory, params, index, cell_deg=cell_deg,
+                                             major_cell_deg=major_cell_deg, traffic=traffic, limits=limits,
+                                             workers=workers, log=log, stats=stats)
+        stats['page_reads'] = stats.get('bound_page_tiles', 0)
         if overlay:
             (directory / 'bounds.bin').write_bytes(overlay)
             index['bounds'] = [len(overlay), sha256_bytes(overlay)]
             index['bounds_cell_deg'] = cell_deg
+            index['bounds_grouping'] = dict(cell_deg=cell_deg, major_cell_deg=major_cell_deg,
+                                            major_max_class=bounds_prep.MAJOR_MAX_CLASS if major_cell_deg else None,
+                                            traffic=bool(traffic), source='transit-core')
+            stats['bound_file_bytes'] = len(overlay)
             _write_landmarks(directory, index, overlay, landmarks, library, stats)
     else:
         stats['bounds_skipped'] = 'tile or ghost count above limits'
-    index['manifest_hash'] = manifest_hash(index)
-    tmp = directory / 'index.json.tmp'
-    tmp.write_text(json.dumps(index, sort_keys=True))
-    tmp.replace(directory / 'index.json')
+    _publish_index(directory, index)
     return stats
 
 
@@ -1341,7 +1329,8 @@ class PageCache:
 
 
 # Read-only state a thread router takes from the router it was made from (`NativeTileRouter.thread_router`).
-_SHARED_FIELDS = ('bound_bytes', 'bound_memory_bytes', 'bounds_f32', 'bounds_skipped', 'landmarks_skipped',
+_SHARED_FIELDS = ('bound_bytes', 'bound_memory_bytes', 'bounds_f32', 'bounds_traffic', 'bounds_skipped',
+                  'landmarks_skipped',
                   'landmarks', 'landmark_bytes', 'n_groups', 'bounds_handle', 'components',
                   'owners', 'lookup', 'sizes', 'reverse', '_bounds_data')
 
@@ -1425,6 +1414,7 @@ class QueryPages:
         self.bound_bytes = 0          # bounds.bin size: what the page budget is charged (>= the one copy kept)
         self.bound_memory_bytes = 0   # bytes the loaded bound graph holds (one copy: Rust, or Python if no library)
         self.bounds_f32 = False
+        self.bounds_traffic = False  # the native bound graph has traffic deltas (`bounds_prep`)
         self.bounds_skipped = self.landmarks_skipped = None
         self.landmarks = self.landmark_bytes = 0
         self.n_groups = 0
@@ -1477,7 +1467,7 @@ class QueryPages:
             data = stream.read(size + 1)
         if len(data) != size or sha256_bytes(data) != digest:
             raise TileIntegrityError('invalid native bounds digest')
-        _, columns = decode_tile(data)
+        header, columns = decode_tile(data)
         sizes, lookup = columns['sizes'], columns['lookup']
         expected = [(tile['edges'], tile['ghosts']) for tile in store.tiles]
         if (sizes.dtype != np.uint32 or not sizes.flags.aligned or not sizes.flags.c_contiguous
@@ -1499,6 +1489,8 @@ class QueryPages:
         handle, self.bounds_f32 = _bounds_graph(library, columns, len(expected), compact=weights == 'f32')
         self.bounds_handle = handle
         self._bounds_fin = weakref.finalize(self, library.opennav_tiles_bounds_graph_free_v1, handle)
+        from .bounds_prep import attach_traffic
+        self.bounds_traffic = attach_traffic(library, handle, header, columns, self.n_groups)
         del columns, sizes, lookup, data  # the Rust graph is the only copy
         if 'landmarks' in index and hasattr(library, 'opennav_tiles_bounds_graph_set_landmarks_v1'):
             if size + index['landmarks'][0] <= budget:

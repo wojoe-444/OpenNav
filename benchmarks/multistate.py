@@ -6,7 +6,8 @@ Results and commands are in docs/multistate-results.md. Every phase is offline a
                                                        keeps, and the rows an anchor replays)
     prepare   PKG PAGES [--bounds-cell DEG ...]         native query sidecar: pages, snap blocks, transit cores,
                                                        lower-bound graph (timed)
-    bounds    PKG PAGES --bounds-cell DEG               recompute only the lower-bound graph of a sidecar
+    bounds    PKG PAGES --bounds-cell DEG [--major-cell DEG] [--no-traffic]
+                                                       recompute only the lower-bound graph of a sidecar (v1/v2)
     trips     PKG OUT.csv --n N [--bbox ...]             trips stratified by great-circle length
     stress    PKG OUT.csv [--coast N --islands N]       worst-case trips: coast-to-coast (farthest west x farthest
                                                        east) and island pairs (one end on a small disconnected
@@ -97,7 +98,7 @@ def prepare(args):
     log = (lambda m: print(f"[{time.perf_counter() - t0:8.1f}s] {m}", flush=True))
     if args.phase == "bounds":
         stats = prepare_bounds(store, args.pages, cell_deg=args.bounds_cell, limits=limits, workers=args.workers,
-                               log=log)
+                               log=log, major_cell_deg=args.major_cell, traffic=args.traffic)
     else:
         stats = prepare_pages(store, args.pages, fine_bounds=args.fine_bounds, snap_index=True, transit_core=True,
                               bounds_cell_deg=args.bounds_cell, bounds_limits=limits, workers=args.workers, log=log,
@@ -926,6 +927,11 @@ def main(argv=None):
         p.add_argument("--max-groups", type=int, default=8192)
         p.add_argument("--max-arcs", type=int, default=500_000)
         p.add_argument("--workers", type=int, default=1)
+        if name == "bounds":
+            p.add_argument("--major-cell", type=float, default=None,
+                           help="own groups for motorway and trunk ghosts on this grid (e.g. 0.001)")
+            p.add_argument("--no-traffic", dest="traffic", action="store_false",
+                           help="free-flow bound only (no traffic deltas)")
         if name == "prepare":
             p.add_argument("--compact", action="store_true",
                            help="write the compact (v2) sidecar directly: the files prepare + compact write, "

@@ -126,8 +126,9 @@ cell and higher limits:
 `prepare_pages(..., bounds_cell_deg=0.05, bounds_limits=dict(max_tiles=100_000, max_ghosts=5_000_000,
 max_groups=300_000, max_arcs=30_000_000))`. A coarser cell only loosens the bound: it stays a valid lower bound,
 and routes stay exact (tested). The returned stats report `bound_groups`, `bound_arcs` and `bounds_skipped`
-(with the reason). `prepare_bounds(store, pages, cell_deg=...)` recomputes only `bounds.bin` of an existing
-sidecar. It rewrites the index, so run it offline with no router open. `prepare_pages(..., workers=N)` and
+(with the reason). `prepare_bounds(store, pages, cell_deg=...)` recomputes only `bounds.bin` (and `landmarks.bin`)
+of an existing v1 or v2 sidecar, from its transit cores, and can make the bound tighter (next section but one). It
+rewrites the index, so run it offline with no router open. `prepare_pages(..., workers=N)` and
 `prepare_bounds(..., workers=N)` spread the per-tile work (pages, snap blocks, bound groups and arcs, transit
 cores) over N spawned processes. Results are written in tile order, so the sidecar is byte-identical to
 `workers=1` (tested). Measurements at that scale are in [docs/multistate-results.md](../docs/multistate-results.md).
@@ -270,6 +271,59 @@ Every settled distance is still exact: each tile key, prune and route is the sam
   costs, ETAs and swept tiles are unchanged (tested against the sidecar without landmarks).
 * **Off.** A sidecar without `landmarks.bin`, or a router whose budget cannot hold it, settles in plain Dijkstra
   order exactly as before.
+
+### Tighter bounds: highway groups and traffic deltas (`prepare_bounds`, review 2 WP-B)
+
+`prepare_pages` still builds the free-flow page bound described above. `prepare_bounds` rebuilds it from the
+**transit cores** instead, and can make it tighter in two ways. Both keep every arc a lower bound, so routes stay
+optimal and, on every measured trip, bit-identical (docs/multistate-results.md section 16).
+
+* **From the cores.** A tile's exact affine core has the same ghost-to-exit distances as its page; that is what
+  makes it exact. It has about a tenth of the arcs, and it exists in v1 and v2 sidecars. So `prepare_bounds` reads
+  the package tiles (for ghost positions and classes) and the checked core chunks, never the pages, except for a
+  tile with no core: that one falls back to its v1 page, or its v2 page and detail blocks (`compact.expand_page`).
+  At equal settings the core bound equals the page bound within 2.7e-15 relative (ms2, every arc). On ms2 it takes
+  about 20 s with 4 workers. The result is byte-identical for any worker count and for a v1 sidecar and its v2
+  conversion (`tests/test_native_bounds.py`).
+* **Highway groups** (`major_cell_deg`, CLI `--major-cell`). A cell's group arc is the minimum over its ghosts, so
+  a residential entrance in the same 0.02-degree cell as an Interstate ramp inherits the Interstate's bound.
+  With `major_cell_deg`, motorway and trunk ghosts (`cls <= 1`) get groups of their own, keyed by class on that
+  finer grid. Other ghosts keep the cell grouping. Without it the grouping is the old one, bit for bit.
+* **Traffic deltas** (`traffic=True`, the default; `--no-traffic` turns them off). For a tile with an affine core,
+  the bound stores the free-flow distance `F(0)`, and for flagged source groups also the deltas
+  `d1 = F(V1) - F(0)` and `d2 = F(V2) - F(0)`. Here `V1` and `V2` are the `(alpha, beta)` of the weekday AM and PM
+  peak minutes (`bounds_prep.traffic_triangle`). A query at a traffic minute `p` uses
+  `w + l1 d1 + l2 d2`, where `(l1, l2) = lambda(p)` comes from `opennav_tiles_v2_set_traffic_v1`. A query without
+  traffic uses `w`, as before.
+  - **Why it is a lower bound.**
+    - *Affine on the hull.* A core exists only where every arc weight is exactly `c0 + alpha ca + beta cb` over
+      the traffic hull `H`, with no clip or clamp active. So `F(p)`, the minimum over in-tile paths, is concave
+      on `H`. Off `H` (clamped factors, the `1e-6` floor) it need not be, which is why `V1`, `V2` are hull points
+      and not arbitrary corners.
+    - *Inside the triangle `0, V1, V2`*, Jensen gives `F(p) >= F(0) + l1 (F(V1) - F(0)) + l2 (F(V2) - F(0))` with
+      the barycentric `l`.
+    - *Outside it.* Every traffic point lies in the cone `C = {da >= dir_weight |db|}`, since am, pm >= 0. On `C`
+      each core arc is nondecreasing if `|cb| <= dir_weight ca`, which preparation checks per tile (otherwise the
+      tile gets no deltas, and its free arc is the minimum over the hull's vertices). So `F(p) >= F(q)` for any
+      `q` in `p - C`, and `lambda` takes the largest `t V1` or `t V2`, or the triangle point, that `p` dominates.
+    - *Rounding.* `l` is shrunk by `1 - 1e-9`, deltas are stored as rounded-down f32 and are >= 0, and the tile
+      key keeps its `1e-5` relative slack.
+  - **Landmarks stay valid.** The deltas are >= 0, so traffic weights never undercut the free-flow weights the
+    landmark table is built on, and the potential stays consistent.
+  - **Tests.** `tests/test_native_bounds.py` checks every stored arc against the exact portal distances of the
+    full page, re-weighted at 41 departures (every 40 minutes of a Wednesday, the peaks, a Saturday and a Sunday)
+    and at free flow. It fails if the deltas are scaled by 1.3. It also checks `lambda` at every minute of a
+    weekday and a weekend day, routes against free-flow bounds
+    and the oracle, and that corrupt traffic columns fail closed.
+* **Format.** Additive. `bounds.bin` gains a header key `traffic = {v: [V1, V2], dir_weight, arcs}` and three
+  columns: `group_traffic` (u8 per group: does this source group have deltas), and `d1`, `d2` (f32, one per arc
+  whose source group is flagged, in CSR order). The index records `bounds_grouping` (cell, major cell and class,
+  traffic, `source: transit-core`). A router fails closed on inconsistent traffic columns. A `bounds.bin` without
+  them is a free-flow bound, as before. Memory: the Rust graph adds 1 byte per group, 8 bytes per traffic arc and
+  4 bytes per row offset.
+* **Not done.** Directed reachability flags per bound group: the weak components of `components.bin` already
+  reject unreachable trips before search, and a directed giant-SCC flag would only add an exact early exit for
+  `island_out`-type trips, which are rare and already cheap since WP1.2.
 
 ### Weak components: unreachable trips fail before they search (`components.bin`, WP1.2)
 

@@ -4,13 +4,14 @@
 //! Preserves exact arbitrary mixed-minute traffic (and traffic=False), turn restrictions,
 //! partial-edge endpoints, same-edge return loops, and bounded disk-backed operation.
 
+use crate::bounds::{landmark_potential, sub_down, BoundWeights, BoundsGraph};
 use crate::heap::{IndexedHeap, Item};
 use std::collections::{BinaryHeap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 const NONE: u32 = u32::MAX;
-const INVALID: i32 = -1;
+pub(crate) const INVALID: i32 = -1;
 const LIMIT: i32 = -2;
 const UNREACHABLE: i32 = -3;
 const BOUND_ROUNDING_SLACK: f64 = 1e-5;
@@ -87,7 +88,7 @@ struct ReportV2 {
     length: usize,
 }
 
-fn status(call: impl FnOnce() -> Result<(), i32>) -> i32 {
+pub(crate) fn status(call: impl FnOnce() -> Result<(), i32>) -> i32 {
     catch_unwind(AssertUnwindSafe(call))
         .unwrap_or(Err(INVALID))
         .err()
@@ -208,430 +209,7 @@ unsafe extern "C" fn opennav_tiles_reweight_v1(
     })
 }
 
-// ============================================================================
-// 2. Persistent Rust BoundsGraph
-// ============================================================================
-
-/// Arc weights of the bound graph: the lower bounds as stored (`F64`), or each rounded down to the next `f32`
-/// (`F32`, a weaker but still valid lower bound; see `BoundsGraph::compact`).
-enum BoundWeights {
-    F64(Vec<f64>),
-    F32(Vec<f32>),
-}
-
-impl BoundWeights {
-    fn bytes(&self) -> usize {
-        match self {
-            BoundWeights::F64(v) => v.capacity() * 8,
-            BoundWeights::F32(v) => v.capacity() * 4,
-        }
-    }
-}
-
-/// The largest `f32` that is not above `w` (`w` finite, >= 0).
-#[inline]
-fn f32_floor(w: f64) -> f32 {
-    let f = w as f32; // round to nearest
-    if (f as f64) > w {
-        // f > w >= 0, so f > 0 and the next f32 down is one ulp below (bit pattern minus one)
-        f32::from_bits(f.to_bits() - 1)
-    } else {
-        f
-    }
-}
-
-pub struct BoundsGraph {
-    n_groups: usize,
-    sizes: Vec<[u32; 2]>,
-    ghost_base: Vec<usize>,
-    lookup: Vec<i32>,
-    indptr: Vec<i32>,
-    indices: Vec<i32>,
-    data: BoundWeights,
-    /// Optional landmark (ALT) table: per group `2 * lm_count` values in units of `1 / LM_SCALE` seconds,
-    /// `[d(L_0 -> g) .. d(L_k -> g), d(g -> L_0) .. d(g -> L_k)]` on the *forward* bound graph (crossing
-    /// direction), computed on weights rounded down to that grid and capped at `u32::MAX`. See `landmarks`.
-    lm_count: usize,
-    lm: Vec<u32>,
-}
-
-impl BoundsGraph {
-    fn from_slices(
-        n_groups: usize,
-        sizes: &[[u32; 2]],
-        lookup: &[i32],
-        indptr: &[i32],
-        indices: &[i32],
-        data: &[f64],
-    ) -> Result<Self, i32> {
-        if indptr.len() != n_groups + 1 || indices.len() != data.len() {
-            return Err(INVALID);
-        }
-        let mut ghost_base = Vec::with_capacity(sizes.len());
-        let mut total = 0usize;
-        for &[_, g] in sizes {
-            ghost_base.push(total);
-            total += g as usize;
-        }
-        if total != lookup.len() {
-            return Err(INVALID);
-        }
-        for &grp in lookup {
-            if grp < 0 || grp as usize >= n_groups {
-                return Err(INVALID);
-            }
-        }
-        for &idx in indices {
-            if idx < 0 || idx as usize >= n_groups {
-                return Err(INVALID);
-            }
-        }
-        if data.iter().any(|w| !(*w >= 0.0) || !w.is_finite()) {
-            return Err(INVALID); // the lazy settle relies on non-negative finite weights
-        }
-        Ok(Self {
-            n_groups,
-            sizes: sizes.to_vec(),
-            ghost_base,
-            lookup: lookup.to_vec(),
-            indptr: indptr.to_vec(),
-            indices: indices.to_vec(),
-            data: BoundWeights::F64(data.to_vec()),
-            lm_count: 0,
-            lm: Vec::new(),
-        })
-    }
-
-    /// Store the arc weights as `f32`, each rounded *down* (`f32_floor`): every weight stays a lower bound of
-    /// the one stored, so every settled distance stays a valid lower bound and the search stays exact. Half the
-    /// bytes of the weights. Kept as `f64` (returns false) if some weight's floor would fall below the landmark
-    /// grid's floor of it (`floor(w * LM_SCALE) / LM_SCALE`, which the landmark table was built on): the landmark
-    /// potential stays consistent only for weights at least that. That cannot happen below 2^20 s.
-    fn compact(&mut self) -> bool {
-        let BoundWeights::F64(data) = &self.data else {
-            return true;
-        };
-        let mut out = Vec::with_capacity(data.len());
-        for &w in data {
-            let f = f32_floor(w);
-            if (f as f64) < (w * LM_SCALE).floor() / LM_SCALE {
-                return false;
-            }
-            out.push(f);
-        }
-        self.data = BoundWeights::F32(out);
-        true
-    }
-
-    /// Heap bytes held by this graph (its arrays and the landmark table).
-    fn bytes(&self) -> usize {
-        self.sizes.capacity() * 8
-            + self.ghost_base.capacity() * std::mem::size_of::<usize>()
-            + self.lookup.capacity() * 4
-            + self.indptr.capacity() * 4
-            + self.indices.capacity() * 4
-            + self.data.bytes()
-            + self.lm.capacity() * 4
-    }
-
-    #[inline]
-    fn group_of(&self, tile: usize, ghost: usize) -> Option<usize> {
-        let base = *self.ghost_base.get(tile)?;
-        if ghost >= self.sizes[tile][1] as usize {
-            return None;
-        }
-        Some(self.lookup[base + ghost] as usize)
-    }
-}
-
-#[no_mangle]
-unsafe extern "C" fn opennav_tiles_bounds_graph_new_v1(
-    n_groups: usize,
-    sizes: *const [u32; 2],
-    n_tiles: usize,
-    lookup: *const i32,
-    n_ghosts: usize,
-    indptr: *const i32,
-    indices: *const i32,
-    data: *const f64,
-    nnz: usize,
-    out_handle: *mut *mut BoundsGraph,
-) -> i32 {
-    status(|| {
-        let sizes_s = if n_tiles == 0 { &[] } else { slice::from_raw_parts(sizes, n_tiles) };
-        let lookup_s = if n_ghosts == 0 { &[] } else { slice::from_raw_parts(lookup, n_ghosts) };
-        let indptr_s = slice::from_raw_parts(indptr, n_groups + 1);
-        let indices_s = if nnz == 0 { &[] } else { slice::from_raw_parts(indices, nnz) };
-        let data_s = if nnz == 0 { &[] } else { slice::from_raw_parts(data, nnz) };
-        let bg = BoundsGraph::from_slices(n_groups, sizes_s, lookup_s, indptr_s, indices_s, data_s)?;
-        *out_handle = Box::into_raw(Box::new(bg));
-        Ok(())
-    })
-}
-
-/// As `opennav_tiles_bounds_graph_new_v1`; `flags` bit 0 stores the weights as rounded-down `f32`
-/// (`BoundsGraph::compact`; queries only, never a landmark build). `*out_compact` says whether it did.
-#[no_mangle]
-unsafe extern "C" fn opennav_tiles_bounds_graph_new_v2(
-    n_groups: usize,
-    sizes: *const [u32; 2],
-    n_tiles: usize,
-    lookup: *const i32,
-    n_ghosts: usize,
-    indptr: *const i32,
-    indices: *const i32,
-    data: *const f64,
-    nnz: usize,
-    flags: u32,
-    out_compact: *mut u32,
-    out_handle: *mut *mut BoundsGraph,
-) -> i32 {
-    status(|| {
-        let sizes_s = if n_tiles == 0 { &[] } else { slice::from_raw_parts(sizes, n_tiles) };
-        let lookup_s = if n_ghosts == 0 { &[] } else { slice::from_raw_parts(lookup, n_ghosts) };
-        let indptr_s = slice::from_raw_parts(indptr, n_groups + 1);
-        let indices_s = if nnz == 0 { &[] } else { slice::from_raw_parts(indices, nnz) };
-        let data_s = if nnz == 0 { &[] } else { slice::from_raw_parts(data, nnz) };
-        let mut bg = BoundsGraph::from_slices(n_groups, sizes_s, lookup_s, indptr_s, indices_s, data_s)?;
-        let compact = flags & 1 != 0 && bg.compact();
-        if !out_compact.is_null() {
-            *out_compact = compact as u32;
-        }
-        *out_handle = Box::into_raw(Box::new(bg));
-        Ok(())
-    })
-}
-
-/// Heap bytes held by a bound graph (arrays, landmark table); 0 for a null handle.
-#[no_mangle]
-unsafe extern "C" fn opennav_tiles_bounds_graph_bytes_v1(handle: *const BoundsGraph) -> u64 {
-    handle.as_ref().map_or(0, |bg| bg.bytes() as u64)
-}
-
-#[no_mangle]
-unsafe extern "C" fn opennav_tiles_bounds_graph_free_v1(handle: *mut BoundsGraph) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Landmarks (ALT) for a goal-directed, still exact, bound solve.
-//
-// The query settles the reverse bound graph from the target. With a potential `pi(g)` that lower-bounds the
-// forward bound distance from the trip's origin groups to `g`, it can settle groups in A* order
-// (`dist + pi`) instead of Dijkstra order. Settled distances stay exact as long as `pi` is *consistent*
-// (`pi(u) <= w + pi(v)` for every reverse arc `u -> v` of weight `w`). The landmark potential
-// `max_l max(d(L_l, g) - max_o d(L_l, o), min_o d(o, L_l) - d(g, L_l))` is consistent by the triangle
-// inequality of the distances it is built from. To keep that exact in floating point, the distances are
-// computed in integers on weights rounded *down* to 1/LM_SCALE s (a lower-weight graph, so its triangle
-// inequality implies consistency for the real weights) and capped at u32::MAX (capping keeps it too).
-// ---------------------------------------------------------------------------------------------------------
-
-/// Landmark distances are integers in units of 1/LM_SCALE seconds (a power of two: exact in f64).
-const LM_SCALE: f64 = 16.0;
-const LM_CAP: u64 = u32::MAX as u64;
-
-/// Dijkstra in integers on a CSR graph; `dist` gets `u64::MAX` where unreachable.
-fn int_dijkstra(indptr: &[usize], indices: &[u32], weights: &[u64], source: usize, dist: &mut Vec<u64>) {
-    use std::cmp::Reverse;
-    let n = indptr.len() - 1;
-    dist.clear();
-    dist.resize(n, u64::MAX);
-    let mut heap = BinaryHeap::new();
-    dist[source] = 0;
-    heap.push(Reverse((0u64, source as u32)));
-    while let Some(Reverse((d, u))) = heap.pop() {
-        let u = u as usize;
-        if d > dist[u] {
-            continue;
-        }
-        for a in indptr[u]..indptr[u + 1] {
-            let v = indices[a] as usize;
-            let nd = d.saturating_add(weights[a]);
-            if nd < dist[v] {
-                dist[v] = nd;
-                heap.push(Reverse((nd, v as u32)));
-            }
-        }
-    }
-}
-
-impl BoundsGraph {
-    /// Choose up to `count` landmarks (farthest-first, deterministic) and return `(ids, table)` with the table
-    /// laid out as in `lm` (stride `2 * ids.len()`).
-    fn build_landmarks(&self, count: usize) -> (Vec<u32>, Vec<u32>) {
-        let n = self.n_groups;
-        if n == 0 || count == 0 {
-            return (Vec::new(), Vec::new());
-        }
-        // The stored CSR is the reverse graph: an arc u -> v of weight w is a crossing from v into u.
-        let rev_ptr: Vec<usize> = self.indptr.iter().map(|&x| x as usize).collect();
-        let rev_idx: Vec<u32> = self.indices.iter().map(|&x| x as u32).collect();
-        let BoundWeights::F64(data) = &self.data else {
-            return (Vec::new(), Vec::new()); // landmarks are built on the stored weights only (never compact)
-        };
-        let rev_w: Vec<u64> = data.iter().map(|&w| (w * LM_SCALE).floor() as u64).collect();
-        let mut fwd_ptr = vec![0usize; n + 1];
-        for &v in &rev_idx {
-            fwd_ptr[v as usize + 1] += 1;
-        }
-        for i in 0..n {
-            fwd_ptr[i + 1] += fwd_ptr[i];
-        }
-        let mut fill = fwd_ptr.clone();
-        let mut fwd_idx = vec![0u32; rev_idx.len()];
-        let mut fwd_w = vec![0u64; rev_idx.len()];
-        for u in 0..n {
-            for a in rev_ptr[u]..rev_ptr[u + 1] {
-                let v = rev_idx[a] as usize;
-                fwd_idx[fill[v]] = u as u32;
-                fwd_w[fill[v]] = rev_w[a];
-                fill[v] += 1;
-            }
-        }
-        let (mut from, mut to) = (Vec::new(), Vec::new());
-        // d(L -> g): forward graph from L; d(g -> L): reverse graph from L.
-        let solve = |l: usize, from: &mut Vec<u64>, to: &mut Vec<u64>| {
-            int_dijkstra(&fwd_ptr, &fwd_idx, &fwd_w, l, from);
-            int_dijkstra(&rev_ptr, &rev_idx, &rev_w, l, to);
-        };
-        // First landmark: the group farthest (there and back) from group 0 among those it connects to both ways.
-        solve(0, &mut from, &mut to);
-        let mut first = 0usize;
-        let mut far = 0u64;
-        for g in 0..n {
-            if from[g] != u64::MAX && to[g] != u64::MAX && from[g] + to[g] > far {
-                far = from[g] + to[g];
-                first = g;
-            }
-        }
-        let mut ids: Vec<u32> = Vec::new();
-        let mut cols: Vec<(Vec<u64>, Vec<u64>)> = Vec::new();
-        // Candidates: groups strongly connected with the first landmark; `mind` is the smallest round trip to a
-        // chosen landmark, and the next landmark maximises it (ties: smallest id).
-        let mut mind = vec![u64::MAX; n];
-        let mut connected = vec![false; n];
-        let mut next = Some(first);
-        while let Some(l) = next {
-            solve(l, &mut from, &mut to);
-            if ids.is_empty() {
-                for g in 0..n {
-                    connected[g] = from[g] != u64::MAX && to[g] != u64::MAX;
-                }
-            }
-            for g in 0..n {
-                if connected[g] {
-                    mind[g] = mind[g].min(from[g] + to[g]);
-                }
-            }
-            ids.push(l as u32);
-            cols.push((from.clone(), to.clone()));
-            next = None;
-            if ids.len() < count {
-                let mut best = 0u64;
-                for g in 0..n {
-                    if connected[g] && mind[g] > best {
-                        best = mind[g];
-                        next = Some(g);
-                    }
-                }
-            }
-        }
-        let k = ids.len();
-        let mut table = vec![0u32; n * 2 * k];
-        for (i, (from, to)) in cols.iter().enumerate() {
-            for g in 0..n {
-                table[g * 2 * k + i] = from[g].min(LM_CAP) as u32;
-                table[g * 2 * k + k + i] = to[g].min(LM_CAP) as u32;
-            }
-        }
-        (ids, table)
-    }
-}
-
-/// Build up to `count` landmarks of a bound graph. `out_ids` holds `count` values and `out_table`
-/// `n_groups * 2 * count`; the first `*out_count` ids and `n_groups * 2 * *out_count` table values are written.
-#[no_mangle]
-unsafe extern "C" fn opennav_tiles_bounds_landmarks_build_v1(
-    handle: *const BoundsGraph,
-    count: usize,
-    out_ids: *mut u32,
-    out_table: *mut u32,
-    out_count: *mut usize,
-) -> i32 {
-    status(|| {
-        let bg = handle.as_ref().ok_or(INVALID)?;
-        let (ids, table) = bg.build_landmarks(count);
-        if ids.len() > count {
-            return Err(INVALID);
-        }
-        if !ids.is_empty() {
-            slice::from_raw_parts_mut(out_ids, ids.len()).copy_from_slice(&ids);
-            slice::from_raw_parts_mut(out_table, table.len()).copy_from_slice(&table);
-        }
-        *out_count = ids.len();
-        Ok(())
-    })
-}
-
-/// Attach a landmark table (`n_groups * 2 * count` values, as built above) to a bound graph. Call before any
-/// query uses the graph.
-#[no_mangle]
-unsafe extern "C" fn opennav_tiles_bounds_graph_set_landmarks_v1(
-    handle: *mut BoundsGraph,
-    count: usize,
-    table: *const u32,
-    len: usize,
-) -> i32 {
-    status(|| {
-        let bg = handle.as_mut().ok_or(INVALID)?;
-        if len != bg.n_groups * 2 * count || (len > 0 && table.is_null()) {
-            return Err(INVALID);
-        }
-        bg.lm = if len == 0 { Vec::new() } else { slice::from_raw_parts(table, len).to_vec() };
-        bg.lm_count = if len == 0 { 0 } else { count };
-        Ok(())
-    })
-}
-
-/// `a - b`, rounded down far enough that it never exceeds the exact difference of the real numbers that `a` and
-/// `b` (each a rounded sum such as `dist + pot`) approximate. Exact when `b == 0`.
-#[inline]
-fn sub_down(a: f64, b: f64) -> f64 {
-    if b == 0.0 {
-        a
-    } else {
-        (a - b) - 4.0 * f64::EPSILON * (a.abs() + b.abs())
-    }
-}
-
-/// Landmark potential of group `g`, cached in `pot` (NaN = not computed yet). `a[l]` is the largest
-/// `d(L_l -> o)` and `b[l]` the smallest `d(o -> L_l)` over the origin groups `o`.
-#[inline]
-fn landmark_potential(
-    pot: &mut [f64],
-    touched: &mut Vec<u32>,
-    lm: &[u32],
-    k: usize,
-    a: &[i64],
-    b: &[i64],
-    g: usize,
-) -> f64 {
-    let p = pot[g];
-    if !p.is_nan() {
-        return p;
-    }
-    touched.push(g as u32);
-    let row = &lm[g * 2 * k..(g + 1) * 2 * k];
-    let mut best = 0i64;
-    for l in 0..k {
-        best = best.max(row[l] as i64 - a[l]).max(b[l] - row[k + l] as i64);
-    }
-    let p = best as f64 / LM_SCALE;
-    pot[g] = p;
-    p
-}
+// The lower-bound graph (`BoundsGraph`, landmarks) lives in `bounds.rs`.
 
 // ============================================================================
 // 3. Exact traffic-invariant affine transit-core builder
@@ -2057,6 +1635,10 @@ pub struct QueryV2 {
     pot_touched: Vec<u32>,
     lm_a: Vec<i64>,
     lm_b: Vec<i64>,
+    /// Traffic weights of the bound graph for this query (`opennav_tiles_v2_set_traffic_v1`): `(l1, l2)` of its
+    /// traffic point, and whether they are used (`l1 + l2 > 0` and the graph has deltas).
+    lam: (f64, f64),
+    lam_on: bool,
     /// Profile counters, see `opennav_tiles_v2_stats_v1`.
     stats: [u64; STATS],
     tile_heap: BinaryHeap<Item>, // (tile minimum, tile), lazily deleted
@@ -2116,6 +1698,8 @@ impl QueryV2 {
             pot_touched: Vec::new(),
             lm_a: Vec::new(),
             lm_b: Vec::new(),
+            lam: (0.0, 0.0),
+            lam_on: false,
             stats: [0; STATS],
             tile_heap: BinaryHeap::new(),
             bounds,
@@ -2160,6 +1744,8 @@ impl QueryV2 {
         self.origin_done = false;
         self.lm_a.clear();
         self.lm_b.clear();
+        self.lam = (0.0, 0.0);
+        self.lam_on = false;
         self.stats = [0; STATS];
         self.offset = targets.iter().map(|e| e.seconds).fold(0.0, f64::max) + 1.0;
         self.limit = limit;
@@ -2475,20 +2061,48 @@ impl QueryV2 {
         // `v` is never improved: no `done` test is needed here.
         let indices = &bg.indices[lo..hi];
         match &bg.data {
-            BoundWeights::F64(data) => self.relax(bg, cost, indices, &data[lo..hi]),
-            BoundWeights::F32(data) => self.relax(bg, cost, indices, &data[lo..hi]),
+            BoundWeights::F64(data) => self.relax(bg, u, cost, indices, &data[lo..hi]),
+            BoundWeights::F32(data) => self.relax(bg, u, cost, indices, &data[lo..hi]),
         }
         Some((u, cost))
     }
 
-    /// Relax the reverse arcs of a settled group at distance `cost` (one loop per weight type).
+    /// Relax the reverse arcs of a settled group `u` at distance `cost` (one loop per weight type), with the
+    /// traffic deltas of this query's traffic point when it has them (`TrafficDeltas`).
     #[inline(always)]
-    unsafe fn relax<W: Copy + Into<f64>>(&mut self, bg: &BoundsGraph, cost: f64, indices: &[i32], data: &[W]) {
+    unsafe fn relax<W: Copy + Into<f64>>(&mut self, bg: &BoundsGraph, u: usize, cost: f64, indices: &[i32], data: &[W]) {
+        match (&bg.traffic, self.lam_on) {
+            (Some(tr), true) => {
+                let (l1, l2) = self.lam;
+                let mut j = tr.row(u);
+                self.relax_with(bg, cost, indices, data, |v, w| {
+                    if tr.flagged(v) {
+                        let d = tr.delta(j, l1, l2);
+                        j += 1;
+                        w + d
+                    } else {
+                        w
+                    }
+                })
+            }
+            _ => self.relax_with(bg, cost, indices, data, |_, w| w),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn relax_with<W: Copy + Into<f64>, F: FnMut(usize, f64) -> f64>(
+        &mut self,
+        bg: &BoundsGraph,
+        cost: f64,
+        indices: &[i32],
+        data: &[W],
+        mut weight: F,
+    ) {
         if self.lm_on {
             let (k, lm) = (bg.lm_count, &bg.lm[..]);
             for (&v, &w) in indices.iter().zip(data) {
                 let v = v as usize;
-                let nd = cost + w.into();
+                let nd = cost + weight(v, w.into());
                 let slot = self.group_dist.get_unchecked_mut(v);
                 if nd < *slot {
                     if *slot == f64::INFINITY {
@@ -2502,7 +2116,7 @@ impl QueryV2 {
         } else {
             for (&v, &w) in indices.iter().zip(data) {
                 let v = v as usize;
-                let nd = cost + w.into();
+                let nd = cost + weight(v, w.into());
                 // SAFETY: every index was checked against n_groups (= group_dist.len()) in `from_slices`
                 let slot = self.group_dist.get_unchecked_mut(v);
                 if nd < *slot {
@@ -3439,6 +3053,30 @@ unsafe extern "C" fn opennav_tiles_v2_add_goal_v1(handle: *mut QueryV2, page: *c
     status(|| (&mut *handle).add_goal_tile(&*page))
 }
 
+/// Use the bound graph's traffic deltas for this query's traffic point `(alpha, beta)` (`peak_scalars`:
+/// `am + pm`, `am - pm`; ignored when `has_traffic` is 0). Call after begin/reset and before
+/// `opennav_tiles_v2_solve_bounds_v1`; without this call (or without deltas) the bound graph keeps the
+/// free-flow weights, which bound every minute. Only the bound changes, never a cost: routes stay exact.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_set_traffic_v1(handle: *mut QueryV2, alpha: f64, beta: f64, has_traffic: i32) -> i32 {
+    status(|| {
+        let q = handle.as_mut().ok_or(INVALID)?;
+        if q.bounds_solved || q.stats[0] != 0 {
+            return Err(INVALID);
+        }
+        q.lam = (0.0, 0.0);
+        q.lam_on = false;
+        if has_traffic != 0 {
+            if let Some(tr) = q.bounds.and_then(|bg| (&*bg).traffic.as_ref()) {
+                let (l1, l2) = tr.lambda(alpha, beta);
+                q.lam = (l1, l2);
+                q.lam_on = l1 > 0.0 || l2 > 0.0;
+            }
+        }
+        Ok(())
+    })
+}
+
 #[no_mangle]
 unsafe extern "C" fn opennav_tiles_v2_solve_bounds_v1(handle: *mut QueryV2) -> i32 {
     status(|| (&mut *handle).solve_bounds())
@@ -4006,6 +3644,7 @@ unsafe extern "C" fn opennav_tiles_unpack_core_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bounds::f32_floor;
 
     #[test]
     fn transit_core_contracts_chain_and_prunes_dead_end() {

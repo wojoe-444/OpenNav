@@ -295,6 +295,11 @@ python -m benchmarks.procmon --out us-prepare.json --watch D:\opennav\us-pages -
 python -m benchmarks.procmon --out us-compact.json --watch D:\opennav\us-pages-v2 --min-free-gb 15 -- `
   python -m benchmarks.multistate compact D:\opennav\us-pkg D:\opennav\us-pages D:\opennav\us-pages-v2 --landmarks 8 `
   --workers 14
+# 2c. tighter bounds on the v2 sidecar, in place (section 16: highway groups + traffic deltas, from the transit
+#     cores; ~185-210 MB per copy and ~2-5 min with 14 workers, both *estimated*)
+python -m benchmarks.procmon --out us-bounds.json --watch D:\opennav\us-pages-v2 --min-free-gb 15 -- `
+  python -m benchmarks.multistate bounds D:\opennav\us-pkg D:\opennav\us-pages-v2 --bounds-cell 0.02 `
+  --major-cell 0.001 --workers 14 --max-tiles 100000 --max-ghosts 10000000 --max-groups 2000000 --max-arcs 100000000
 # 3. trips, G7a/G8 on one process, then the 2-worker batch under the meter (all on the v2 sidecar)
 python -m benchmarks.multistate trips D:\opennav\us-pkg us-trips.csv --n 100000 --pool 400000 --seed 52
 python -m benchmarks.multistate native D:\opennav\us-pkg D:\opennav\us-pages-v2 us-trips.csv us-g7a.json --limit 5000
@@ -1136,3 +1141,143 @@ should take a few minutes instead of the ~40 min estimated for one process (ms2 
   order instead of being flagged, which can move existing measured outputs.
 - "`stream.py:542` already computes exact parquet-order `eord`": yes. The monolithic index is simply the batch's
   edge offset plus the edge's rank in its batch (edges are appended in `build_graph` order).
+
+## 16. Tighter exact bounds: highway groups and traffic deltas, from the transit cores (review 2 WP-B)
+
+Review round 2 (Priority 1, WP-B) said the bound graph is too loose. National long trips sweep 1,290 tiles on
+average and use 89 % of the CPU; 206 of 100,000 trips hit the 5,000,000-state limit, all rush-hour trips. Two causes:
+the national sidecar uses 0.05-degree cells, and bounds are free-flow only. This section adds two tightenings and a
+faster `prepare_bounds`. The design and the proof are in [native/tiles.md](../native/tiles.md) ("Tighter bounds").
+Every bound is still a lower bound, routes are still optimal, and **every measured route is bit-identical**. The
+default `max_states` stays 5,000,000.
+
+**What changed**
+- `prepare_bounds` (`benchmarks.multistate bounds`) builds the bound graph from the transit cores
+  (`opennav/tiles/bounds_prep.py`). It works on v1 and v2 sidecars, and falls back to the page for a tile without a
+  core (none on ms2).
+- `--major-cell 0.001`: motorway and trunk ghosts get groups of their own on a 0.001-degree grid, by class.
+- Traffic deltas (default on; `--no-traffic` turns them off). Tiles with an affine core store `F(V1) - F(0)` and
+  `F(V2) - F(0)` at the weekday AM and PM peaks. A query adds `l1 d1 + l2 d2` for its minute. The format change is
+  additive: a router from before this change reads the new `bounds.bin` as a free-flow bound. Checked: 50 long
+  trips on the old code with the new sidecar gave identical routes.
+- The bound graph code moved out of `transit.rs` into `native/src/bounds.rs`, unchanged apart from the traffic part.
+
+**Setup.** ms2 package and its v2 sidecar, `benchmarks.multistate native`, one process, 200 MB cache, 5M states.
+Base: origin code and DLL on `ms2-pages-v2` (0.02 degrees, page-built, free-flow). New: this branch on a copy of it
+with `bounds --bounds-cell 0.02 --major-cell 0.001`. Trip sets:
+- G7a: 2,400 trips.
+- Long PM: 600 long trips, mean 502 km great circle, from `trips --mix 0,0,1 --seed 77`, with departures moved to
+  weekday 16:30-18:30.
+- Stress: 40 coast-to-coast and island trips (WP-A).
+
+**Contention.** The host is a Windows laptop with 8 cores, shared with other agents' benchmarks. Total CPU load was
+99-100 % at the start of every A/B run, so absolute times are contended. Base and new runs were interleaved
+(base, new, base, new). Windows reports per-trip CPU in 15.6 ms steps, so p95 and p99 move in those steps.
+
+**Interleaved A/B** (two runs each; tiles, sweeps and states are the same in both runs):
+
+| Trips | Bounds | Tiles mean/p99/max | Sweeps mean/p99 | States mean/p99/max | CPU ms mean (run 1, 2) | p95 / p99 ms |
+|---|---|---|---|---|---|---|
+| G7a 2,400 | base | 46 / 310 / 501 | 153 / 1,373 | 33,314 / 188,014 / 260,388 | 38.6, 37.3 | 94 / 125-141 |
+| | new | 35 / 209 / 365 | 79 / 697 | 25,870 / 117,105 / 208,853 | **34.8, 34.3** (−9 %) | 62 / 94 |
+| Long PM 600 | base | 122 / 400 / 588 | 472 / 1,993 | 75,851 / 249,012 / 332,047 | 65.4, 62.9 | 125 / 172 |
+| | new | 84 / 238 / 363 | 206 / 963 | 50,700 / 132,234 / 150,034 | **50.7, 52.7** (−19 %) | 94 / 110-125 |
+| Stress 40 | base | 248 / 537 / 560 | 826 / 2,032 | 144,446 / 310,310 / 317,078 | 118.0, 112.9 | 191-205 / 234-260 |
+| | new | 147 / 234 / 236 | 263 / 786 | 75,897 / 126,666 / 127,292 | **78.5, 80.5** (−31 %) | 126-141 / 169-175 |
+
+- **Output.** Identical in every pair: status, path, cost, distance and duration of every trip. Output SHAs:
+  G7a `8f6b3280…`, long PM `8f27b0c8…`, stress `966d05ea…`. No limit errors before or after (2,395 of 2,400 G7a
+  trips route; the other 5 fail the same way in both).
+- **Bound graph.** 69,075 → 76,343 groups and 2,208,500 → 2,539,292 arcs. 186,025 of the arcs (7.3 %) carry deltas,
+  in 370 of 1,667 tiles (the traffic anchors). `bounds.bin` grows from 28.4 to 34.0 MB and `landmarks.bin` from
+  4.42 to 4.89 MB. The loaded graph (`bound_memory_bytes`, landmarks included) grows from **23.7 to 28.7 MB**.
+- 0.01 + major + traffic on G7a (one run, at the end of the A/B): 33.5 ms, states 21,997 / 76,259 / 96,598,
+  48.6 MB, identical output.
+
+**Which tightening does what** (long PM, 600 trips, one run each, not interleaved; load 85-99 %; every run
+gave the identical output SHA `8f27b0c8…`):
+
+| Bounds | Loaded MB | Tiles mean/p99/max | Sweeps mean | States mean/p99/max | CPU ms mean/p95/p99 |
+|---|---:|---|---:|---|---|
+| 0.05, free flow (the national setting today) | 8.6 | 302 / 992 / 1,171 | 1,868 | 177,235 / 592,628 / 680,753 | 107.9 / 235 / 344 |
+| 0.05 + major + traffic | 11.8 | 245 / 799 / 1,021 | 1,451 | 145,317 / 470,291 / 593,868 | 96.3 / 219 / 312 |
+| 0.03 + major + traffic | 19.5 | 128 / 418 / 575 | 531 | 78,389 / 244,610 / 334,641 | 66.7 / 125 / 172 |
+| 0.025 + major + traffic | 23.4 | 108 / 353 / 530 | 377 | 65,782 / 196,557 / 284,564 | 60.9 / 109 / 141 |
+| 0.02, free flow (ms2 today) | 23.7 | 122 / 400 / 588 | 472 | 75,851 / 249,012 / 332,047 | 64.9 / 125 / 172 |
+| 0.02 + traffic | 25.2 | 108 / 339 / 539 | 371 | 66,702 / 198,498 / 298,138 | 60.1 / 125 / 156 |
+| 0.02 + major | 26.9 | 100 / 321 / 470 | 313 | 62,055 / 181,054 / 236,117 | 55.0 / 109 / 141 |
+| **0.02 + major + traffic** | **28.7** | **84 / 238 / 363** | **206** | **50,700 / 132,234 / 150,034** | **52.4 / 94 / 125** |
+| 0.01, free flow | 41.6 | 92 / 273 / 463 | 257 | 58,559 / 167,723 / 233,015 | 56.8 / 109 / 141 |
+| 0.01 + major + traffic | 48.6 | 66 / 152 / 284 | 86 | 38,978 / 78,690 / 97,067 | 48.2 / 78 / 109 |
+| 0.005, free flow | 64.1 | 84 / 251 / 335 | 201 | 54,313 / 152,308 / 190,518 | 59.7 / 110 / 141 |
+| near-exact free flow (one group per exit profile) | 205.3 | 81 / 247 / 326 | 176 | 52,487 / 149,438 / 183,673 | 88.4 / 188 / 250 |
+
+- Highway groups and traffic deltas work together. At 0.02, traffic alone cuts states by 12 % and highway groups
+  alone by 18 %; both together cut them by 33 %. With both, 0.02 beats a near-exact free-flow bound that is
+  7x larger. The free-flow bound was the limit, not the cell size.
+- One fixed bound for the whole PM window (its weakest minute, valid only for PM trips) gave 52.2k states on
+  0.02 + major. The per-minute deltas do better (50.7k), because they price the trip's own minute.
+- **Tried and dropped.**
+  - Grouping ghosts by their exit-time profile: near-singleton groups, 205 MB, and slower (row above).
+  - Splitting cells by the ghost's direction (4 ways): 52.5 MB and *more* states (66k against 62k).
+- **Landmarks.** On 0.02 + major + traffic, 4, 8 and 12 landmarks settled 11,750, 10,027 and 9,580 groups per trip.
+  CPU was 50.2, 52.4 and 54.0 ms, within noise. States differed by under 0.04 %, through the exit bound that
+  landmarks loosen (tiles.md). The table costs 2.4, 4.9 and 7.3 MB. 12 landmarks did not help, so the count stays
+  8 and the seeding is unchanged.
+- **`prepare_bounds` time.** 16-37 s on ms2 with 4 workers, depending on the cells (0.02 + major + traffic: 19.9 s).
+  It reads 68 MB of core chunks and the package tiles' ghost columns, and no pages. For comparison, section 15
+  measured 116 s for the page-based rebuild on v2 (93 s on v1), with the same workers on the same host but at a
+  different time. The output is byte-identical for 1 and 2 workers, and for a v1 sidecar and its v2 conversion
+  (tested).
+
+**Ties.** No change to tie-breaking was needed. Equal-cost routes are still resolved by the first found label
+(strict `<`), and tile order depends on the bound, so a tighter bound could in principle pick the other of two
+exactly equal routes. That did not happen in any measured run: 15 bound variants on 600 long trips, two G7a and two
+stress pairs, and 0.01 on G7a. The parity tests (`test_native_tiles`, `test_native_wp1`, `test_native_wpa`,
+`test_native_compact`, and the new `test_native_bounds` against the oracle) pass.
+
+**Where the review was wrong or imprecise**
+- "`f` is concave on R²": only where the weights are affine, which is the traffic hull of a tile with a core. The
+  `[0.8, 4]` factor clamp and the `1e-6` weight floor make `f` non-concave elsewhere. So `V1` and `V2` must be hull
+  points (they are real peak minutes), and tiles without a core get no deltas.
+- "Enclose all traffic points in the triangle": not quite. With the shipped parameters, 961 of the 2,880 weekday
+  and weekend minutes lie outside the triangle `0, AM peak, PM peak`. They miss only by about 1e-10: off-peak
+  minutes sit on the line through 0 and the AM peak, and the AM vertex is a hair below that line. A barycentric
+  weight would still be negative, and other parameters could move points further out. So those points need a
+  second argument: monotonicity along the cone `alpha >= dir_weight |beta|`. That holds for a core if every arc has
+  `|cb| <= dir_weight ca`, which preparation checks per tile.
+- "Removing 1-3 h of PM-peak slack": overstated. Traffic touches only urban motorway and trunk edges near
+  anchors (factor up to about 1.8 outbound at PM peak). On its own it cuts states by 12 % at 0.02.
+- "Highway groups for `cls <= PRIMARY`, adaptive cells of ~30-35 groups per tile": motorway and trunk only was
+  measured (−18 % states at 0.02). Adaptive per-tile cells were not built. A uniform finer cell already shows
+  the trade-off in the table, and memory is the binding constraint.
+- "12 landmarks from a central seed": 12 settled 4.5 % fewer groups but was not faster (above).
+- "3-4x fewer tiles, states, −45-60 % CPU": against 0.05 free flow on ms2 long PM, 0.02 + major + traffic gives 3.6x
+  fewer tiles, 3.5x fewer states and −51 % CPU (one contended run each). The memory cost is 3.3x (8.6 → 28.7 MB).
+  Against the 0.02 bounds ms2 already had, the gain is −31 % tiles, −33 % states and −19 % CPU (interleaved).
+- "Deltas ~6-15 MB nationally": about right. On ms2 they cost 1.5 MB, plus 1 byte per group and 4 bytes per row.
+- "Zero parity risk": correct as measured (above), with the residual equal-cost tie caveat.
+
+**National (*estimate*, not measured: this host has no national package).**
+- **Size.** Scaled by the ratio of 0.05-degree group counts (national 228,559 against ms2 31,152, 7.3x):
+  - 0.02 + major + traffic: about 560k groups, 18.5M arcs, **~185-210 MB loaded** and a ~250 MB `bounds.bin`.
+  - 0.03 + major + traffic: ~140 MB loaded.
+  - 0.05 free flow (today): ~63 MB loaded.
+- **Cache budget.** The bound graph is charged to the router's page budget (`--cache-bytes`), and is skipped if
+  `bounds.bin` is larger than the budget. So `--cache-bytes` must grow by the bound size: about 400 MB for one
+  shared cache in thread mode, which holds the graph once. Process mode holds two copies (~420 MB). If that does
+  not fit 1 GB, use 0.03 + major + traffic, which on ms2 still has 2.3x fewer states than 0.05 free flow.
+- **Command.** Section 9, step 2c. It rewrites `bounds.bin`, `landmarks.bin` and the index of `us-pages-v2` in
+  place (it unlinks first, so hard links to v1 files are safe), with no router open. Time: about 2-5 min with
+  14 workers.
+- **Effect.** On ms2, long PM trips went from 0.05 free flow to 0.02 + major + traffic with −72 % tiles, −71 %
+  states, −78 % maximum states and −51 % CPU. National long trips are about 3x longer (1,659 km mean), so the coarse
+  bound costs them at least as much. If their CPU falls by 40-55 % and they stay 89 % of the total, the national
+  mean CPU per trip falls by about **35-50 %**. The 206 limit trips routed under 20M states. A 3.5-4.5x cut in the
+  tail (ms2: p99 −4.5x, max −4.5x) would bring most or all of them under 5M. Both figures need the national run to
+  confirm.
+
+**Not done.** Directed giant-SCC flags in `components.bin` (optional in the brief). The weak components already
+reject `island_in` and `island_out` trips before search (section 12). A directed flag would only add an early exit
+for one-way traps. It is exact only if computed on the search graph's directed links, and was not needed for any
+measured gain here.
