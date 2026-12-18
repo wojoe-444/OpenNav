@@ -17,7 +17,7 @@ import numpy as np
 from ..engine.native import library_path
 from ..engine.search import traversed_fractions
 from .keys import NONE32, NoRouteError, SearchLimitError, SnapError, TileIntegrityError
-from .native_pages import QueryPages, _CorePage
+from .native_pages import _CHUNK_API, QueryPages, _CorePage, _declare_chunks
 from .router import EdgeList, EdgeRef, TileRoute, TileRouter, TileSnap
 
 
@@ -174,6 +174,8 @@ def _library(path):
             ct.c_size_t, ct.c_void_p, ct.c_size_t,
         ]
         library.opennav_tiles_unpack_core_v1.restype = ct.c_int32
+    if all(hasattr(library, name) for name in _CHUNK_API):
+        _declare_chunks(library)
     return library
 
 
@@ -268,6 +270,7 @@ class _QueryCache:
                     self.lru.queries.remove(self)
                 self.pages.clear()
                 self.resident = 0
+                self.lru.publish()
 
     def extra_bytes(self):
         """This query's own bytes: its weighted pages, plus decoded pages it holds that the cache does not."""
@@ -366,6 +369,7 @@ class _QueryCache:
                     self.resident -= evicted.weights_nbytes
                 elif prepared.total_resident == before:
                     break
+            self.lru.publish()
 
     def page(self, owner):
         router = self.router
@@ -401,6 +405,7 @@ class _QueryCache:
                     if self._retained_prepared() + min_needed <= router.page_budget:
                         self.pages[owner] = entry
                         self.resident += entry.weights_nbytes
+                        self.lru.publish()
                         self.record_peak()
             return entry
         with router.cache.acquire(owner) as tile:
@@ -455,6 +460,11 @@ class _Workspace:
 _SCRATCH_BASIS = 'nbytes (native search-state capacities held now, per workspace; unpack and sweep buffers)'
 
 
+def _owns_snap(snap_pages):
+    """True unless `snap_pages` uses another reader's LRU (`NativeSnapPages(share=...)`)."""
+    return getattr(snap_pages, 'owner', snap_pages) is snap_pages
+
+
 def _return_budget(cache, nbytes):
     """A thread router on a shared page cache went away: its own LRUs' share returns to the cache budget."""
     with cache.lock:
@@ -478,8 +488,9 @@ class NativeTileRouter(TileRouter):
         """`share`: another `NativeTileRouter` on the same package and sidecar (see `thread_router`); this one then
         uses its bound graph, landmarks and weak components (read-only, never copied) instead of loading its
         own, and `cache_bytes` covers only this router's own caches. `shared_cache` (with `share`): also use
-        `share`'s page cache and its budget (WP2.2); this router's own snap LRU (and raw tile cache, if any)
-        is then taken out of that budget, so all of them together stay within `share`'s `cache_bytes`."""
+        `share`'s page cache and its budget (WP2.2), and `share`'s snap LRU when both read snap.bin v2 (review
+        2 WP-C); this router's own LRUs (a v1 snap LRU, the raw tile cache, if any) are then taken out of that
+        budget, so all of them together stay within `share`'s `cache_bytes`."""
         if shared_cache and (share is None or share.prepared is None):
             raise ValueError('shared_cache needs share, a router with prepared pages')
         raw_bytes = min(int(cache_bytes) // 4, max(tile['bytes'] for tile in store.tiles) * 3)
@@ -506,7 +517,8 @@ class NativeTileRouter(TileRouter):
         self.shares_cache = bool(shared_cache)
         if self.prepared and self.snap_mode == 'oracle':  # WP3: snap blocks (v2: native, GIL released)
             from .snap_pages import open_snap_pages
-            self.snap_pages = open_snap_pages(self, pages, raw_bytes)
+            self.snap_pages = open_snap_pages(self, pages, raw_bytes,
+                                              share=share.snap_pages if shared_cache else None)
             if self.snap_pages is not None and not shared_cache:
                 # the raw tile cache is unused; the snap LRU is capped (8 MB)
                 self.cache.max_bytes = 0
@@ -515,7 +527,8 @@ class NativeTileRouter(TileRouter):
                 self.cache.max_bytes = 0
         if shared_cache:
             # one budget: this router's own LRUs (snap blocks, raw tiles) come out of the shared page budget
-            self._own_bytes = self.cache.max_bytes + (self.snap_pages.budget if self.snap_pages else 0)
+            sp = self.snap_pages
+            self._own_bytes = self.cache.max_bytes + (sp.budget if sp is not None and _owns_snap(sp) else 0)
             with self.prepared.cache.lock:
                 if self.prepared.cache.budget - self._own_bytes < 0:
                     raise ValueError('the shared page budget has no room for another thread router')
@@ -535,6 +548,7 @@ class NativeTileRouter(TileRouter):
         self._unpack_buf = np.empty(1024, dtype=np.uint32)
         self._swept_buf = np.empty(4096, dtype=np.uint32)
         self._run_buffers = self._new_run_buffers(1024)
+        self._tile_buf = np.empty(1024, dtype=np.uint32)
         self.last_sweeps = self.last_expansions = 0
         self.unreachable_pruned = 0  # trips refused by the weak component test, before any search
         self._workspaces = threading.local()
@@ -543,7 +557,8 @@ class NativeTileRouter(TileRouter):
         self.last_scratch_bytes = self.peak_scratch_bytes = 0
         if self.ledger is not None:
             self.ledger.gauge('scratch', (id(self), 'unpack_buf'), lambda: (
-                self._unpack_buf.nbytes + self._swept_buf.nbytes + sum(b.nbytes for b in self._run_buffers[0])),
+                self._unpack_buf.nbytes + self._swept_buf.nbytes + self._tile_buf.nbytes
+                + sum(b.nbytes for b in self._run_buffers[0])),
                 basis=_SCRATCH_BASIS)
 
     @property
@@ -563,8 +578,11 @@ class NativeTileRouter(TileRouter):
 
     def _register_native_ledger(self):
         led, key, prepared = self.ledger, id(self), self.prepared
-        led.gauge('snap_index', (key, 'pages'), lambda: self.snap_pages.resident if self.snap_pages else 0)
         sp = self.snap_pages
+        if sp is not None and not _owns_snap(sp):
+            sp = None  # a shared snap LRU and its fixed part are counted once, on the owner's lines
+        else:
+            led.gauge('snap_index', (key, 'pages'), lambda: self.snap_pages.resident if self.snap_pages else 0)
         if sp is not None and getattr(sp, 'native', False):
             # the v2 reader's fixed part, one per router: Rust's block directory (48 B a tile) and extents (32 B a
             # tile), plus the Python side's extents copy and answer buffers (its LRU is the 'pages' gauge)
@@ -592,9 +610,44 @@ class NativeTileRouter(TileRouter):
             del entry
         return len(touched)
 
+    def _run_store(self, handle, report, cache, alpha, beta, touched):
+        """`_run_v2` with the native chunk store: the kernel sweeps, reading and admitting missing search cores
+        itself, until the search ends or reaches a tile without a core (stepped here from its full page)."""
+        prepared, lib = self.prepared, self.library
+        store, ctx = prepared.chunks.handle, prepared._ctx
+        ctx_addr, report_addr = ct.addressof(ctx), ct.addressof(report)
+        swept, count = self._swept_buf, ct.c_size_t()
+        core_size = prepared.core_size
+
+        def run():
+            ctx.own_weighted = cache.resident
+            status = lib.opennav_tiles_v2_run_store_v1(handle, store, ctx_addr, alpha, beta, swept.ctypes.data,
+                                                      len(swept), ct.byref(count), report_addr)
+            n = count.value
+            if n:
+                touched.update(swept[:n].tolist())
+                self.last_sweeps += n
+            return status
+
+        while report.next != NONE32:
+            status = prepared.call_chunks(run, cache.admit)
+            cache.record_peak()
+            _check(status, self.max_states)
+            owner = report.next
+            if owner == NONE32 or core_size[owner]:
+                continue  # done, or `swept` was full
+            touched.add(owner)
+            entry = cache.page(owner)
+            _check(lib.opennav_tiles_v2_step_full_v1(handle, ct.byref(entry.page), ct.byref(report)), self.max_states)
+            del entry
+            self.last_sweeps += 1
+        return len(touched)
+
     def _run_v2(self, handle, report, cache, alpha, beta, touched):
         prepared = self.prepared
         lib = self.library
+        if prepared.chunks is not None:
+            return self._run_store(handle, report, cache, alpha, beta, touched)
         table = prepared.core_table if hasattr(lib, 'opennav_tiles_v2_run_cores_v1') else None
         swept, count = self._swept_buf, ct.c_size_t()
         while report.next != NONE32:
@@ -725,6 +778,8 @@ class NativeTileRouter(TileRouter):
             return self.path_guard(self._search(src, dst, cache))
         finally:
             cache.close()
+            if self.prepared is not None:
+                self.prepared.flush_io()
             if self.ledger is not None:  # query-local weighted pages are dropped with `cache`
                 self.ledger.set('pages', id(self), 0)
                 if self.prepared is not None:
@@ -820,6 +875,8 @@ class NativeTileRouter(TileRouter):
         tiles, kinds = steps[:, 0], steps[:, 3]
         cuts = np.flatnonzero((tiles[1:] != tiles[:-1]) | (kinds[1:] != kinds[:-1])) + 1
         bounds = [0, *cuts.tolist(), n]
+        if self.prepared.chunks is not None:
+            return self._unpack_v2_store(steps, bounds, start, end, cache, alpha, beta, has_traffic)
         compact_runs = compact_out = None
         if self.prepared.compact:
             # compact sidecar: all core runs of the path expanded in one native call, from only the unpack
@@ -921,6 +978,69 @@ class NativeTileRouter(TileRouter):
         arr_len = np.concatenate(len_chunks) * fractions
         arr_time = np.concatenate(time_chunks) * fractions
         arr_turn = np.concatenate(turn_chunks)
+        return refs, float(arr_len.sum()), float((arr_time + arr_turn).sum())
+
+    def _unpack_v2_store(self, steps, bounds, start, end, cache, alpha, beta, has_traffic):
+        """`_unpack_v2` with the native chunk store: every core step of the path expanded in one call (cores and
+        unpack blocks read and checked there); full steps (endpoint tiles, tiles without a core) as before. The
+        per-edge values and their order are the same, so the sums are bit-identical."""
+        kinds = steps[:, 3]
+        out = ends = None
+        if (kinds != 0).any():
+            prepared, lib = self.prepared, self.library
+            store, ctx = prepared.chunks.handle, prepared._ctx
+            flat = np.ascontiguousarray(steps, dtype=np.uint32)
+            ends = np.empty(len(steps), dtype=np.uint32)
+            while True:
+                (buffers, pointers), tile_buf = self._run_buffers, self._tile_buf
+                capacity = len(buffers[0])
+                n = prepared.call_chunks(lambda: lib.opennav_chunks_unpack_v1(
+                    store, ct.addressof(ctx), flat.ctypes.data, len(steps), alpha, beta, int(bool(has_traffic)),
+                    tile_buf.ctypes.data, *pointers, ends.ctypes.data, capacity), cache.admit)
+                if n == -4:
+                    self._run_buffers = self._new_run_buffers(4 * capacity)
+                    self._tile_buf = np.empty(4 * capacity, dtype=np.uint32)
+                    continue
+                if n < 0:
+                    raise TileIntegrityError(f'invalid transit unpack data (status {n})')
+                break
+            cache.record_peak()
+            out = (tile_buf[:n].astype(np.int64),) + tuple(column[:n].copy() for column in buffers)
+        chunks = ([], [], [], [], [], [])  # tile, local, key, length, time, turn
+        pending = None  # output range of consecutive core runs (contiguous: the outputs are in path order)
+        for a, b in zip(bounds[:-1], bounds[1:]):
+            if kinds[a] != 0:
+                lo, hi = int(ends[a - 1]) if a else 0, int(ends[b - 1])
+                pending = (pending[0] if pending else lo, hi)
+                continue
+            if pending:
+                for column, values in zip(chunks, out):
+                    column.append(values[pending[0]:pending[1]])
+                pending = None
+            owner = int(steps[a, 0])
+            locs = steps[a:b, 1].astype(np.int64)
+            entry = cache.page(owner)
+            cols = entry.c
+            chunks[0].append(np.full(b - a, owner, dtype=np.int64))
+            chunks[1].append(locs)
+            chunks[2].append(cols['edge_key'][locs])
+            chunks[3].append(cols['length_m'][locs].astype(np.float64))
+            chunks[4].append(cols['edge_time'][locs].astype(np.float64))
+            turns = np.empty(b - a, dtype=np.float64)
+            prev = steps[a - 1:b - 1, 2].tolist() if a else [NONE32, *steps[a:b - 1, 2].tolist()]
+            for j, (slot, local) in enumerate(zip(prev, locs.tolist())):
+                turns[j] = 0.0 if a + j == 0 else entry.real_turn_one(slot, local)
+            chunks[5].append(turns)
+        if pending:
+            for column, values in zip(chunks, out):
+                column.append(values[pending[0]:pending[1]])
+        refs = EdgeList(*(np.concatenate([c.astype(t, copy=False) for c in column])
+                          for column, t in ((chunks[0], np.int64), (chunks[1], np.int64), (chunks[2], np.uint64))))
+        count = len(refs)
+        fractions = traversed_fractions(count, start, end)
+        arr_len = np.concatenate(chunks[3]) * fractions
+        arr_time = np.concatenate(chunks[4]) * fractions
+        arr_turn = np.concatenate(chunks[5])
         return refs, float(arr_len.sum()), float((arr_time + arr_turn).sum())
 
     def _unpack_run(self, native, locs, alpha, beta, has_traffic):

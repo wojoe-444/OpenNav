@@ -10,7 +10,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 pub(crate) const INVALID: i32 = -1;
 const LIMIT: i32 = -2;
 const UNREACHABLE: i32 = -3;
@@ -21,7 +21,7 @@ const BOUND_ROUNDING_SLACK: f64 = 1e-5;
 const STATS: usize = 9;
 
 const STEP_FULL: u32 = 0;
-const STEP_CORE: u32 = 1;
+pub(crate) const STEP_CORE: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,18 +69,76 @@ struct CorePage {
     slots_at_head: *const u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StepV2 {
-    tile: u32,
-    local: u32,
-    slot: u32,
-    kind: u32,
+/// A search core's columns as slices, whatever width they are stored in (`QueryV2::sweep_cols`).
+pub(crate) struct CoreCols<'a, O, I> {
+    pub tile: u32,
+    pub orig_edges: u32,
+    pub core_edges: u32,
+    pub ghosts: u32,
+    pub offsets: &'a [O],
+    pub outgoing: &'a [I],
+    pub c0: &'a [f64],
+    /// Empty for a core without traffic (the weight is `c0`).
+    pub ca: &'a [f64],
+    pub cb: &'a [f64],
+    pub heads: &'a [I],
+    pub slots: &'a [I],
+}
+
+/// An arc offset stored as i64 (v1/v2 cores) or u32 (compact v3 cores).
+pub(crate) trait CoreOffset: Copy {
+    fn get(self) -> usize;
+}
+
+impl CoreOffset for i64 {
+    #[inline(always)]
+    fn get(self) -> usize {
+        self as usize
+    }
+}
+
+impl CoreOffset for u32 {
+    #[inline(always)]
+    fn get(self) -> usize {
+        self as usize
+    }
+}
+
+/// A node, tile or slot id stored as u32, or as u16 with 0xFFFF for NONE (`compact.narrow_u32`).
+pub(crate) trait CoreIndex: Copy {
+    fn get(self) -> u32;
+}
+
+impl CoreIndex for u32 {
+    #[inline(always)]
+    fn get(self) -> u32 {
+        self
+    }
+}
+
+impl CoreIndex for u16 {
+    #[inline(always)]
+    fn get(self) -> u32 {
+        if self == u16::MAX {
+            NONE
+        } else {
+            self as u32
+        }
+    }
 }
 
 #[repr(C)]
-struct ReportV2 {
-    next: u32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StepV2 {
+    pub(crate) tile: u32,
+    pub(crate) local: u32,
+    slot: u32,
+    pub(crate) kind: u32,
+}
+
+#[repr(C)]
+pub(crate) struct ReportV2 {
+    pub(crate) next: u32,
     states: u32,
     expansions: u64,
     cost: f64,
@@ -1664,6 +1722,11 @@ fn shrink<T>(v: &mut Vec<T>, keep: usize) {
 }
 
 impl QueryV2 {
+    /// Tiles of the package this query was made for.
+    pub(crate) fn n_tiles(&self) -> usize {
+        self.work.len()
+    }
+
     fn create(
         tiles: u32,
         limit: u32,
@@ -2663,13 +2726,49 @@ impl QueryV2 {
     }
 
     unsafe fn sweep_core(&mut self, page: &CorePage, alpha: f64, beta: f64) -> Result<(), i32> {
+        let arcs = page.core_arcs as usize;
+        let core_edges = page.core_edges as usize;
+        let total_slots = core_edges + page.ghosts as usize;
+        // A core without affine columns (a tile without traffic) has ca == cb == 0, so its weight is c0 itself:
+        // `c0 + alpha * 0 + beta * 0` is exactly `c0` (adding a signed zero to a positive value).
+        let affine = arcs > 0 && !page.ca.is_null() && !page.cb.is_null();
+        let cols = CoreCols {
+            tile: page.tile,
+            orig_edges: page.orig_edges,
+            core_edges: page.core_edges,
+            ghosts: page.ghosts,
+            offsets: slice::from_raw_parts(page.offsets, total_slots + 1),
+            outgoing: if arcs == 0 { &[] } else { slice::from_raw_parts(page.outgoing, arcs) },
+            c0: if arcs == 0 { &[] } else { slice::from_raw_parts(page.c0, arcs) },
+            ca: if affine { slice::from_raw_parts(page.ca, arcs) } else { &[] },
+            cb: if affine { slice::from_raw_parts(page.cb, arcs) } else { &[] },
+            heads: if core_edges == 0 { &[] } else { slice::from_raw_parts(page.heads, core_edges) },
+            slots: if core_edges == 0 { &[] } else { slice::from_raw_parts(page.slots_at_head, core_edges) },
+        };
+        self.sweep_cols(&cols, alpha, beta)
+    }
+
+    /// Sweep one tile's search core (`sweep_core`), from columns of any stored width: i64 or u32 offsets,
+    /// u32 or u16 node and slot ids (the compact core format, `chunks.rs`). The values, and so every label and
+    /// the pop order, are the same whatever the width.
+    pub(crate) fn sweep_cols<O: CoreOffset, I: CoreIndex>(
+        &mut self,
+        page: &CoreCols<O, I>,
+        alpha: f64,
+        beta: f64,
+    ) -> Result<(), i32> {
         self.stats[2] += 1;
         let tile = page.tile as usize;
         let orig_edges = page.orig_edges as usize;
         let core_edges = page.core_edges as usize;
         let ghosts = page.ghosts as usize;
         let total_slots = core_edges + ghosts;
-        let arcs = page.core_arcs as usize;
+        let arcs = page.outgoing.len();
+        if page.offsets.len() != total_slots + 1 || page.c0.len() != arcs || page.heads.len() != core_edges
+            || page.slots.len() != core_edges
+        {
+            return Err(INVALID);
+        }
 
         let work = self.work.get_mut(tile).ok_or(INVALID)?;
         let mut ids = std::mem::take(&mut work.ids);
@@ -2679,16 +2778,14 @@ impl QueryV2 {
             return Err(INVALID);
         }
 
-        let offsets = slice::from_raw_parts(page.offsets, total_slots + 1);
-        let outgoing = if arcs == 0 { &[] } else { slice::from_raw_parts(page.outgoing, arcs) };
-        let c0 = if arcs == 0 { &[] } else { slice::from_raw_parts(page.c0, arcs) };
-        // A core without affine columns (a tile without traffic) has ca == cb == 0, so its weight is c0 itself:
-        // `c0 + alpha * 0 + beta * 0` is exactly `c0` (adding a signed zero to a positive value).
-        let affine = arcs > 0 && !page.ca.is_null() && !page.cb.is_null();
-        let ca = if affine { slice::from_raw_parts(page.ca, arcs) } else { &[] };
-        let cb = if affine { slice::from_raw_parts(page.cb, arcs) } else { &[] };
-        let heads = if core_edges == 0 { &[] } else { slice::from_raw_parts(page.heads, core_edges) };
-        let slots = if core_edges == 0 { &[] } else { slice::from_raw_parts(page.slots_at_head, core_edges) };
+        let offsets = page.offsets;
+        let outgoing = page.outgoing;
+        let c0 = page.c0;
+        let affine = arcs > 0 && page.ca.len() == arcs && page.cb.len() == arcs;
+        let ca = page.ca;
+        let cb = page.cb;
+        let heads = page.heads;
+        let slots = page.slots;
 
         // Minimum remaining lower bound across the exits of this core page. It prunes only once a route is
         // known, so it is computed at that point (the first time `best` is finite during this sweep).
@@ -2697,9 +2794,9 @@ impl QueryV2 {
         let tile_id = page.tile;
         let exit_bound = |q: &mut Self| -> f64 {
             let mut exits = (0..core_edges)
-                .filter(|&c| heads[c] != tile_id && slots[c] != NONE)
-                .map(|c| (heads[c], slots[c]));
-            q.exit_bound(&mut exits)
+                .filter(|&c| heads[c].get() != tile_id && slots[c].get() != NONE)
+                .map(|c| (heads[c].get(), slots[c].get()));
+            unsafe { q.exit_bound(&mut exits) }
         };
 
         while let Some(item) = self.work[tile].queue.pop() {
@@ -2729,18 +2826,18 @@ impl QueryV2 {
             if core_slot >= total_slots {
                 return Err(INVALID);
             }
-            let s = offsets[core_slot] as usize;
-            let e = offsets[core_slot + 1] as usize;
+            let s = offsets[core_slot].get();
+            let e = offsets[core_slot + 1].get();
             for a in s..e {
-                let v = outgoing[a] as usize;
+                let v = outgoing[a].get() as usize;
                 let w = if affine { c0[a] + alpha * ca[a] + beta * cb[a] } else { c0[a] };
                 let ncost = item.cost + w;
                 let id = ids[v];
                 if ncost >= self.best || (id != NONE && ncost >= self.labels[id as usize].cost) {
                     continue;
                 }
-                let head = heads[v];
-                let head_slot = slots[v];
+                let head = heads[v].get();
+                let head_slot = slots[v].get();
                 let step = StepV2 {
                     tile: page.tile,
                     local: a as u32,
@@ -2764,7 +2861,7 @@ impl QueryV2 {
                 };
                 if head != page.tile {
                     if head_slot != NONE {
-                        self.arrive_at_ghost(head, head_slot, ncost, LabelParent::Label(new_node))?;
+                        unsafe { self.arrive_at_ghost(head, head_slot, ncost, LabelParent::Label(new_node))? };
                     }
                 } else {
                     if !have_min_rem && self.best.is_finite() {
@@ -2916,7 +3013,7 @@ impl QueryV2 {
         }
     }
 
-    fn report(&mut self, report: &mut ReportV2) -> Result<(), i32> {
+    pub(crate) fn report(&mut self, report: &mut ReportV2) -> Result<(), i32> {
         report.states = self.states;
         report.expansions = self.expansions;
         if let Some(tile) = self.next() {
@@ -3386,21 +3483,21 @@ unsafe extern "C" fn opennav_tiles_unpack_run_v1(
 
 const UNPACK_BLOCK_MAGIC: &[u8; 4] = b"ONUB";
 
-struct UnpackBlock<'a> {
-    n_roots: usize,
-    first_root: u32,
-    traffic: bool,
-    t_key: &'a [u64],
-    t_length: &'a [f64],
-    t_free: &'a [f64],
-    t_u: &'a [f64],
-    t_krad: &'a [f64],
-    eta: &'a [f64],
-    root_off: &'a [u32],
-    t_local16: &'a [u16],
-    t_local32: &'a [u32],
-    leaf_te: &'a [u16],
-    leaf_eta: &'a [u16],
+pub(crate) struct UnpackBlock<'a> {
+    pub(crate) n_roots: usize,
+    pub(crate) first_root: u32,
+    pub(crate) traffic: bool,
+    pub(crate) t_key: &'a [u64],
+    pub(crate) t_length: &'a [f64],
+    pub(crate) t_free: &'a [f64],
+    pub(crate) t_u: &'a [f64],
+    pub(crate) t_krad: &'a [f64],
+    pub(crate) eta: &'a [f64],
+    pub(crate) root_off: &'a [u32],
+    pub(crate) t_local16: &'a [u16],
+    pub(crate) t_local32: &'a [u32],
+    pub(crate) leaf_te: &'a [u16],
+    pub(crate) leaf_eta: &'a [u16],
 }
 
 #[inline]
@@ -3409,7 +3506,7 @@ fn align8(x: usize) -> usize {
 }
 
 /// Parse and check a block (header, sizes, alignment and every index), or INVALID.
-unsafe fn parse_unpack_block<'a>(ptr: *const u8, len: usize, tile: u32) -> Result<UnpackBlock<'a>, i32> {
+pub(crate) unsafe fn parse_unpack_block<'a>(ptr: *const u8, len: usize, tile: u32) -> Result<UnpackBlock<'a>, i32> {
     if ptr.is_null() || len < 32 || (ptr as usize) % 8 != 0 {
         return Err(INVALID);
     }

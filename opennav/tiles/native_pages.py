@@ -19,6 +19,7 @@ import numpy as np
 
 from ..engine.profile import CostModel, Params, _vec
 from .manifest import manifest_hash
+from . import fileio
 from .fileio import BoundedReader
 from .format import decode_tile, encode_tile, layout_columns, tile_layout
 from .keys import NONE32, TileError, TileIntegrityError, TileMismatchError, sha256_bytes
@@ -811,9 +812,9 @@ def _identity(store, params):
 
 
 def _identity_matches(index, store, params):
-    """A v1 or a compact (v2) sidecar of this package and parameters."""
+    """A v1 or a compact (v2, v3) sidecar of this package and parameters."""
     wanted = _identity(store, params)
-    return (index.get('format') in (compact.FORMAT_V1, compact.FORMAT_V2)
+    return (index.get('format') in (compact.FORMAT_V1, compact.FORMAT_V2, compact.FORMAT_V3)
             and all(index[key] == value for key, value in wanted.items() if key != 'format'))
 
 
@@ -867,6 +868,72 @@ def validity_mismatch(stored, wanted):
             and len(stored['tile_sha256']) == len(wanted['tile_sha256']):
         stale = [i for i, (a, b) in enumerate(zip(stored['tile_sha256'], wanted['tile_sha256'])) if a != b]
     return fields, stale
+
+
+class EntryTable:
+    """A sidecar index list of `[offset, size, sha256 hex]` entries, held as arrays (48 bytes an entry instead of
+    ~260 for the parsed JSON lists; review 2 WP-C). Reads back as the list did: `table[i]` is
+    `(offset, size, hex digest)`; `len`, iteration and negative indices work."""
+
+    __slots__ = ('offset', 'size', 'sha')
+
+    def __init__(self, entries):
+        n = len(entries)
+        self.offset = np.empty(n, dtype=np.uint64)
+        self.size = np.empty(n, dtype=np.uint64)
+        self.sha = np.empty((n, 32), dtype=np.uint8)
+        for i, (offset, size, digest) in enumerate(entries):
+            self.offset[i], self.size[i] = offset, size
+            self.sha[i] = np.frombuffer(bytes.fromhex(digest), dtype=np.uint8)
+
+    def __len__(self):
+        return len(self.offset)
+
+    def __getitem__(self, i):
+        return int(self.offset[i]), int(self.size[i]), self.sha[i].tobytes().hex()
+
+    def __iter__(self):
+        for i in range(len(self.offset)):
+            yield self[i]
+
+    @property
+    def ledger_nbytes(self):
+        return self.offset.nbytes + self.size.nbytes + self.sha.nbytes
+
+
+class TransitTable:
+    """A compact sidecar's transit index (`[[core offset, size, sha256 hex], [first block byte, block bytes]]` or
+    None per tile) as arrays; reads back as the list did (`table[t]`)."""
+
+    __slots__ = ('core', 'first', 'total', 'present')
+
+    def __init__(self, entries):
+        n = len(entries)
+        self.present = np.array([pair is not None for pair in entries], dtype=bool)
+        self.core = EntryTable([pair[0] if pair is not None else (0, 0, '00' * 32) for pair in entries])
+        self.first = np.zeros(n, dtype=np.uint64)
+        self.total = np.zeros(n, dtype=np.uint64)
+        for t, pair in enumerate(entries):
+            if pair is not None:
+                if len(pair[1]) != 2:
+                    raise TypeError('not a compact transit entry')
+                self.first[t], self.total[t] = pair[1]
+
+    def __len__(self):
+        return len(self.present)
+
+    def __getitem__(self, t):
+        if not self.present[t]:
+            return None
+        return self.core[t], (int(self.first[t]), int(self.total[t]))
+
+    def __iter__(self):
+        for t in range(len(self.present)):
+            yield self[t]
+
+    @property
+    def ledger_nbytes(self):
+        return self.core.ledger_nbytes + self.first.nbytes + self.total.nbytes + self.present.nbytes
 
 
 def _columns(stream, owner, pages):
@@ -1198,6 +1265,124 @@ def _digests(index):
         ('manifest_hash', index.get('manifest_hash')),)
 
 
+class _ChunkCtx(ct.Structure):
+    """One `QueryPages`' counters and in/out fields for the native chunk store (`native/src/chunks.rs`,
+    `ChunkCtx`)."""
+    _fields_ = [(name, ct.c_uint64) for name in (
+        'hits', 'reads', 'bytes', 'evictions', 'detail_hits', 'detail_reads', 'detail_bytes', 'duplicates',
+        'drops', 'transient', 'own_weighted')] + [
+        ('force', ct.c_uint32), ('need_kind', ct.c_uint32), ('need_bytes', ct.c_uint64), ('need_tile', ct.c_uint32),
+        ('err', ct.c_uint32), ('err_kind', ct.c_uint32), ('err_tile', ct.c_uint32), ('err_block', ct.c_uint32),
+        ('_pad', ct.c_uint32)]
+
+
+#: Statuses of the chunk store's calls (besides the kernel's).
+CHUNK_ERROR = -5
+NEED_ROOM = -8
+_CHUNK_API = ('opennav_chunks_open_v1', 'opennav_chunks_free_v1', 'opennav_chunks_set_budget_v1',
+              'opennav_chunks_publish_v1', 'opennav_chunks_tick_v1', 'opennav_chunks_evict_v1', 'opennav_chunks_trim_v1',
+              'opennav_chunks_state_v1', 'opennav_tiles_v2_run_store_v1', 'opennav_chunks_unpack_v1',
+              'opennav_chunks_details_v1')
+#: `opennav_chunks_state_v1`, in order.
+CHUNK_STATE = ('resident', 'entries', 'oldest', 'budget', 'duplicates', 'cores', 'unpack_blocks', 'detail_blocks',
+               'evictions', 'index_bytes')
+
+
+def native_chunks_enabled(library):
+    """Whether compact sidecars use the native chunk store (`OPENNAV_NATIVE_CHUNKS`, default on, when the
+    library has it). Off: the Python readers (v2 cores only; v3 cores need the store)."""
+    if os.environ.get('OPENNAV_NATIVE_CHUNKS', '1').strip() in ('0', 'off', 'no', 'false'):
+        return False
+    return library is not None and all(hasattr(library, name) for name in _CHUNK_API)
+
+
+def _declare_chunks(lib):
+    if getattr(lib, '_chunks_declared', False):
+        return
+    u64, p, i32, sz = ct.c_uint64, ct.c_void_p, ct.c_int32, ct.c_size_t
+    sigs = {
+        'opennav_chunks_open_v1': ([p, sz, p, sz, sz, p, p, p, p, p, ct.c_uint32, u64, ct.c_uint32, i32,
+                                    ct.POINTER(ct.c_void_p)], i32),
+        'opennav_chunks_free_v1': ([p], None),
+        'opennav_chunks_set_budget_v1': ([p, u64], None),
+        'opennav_chunks_publish_v1': ([p, u64, i32, u64], u64),
+        'opennav_chunks_tick_v1': ([p], u64),
+        'opennav_chunks_evict_v1': ([p, p, u64], u64),
+        'opennav_chunks_trim_v1': ([p, p, u64], u64),
+        'opennav_chunks_state_v1': ([p, p, sz], sz),
+        'opennav_tiles_v2_run_store_v1': ([p, p, p, ct.c_double, ct.c_double, p, sz, ct.POINTER(sz), p], i32),
+        'opennav_chunks_unpack_v1': ([p, p, p, sz, ct.c_double, ct.c_double, i32, p, p, p, p, p, p, p, sz],
+                                     ct.c_int64),
+        'opennav_chunks_details_v1': ([p, p, ct.c_uint32, u64, u64, p, p, sz, p, sz, p, p, sz, p], ct.c_int64),
+    }
+    for name, (args, res) in sigs.items():
+        fn = getattr(lib, name)
+        fn.argtypes, fn.restype = args, res
+    lib._chunks_declared = True
+
+
+class NativeChunks:
+    """The Rust chunk store of a compact sidecar (`native/src/chunks.rs`): search cores, unpack blocks and detail
+    blocks, read with `pread`, SHA-256 checked, parsed and kept in one byte-bounded LRU, thread-safe. One per
+    `PageCache` (so thread routers that share the cache share it); the cache's budget covers it."""
+
+    def __init__(self, library, directory, transit_entries, core_format, n_tiles, budget, policy):
+        _declare_chunks(library)
+        self.lib = library
+        self.directory = Path(directory)
+        n = n_tiles
+        core_off = np.zeros(n, dtype=np.uint64)
+        core_size = np.zeros(n, dtype=np.uint64)
+        core_sha = np.zeros((n, 32), dtype=np.uint8)
+        span_first = np.zeros(n, dtype=np.uint64)
+        span_total = np.zeros(n, dtype=np.uint64)
+        for t, pair in enumerate(transit_entries):
+            if pair is None:
+                continue
+            (offset, size, digest), (first, total) = pair
+            core_off[t], core_size[t], span_first[t], span_total[t] = offset, size, first, total
+            core_sha[t] = np.frombuffer(bytes.fromhex(digest), dtype=np.uint8)
+        self.core_size = core_size
+        transit = os.fsencode(self.directory / 'transit.bin')
+        details = os.fsencode(self.directory / 'details.bin')
+        handle = ct.c_void_p()
+        from .fileio import drop_enabled
+        rc = library.opennav_chunks_open_v1(transit, len(transit), details, len(details), n, core_off.ctypes.data,
+                                            core_size.ctypes.data, core_sha.ctypes.data, span_first.ctypes.data,
+                                            span_total.ctypes.data, int(core_format), int(budget),
+                                            1 if policy == 'lru' else 0, int(drop_enabled()), ct.byref(handle))
+        if rc != 0 or not handle.value:
+            raise TileIntegrityError(f'cannot open the native chunk store (status {rc})')
+        self.handle = handle
+        self._fin = weakref.finalize(self, library.opennav_chunks_free_v1, handle)
+
+    def state(self):
+        out = (ct.c_uint64 * len(CHUNK_STATE))()
+        self.lib.opennav_chunks_state_v1(self.handle, out, len(out))
+        return dict(zip(CHUNK_STATE, out))
+
+    @property
+    def resident(self):
+        out = ct.c_uint64()
+        self.lib.opennav_chunks_state_v1(self.handle, ct.byref(out), 1)
+        return out.value
+
+    def oldest(self):
+        out = (ct.c_uint64 * 3)()
+        self.lib.opennav_chunks_state_v1(self.handle, out, 3)
+        return out[2] if out[1] else None
+
+
+def chunk_error(ctx):
+    """The `TileIntegrityError` for a CHUNK_ERROR status, worded as the Python readers word it."""
+    tile, block = ctx.err_tile, ctx.err_block
+    what = {1: f'transit core {tile}', 2: f'transit unpack {tile}: block {block}',
+            3: f'native page {tile}: detail block {block}'}.get(ctx.err_kind, f'chunk of tile {tile}')
+    reason = {1: 'SHA-256 does not match the index' if ctx.err_kind == 1 else 'does not match',
+              2: 'cannot be read', 3: 'invalid chunk', 4: 'outside the tile span'}.get(ctx.err, 'invalid')
+    return TileIntegrityError(f'{what}: {reason}')
+
+
 #: Eviction orders of `PageCache` (`OPENNAV_PAGE_EVICTION`). 'pages-first' (the default, the order before WP2.2):
 #: every unpinned decoded page goes before any transit entry, so a hot origin page goes before a cold search core
 #: or unpack block (review round 1, WP1.4). 'lru': the least recently used entry of either kind goes first.
@@ -1207,6 +1392,8 @@ def _digests(index):
 #: Measured (docs/multistate-results.md sections 13 and 17): no order reads fewer bytes in every setting (lru and
 #: segmented: fewer under the OD schedule on the multi-state package, more on Atlanta G6), so the default is kept.
 EVICTION_POLICIES = ('pages-first', 'lru', 'segmented')
+#: the orders the native chunk store (`NativeChunks`) implements; 'segmented' uses the Python readers
+NATIVE_POLICIES = ('pages-first', 'lru')
 SEGMENTED_PROTECTED = 0.8
 
 
@@ -1236,12 +1423,14 @@ class PageCache:
 
     def __init__(self, budget, policy=None):
         self.lock = threading.RLock()
-        self.budget = int(budget)
+        self.native = None                  # `NativeChunks` (compact sidecars): transit pieces kept in Rust
+        self._budget = int(budget)
         self.policy = _eviction_policy(policy)
         self.decoded = OrderedDict()        # owner -> decoded page columns
-        self.transit_cache = OrderedDict()  # (kind, key) -> (size, value)
+        self.transit_cache = OrderedDict()  # (kind, key) -> (size, value); Python readers only
         self.resident = 0                   # bytes of `decoded`
-        self.transit_resident = 0           # bytes of `transit_cache`
+        self._transit_py = 0                # bytes of `transit_cache`
+        self._duplicates_py = 0
         self._clock = 0
         self._used = {}                     # lru/segmented: ('page', owner) or a transit key -> last use
         self._probation = OrderedDict()     # segmented: transit keys not used since admission, oldest first
@@ -1249,12 +1438,61 @@ class PageCache:
         self._protected_bytes = 0
         self.users = weakref.WeakSet()      # QueryPages on this cache (each with its own core table)
         self.queries = []                   # live `_QueryCache`s of every user
-        self.duplicate_reads = 0
         self.ledger_key = ('page_cache', id(self))
+
+    @property
+    def budget(self):
+        return self._budget
+
+    @budget.setter
+    def budget(self, value):
+        self._budget = int(value)
+        if self.native is not None:
+            self.native.lib.opennav_chunks_set_budget_v1(self.native.handle, max(0, self._budget))
+
+    @property
+    def transit_resident(self):
+        """Bytes of transit pieces: the Python LRU's, plus the native chunk store's."""
+        return self._transit_py + (self.native.resident if self.native is not None else 0)
+
+    @transit_resident.setter
+    def transit_resident(self, value):
+        self._transit_py = value - (self.native.resident if self.native is not None else 0)
+
+    @property
+    def duplicate_reads(self):
+        native = self.native.state()['duplicates'] if self.native is not None else 0
+        return self._duplicates_py + native
+
+    @duplicate_reads.setter
+    def duplicate_reads(self, value):
+        self._duplicates_py = value - (self.native.state()['duplicates'] if self.native is not None else 0)
 
     @property
     def total(self):
         return self.resident + self.transit_resident
+
+    def attach_native(self, native):
+        """Keep transit pieces in `native` (a `NativeChunks`) from now on, under this cache's budget."""
+        self.native = native
+        self.budget = self._budget
+        self.publish()
+
+    def publish(self):
+        """Tell the native store what of the budget Python holds now (caller holds `lock`): decoded pages, the
+        Python LRU and every live query's own bytes; and whether, by the eviction order, a decoded page would go
+        before its oldest entry (see `native/src/chunks.rs`)."""
+        native = self.native
+        if native is None:
+            return
+        pins, query_bytes = set(), 0
+        for query in self.queries:
+            pins.update(query.pages)
+            query_bytes += query.extra_bytes()
+        victim = next((o for o in self.decoded if o not in pins), None) if self.decoded else None
+        stamp = self._used.get(('page', victim), 0) if victim is not None and self.policy == 'lru' else 0
+        native.lib.opennav_chunks_publish_v1(native.handle, self.resident + self._transit_py + query_bytes,
+                                             int(victim is not None), stamp)
 
     @property
     def shared(self):
@@ -1262,8 +1500,11 @@ class PageCache:
 
     def _stamp(self, key):
         if self.policy != 'pages-first':
-            self._clock += 1
-            self._used[key] = self._clock
+            if self.native is not None:  # one clock with the native store's entries ('lru')
+                self._used[key] = self.native.lib.opennav_chunks_tick_v1(self.native.handle)
+            else:
+                self._clock += 1
+                self._used[key] = self._clock
 
     def touch_page(self, owner):
         """Mark decoded page `owner` used now (caller holds `lock`)."""
@@ -1304,6 +1545,7 @@ class PageCache:
         self.decoded[owner] = columns
         self.resident += size
         self.touch_page(owner)
+        self.publish()
 
     def put_transit(self, key, size, value, by):
         self.transit_cache[key] = (size, value)
@@ -1329,6 +1571,9 @@ class PageCache:
         """Evict until the cache holds at most `available` bytes. `by`: the `QueryPages` asking (its own core
         table is updated now; other users' as soon as they are outside native calls)."""
         available = max(0, available)
+        if self.native is not None:
+            self._trim_native(available, by, pinned)
+            return
         if self.total <= available:
             return
         pins = self.pinned(pinned) if self.decoded else ()
@@ -1372,9 +1617,45 @@ class PageCache:
             else:
                 break
 
+    def _trim_native(self, available, by, pinned):
+        """`trim` with the transit pieces in the native store: the same order (unpinned decoded pages first, or
+        whichever of the oldest page and the store's oldest entry was used longer ago under 'lru')."""
+        native, lib = self.native, self.native.lib
+        ctx = getattr(by, '_ctx', None)
+        ctx_ref = ct.addressof(ctx) if ctx is not None else None
+        held = native.resident
+        if self.resident + self._transit_py + held <= available:
+            return
+        pins = self.pinned(pinned) if self.decoded else ()
+        lru = self.policy == 'lru'
+        try:
+            while self.resident + self._transit_py + held > available:
+                victim = next((o for o in self.decoded if o not in pins), None) if self.decoded else None
+                if victim is not None and lru and held:
+                    freed = lib.opennav_chunks_evict_v1(native.handle, ctx_ref, self._used.get(('page', victim), 0))
+                    if freed:  # the store's oldest entry was used before the oldest unpinned page
+                        held -= freed
+                        continue
+                if victim is not None:
+                    self.decoded.pop(victim)
+                    self._used.pop(('page', victim), None)
+                    self.resident -= by.pages[victim][1]
+                    by.evictions += 1
+                elif held:
+                    target = max(0, available - self.resident - self._transit_py)
+                    held = lib.opennav_chunks_trim_v1(native.handle, ctx_ref, target)
+                    break
+                else:
+                    break
+        finally:
+            self.publish()
+
     def ledger_update(self, ledger):
         if ledger is not None:
             ledger.set('pages', self.ledger_key, self.total)
+            if self.native is not None:  # the chunk store's fixed index (core table, open files), counted once
+                ledger.set('index', (self.ledger_key, 'chunk_store'), self.native.state()['index_bytes'],
+                           basis='rust chunk store index bytes')
 
 
 # Read-only state a thread router takes from the router it was made from (`NativeTileRouter.thread_router`).
@@ -1384,7 +1665,29 @@ _SHARED_FIELDS = ('bound_bytes', 'bound_memory_bytes', 'bounds_f32', 'bounds_tra
                   'owners', 'lookup', 'sizes', 'reverse', '_bounds_data')
 
 
+def _counter(name, field):
+    """A `QueryPages` counter: what the Python readers counted plus the native chunk store's share (`_ctx`)."""
+    key = '_py_' + name
+
+    def get(self):
+        ctx = self.__dict__.get('_ctx')
+        return self.__dict__.get(key, 0) + (getattr(ctx, field) if ctx is not None else 0)
+
+    def put(self, value):
+        ctx = self.__dict__.get('_ctx')
+        self.__dict__[key] = value - (getattr(ctx, field) if ctx is not None else 0)
+    return property(get, put)
+
+
 class QueryPages:
+    transit_reads = _counter('transit_reads', 'reads')
+    transit_bytes_read = _counter('transit_bytes_read', 'bytes')
+    transit_hits = _counter('transit_hits', 'hits')
+    transit_evictions = _counter('transit_evictions', 'evictions')
+    detail_reads = _counter('detail_reads', 'detail_reads')
+    detail_hits = _counter('detail_hits', 'detail_hits')
+    bytes_read = _counter('bytes_read', 'detail_bytes')  # page bytes (Python) + detail block bytes
+
     def __init__(self, store, directory, params, budget, library=None, profile=None, share=None,
                  share_cache=False):
         """`share`: a `QueryPages` of the same sidecar (another thread's router): its bound graph, landmarks and
@@ -1407,14 +1710,28 @@ class QueryPages:
                                         'rebuild native pages for this package, profile and parameters')
             if not _identity_matches(index, store, params):
                 raise TileMismatchError('rebuild native pages for this package and profile')
-            self.compact = index['format'] == compact.FORMAT_V2
+            self.compact = index['format'] in (compact.FORMAT_V2, compact.FORMAT_V3)
+            self.core_format = 3 if index['format'] == compact.FORMAT_V3 else 2 if self.compact else 1
             if self.compact and not (library is not None and hasattr(library, 'opennav_tiles_unpack_blocks_v1')
                                      and hasattr(library, 'opennav_tiles_reweight_v1')):
                 raise TileMismatchError('a compact sidecar needs the native tile library with unpack blocks')
-            self.pages = index['pages']
+            # the native store implements the 'pages-first' and 'lru' orders; under 'segmented' (WP-E, opt-in) the
+            # Python readers keep the transit pieces (v2 cores only)
+            policy = share.cache.policy if share_cache else _eviction_policy()
+            use_chunks = self.compact and native_chunks_enabled(library) and policy in NATIVE_POLICIES
+            if self.core_format == 3 and not use_chunks:
+                raise TileMismatchError('a v3 sidecar needs the native tile library with the chunk store, '
+                                        f'OPENNAV_NATIVE_CHUNKS not 0 and an eviction order in {NATIVE_POLICIES}')
+            # the index lists as arrays (`EntryTable`); a thread router takes its owner's (see `_SHARED_FIELDS`)
+            shared = share is not None and share._index_digests == _digests(index)
+            self.pages = share.pages if shared else EntryTable(index['pages'])
             self.snap_entries = index.get('snap_blocks_v1')  # v1 (Python reader); v2 below (native)
-            self.snap_entries_v2 = index.get(SNAP_INDEX_KEY)
-            self.transit_entries = index.get('transit_core_v2' if self.compact else 'transit_core_v1')
+            snap2 = index.get(SNAP_INDEX_KEY)
+            self.snap_entries_v2 = (share.snap_entries_v2 if shared else
+                                    EntryTable(snap2) if snap2 is not None else None)
+            transit = index.get(compact.TRANSIT_KEYS[self.core_format])
+            self.transit_entries = (share.transit_entries if shared else
+                                    TransitTable(transit) if transit is not None and self.compact else transit)
             self.path = self.directory / 'pages.bin'
             if self.path.stat().st_size != sum(size for _, size, _ in self.pages):
                 raise TileIntegrityError('incorrect native page file size')
@@ -1438,16 +1755,31 @@ class QueryPages:
         self.budget = budget
         self.tiles = store.tiles
         self._cw_vec = np.ascontiguousarray(_vec(params.class_weight), dtype=np.float64)
-        # Counters are this object's (one thread's): reads it made, hits it had, evictions it caused.
+        # Counters are this object's (one thread's): reads it made, hits it had, evictions it caused. With the
+        # native chunk store, its share of them is in `_ctx` (see the counter properties below).
+        self._ctx = _ChunkCtx() if use_chunks else None
+        self._io_flushed = (0, 0, 0, 0, 0)
         self.reads = self.bytes_read = 0
         self.hits = self.evictions = 0
         self.cache = share.cache if share_cache else PageCache(budget)
         self.cache.users.add(self)
+        self.chunks = None
+        if use_chunks:
+            with self.cache.lock:
+                if self.cache.native is None:
+                    self.cache.attach_native(NativeChunks(library, self.directory, self.transit_entries,
+                                                          self.core_format, store.n_tiles, self.cache.budget,
+                                                          self.cache.policy))
+                elif self.cache.native.directory.resolve() != self.directory.resolve():
+                    raise TileMismatchError('a shared page cache must be of one sidecar')
+                self.chunks = self.cache.native
+            self.core_size = self.chunks.core_size
         # Pointer to each search core this object holds (null otherwise), so the kernel can sweep a run of
         # resident cores without a round trip per sweep. Only cached cores are entered; `_core_refs` holds them
         # alive while the table points at them, so another thread's eviction never frees a core under a native
         # call of this one (it is dropped from this table when this thread is outside native calls).
-        self.core_table = (ct.c_void_p * store.n_tiles)() if self.transit_entries is not None else None
+        self.core_table = ((ct.c_void_p * store.n_tiles)()
+                           if self.transit_entries is not None and not use_chunks else None)
         self._core_refs = {}
         self._core_dropped = []
         self._in_native = False
@@ -1623,9 +1955,65 @@ class QueryPages:
                 elif cache.total + size <= available:
                     cache.put_transit(key, size, value, self)
 
+    def flush_io(self):
+        """Add the native store's reads since the last flush to `fileio`'s process counters (logical reads, by
+        file), so the measurement sees them like `BoundedReader` reads."""
+        ctx = self._ctx
+        if ctx is None:
+            return
+        now = (ctx.reads, ctx.bytes, ctx.detail_reads, ctx.detail_bytes, ctx.drops)
+        before, self._io_flushed = self._io_flushed, now
+        delta = [a - b for a, b in zip(now, before)]
+        if any(delta):
+            fileio.count_reads('transit.bin', delta[0], delta[1])
+            fileio.count_reads('details.bin', delta[2], delta[3], drops=delta[4])
+
+    def call_chunks(self, call, admit):
+        """Run a chunk store call (`call()` returns its status); when the store asks Python to make room, make it
+        (`admit(bytes)`, under the cache lock) and repeat the call once with `force`. Returns the status."""
+        ctx = self._ctx
+        ctx.force = 0
+        while True:
+            status = call()
+            if status != NEED_ROOM:
+                ctx.force = 0
+                if status == CHUNK_ERROR:
+                    raise chunk_error(ctx)
+                return status
+            with self.cache.lock:
+                admit(int(ctx.need_bytes))
+            ctx.force = 1
+
+    def _details_native(self, owner, columns, blocks, admit):
+        edges = int(self.tiles[owner]['edges'])
+        offsets, shas = columns['detail_off'], columns['detail_sha']
+        de = compact.DETAIL_EDGES
+        n_blocks = -(-edges // de)
+        req = np.unique(np.asarray(blocks, dtype=np.int64))
+        if (offsets.dtype != np.uint64 or offsets.shape != (n_blocks + 1,) or shas.dtype != np.uint8
+                or shas.shape != (n_blocks, 32) or (len(req) and (req[0] < 0 or req[-1] >= n_blocks))):
+            raise TileIntegrityError(f'native page {owner}: invalid detail directory')
+        req = req.astype(np.uint32)
+        keys = np.empty(len(req) * de, dtype='<u8')
+        lengths = np.empty(len(req) * de, dtype='<f8')
+        at = np.empty(len(req), dtype=np.uint32)
+        offsets, shas = np.ascontiguousarray(offsets), np.ascontiguousarray(shas)
+        native, ctx = self.chunks, self._ctx
+        lib = native.lib
+        self.call_chunks(lambda: lib.opennav_chunks_details_v1(
+            native.handle, ct.addressof(ctx), owner, edges, de, offsets.ctypes.data, shas.ctypes.data, n_blocks,
+            req.ctypes.data, len(req), keys.ctypes.data, lengths.ctypes.data, len(keys), at.ctypes.data), admit)
+        out = {}
+        for b, start in zip(req.tolist(), at.tolist()):
+            n = min(edges, (b + 1) * de) - b * de
+            out[b] = keys[start:start + n], lengths[start:start + n]
+        return out
+
     def details(self, owner, columns, blocks, admit):
         """{block: (edge keys, lengths)} for detail blocks `blocks` of compact page `owner` (`columns`, already
         checked). `admit(size)` makes room and returns (available bytes, pinned pages)."""
+        if self.chunks is not None:
+            return self._details_native(owner, columns, blocks, admit)
         out, missing = {}, []
         lru = self.cache
         with lru.lock:

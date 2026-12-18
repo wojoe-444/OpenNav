@@ -19,6 +19,7 @@
 pub mod api;
 mod bounded;
 mod bounds;
+mod chunks;
 pub mod fixture;
 pub mod graph;
 pub mod hash;

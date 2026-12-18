@@ -16,7 +16,13 @@ one checked chunk; v2 keeps every value bit for bit and changes only how it is s
   reads only the blocks of the arcs it uses. The block directory (first root, offset, size, SHA-256 per
   block) is part of the core chunk, which is itself checked against the index.
 
-Every piece is checked by SHA-256 before use, so a v2 sidecar fails closed exactly like v1. See
+Format v3 (`FORMAT_V3`, review 2 WP-C) is v2 with the search cores in a binary layout (`encode_core_v3`):
+a 32-byte header instead of JSON, u32 arc offsets, u16 node/tile/slot ids where every value fits, and the
+unpack block directory as u32 offsets relative to the tile's blocks (so a core does not depend on where its
+blocks land in transit.bin). Pages, detail blocks and unpack blocks are v2's, byte for byte. v3 cores are read
+only by the native chunk store (`native/src/chunks.rs`); `upgrade_sidecar` makes a v3 sidecar from a v2 one.
+
+Every piece is checked by SHA-256 before use, so a compact sidecar fails closed exactly like v1. See
 native/tiles.md ("Compact sidecar").
 """
 from __future__ import annotations
@@ -37,6 +43,9 @@ from .keys import NONE32, TileIntegrityError, TileMismatchError, sha256_bytes
 
 FORMAT_V1 = 'native-car-pages-v1'
 FORMAT_V2 = 'native-car-pages-v2'
+FORMAT_V3 = 'native-car-pages-v3'
+#: index.json key of the transit entries, by core format (1: v1 chunks; 2: v2 JSON cores; 3: v3 binary cores)
+TRANSIT_KEYS = {1: 'transit_core_v1', 2: 'transit_core_v2', 3: 'transit_core_v3'}
 DETAIL_EDGES = 1024
 UNPACK_BLOCK_BYTES = 8192
 U16_NONE = 0xFFFF
@@ -365,6 +374,164 @@ def compact_transit(core_blob, unpack_blob, owner, base, library, block_bytes=UN
     header = {key: core_header[key] for key in ('tile_id', 'kind', 'orig_edges', 'core_edges', 'ghosts')}
     core = encode_tile(dict(header, core_format=2, static=static), out)
     return b''.join(parts), core
+
+
+# ---------------------------------------------------------------------------------------------------------
+# v3 search cores (binary header, narrowed columns, relative block directory)
+# ---------------------------------------------------------------------------------------------------------
+
+_CORE_V3_MAGIC = b'ONC3'
+_CORE_V3_HEADER = struct.Struct('<4sHHIIIIII')
+
+
+def _narrow_ids(*columns):
+    """The u16 forms of u32 id columns (NONE32 as 0xFFFF) if every one fits, else None."""
+    out = []
+    for values in columns:
+        narrow = narrow_u32(np.asarray(values, dtype=np.uint32))
+        if narrow.dtype != np.uint16:
+            return None
+        out.append(narrow)
+    return out
+
+
+def encode_core_v3(owner, orig_edges, core_edges, ghosts, arc_off, arc_out, c0, ca, cb, dst_tile, dst_slot,
+                   ub_root, ub_rel, ub_sha):
+    """A v3 core chunk (read by `native/src/chunks.rs`, `Core::parse_v3`). Little-endian; every array starts at a
+    multiple of 8 bytes; the length is exact:
+
+        0  b"ONC3" | version u16 (1) | flags u16 (bit 0: ca/cb present, bit 1: u16 ids)
+        8  tile u32 | orig_edges u32 | core_edges u32 | ghosts u32 | core_arcs u32 | n_blocks u32
+        32 c0 f64[arcs], [ca f64[arcs], cb f64[arcs]], arc_off u32[core_edges + ghosts + 1],
+           ub_root u32[n_blocks + 1], ub_off u32[n_blocks + 1] (relative to the tile's first block),
+           arc_out, dst_tile, dst_slot (u16 with 0xFFFF for NONE32, or u32), ub_sha u8[32 n_blocks]
+
+    `ca`/`cb` None: a core without traffic (both all zero). Values are v2's, bit for bit."""
+    arcs = len(arc_out)
+    slots = core_edges + ghosts
+    arc_off = np.asarray(arc_off)
+    if (len(arc_off) != slots + 1 or len(c0) != arcs or len(dst_tile) != core_edges or len(dst_slot) != core_edges
+            or (arcs and (int(arc_off.min()) < 0 or int(arc_off.max()) > 0xFFFFFFFF))):
+        raise TileIntegrityError(f'transit core {owner}: cannot encode a v3 core')
+    n_blocks = len(ub_root) - 1
+    if len(ub_rel) != n_blocks + 1 or np.asarray(ub_sha).shape != (n_blocks, 32):
+        raise TileIntegrityError(f'transit core {owner}: invalid unpack block directory')
+    affine = ca is not None
+    ids = _narrow_ids(arc_out, dst_tile, dst_slot)
+    flags = (1 if affine else 0) | (2 if ids is not None else 0)
+    if ids is None:
+        ids = [np.asarray(x, dtype=np.uint32) for x in (arc_out, dst_tile, dst_slot)]
+    arrays = [np.asarray(c0, dtype='<f8')]
+    if affine:
+        arrays += [np.asarray(ca, dtype='<f8'), np.asarray(cb, dtype='<f8')]
+    arrays += [arc_off.astype('<u4'), np.asarray(ub_root, dtype='<u4'), np.asarray(ub_rel, dtype='<u4')]
+    arrays += [x.astype(x.dtype.newbyteorder('<')) for x in ids] + [np.asarray(ub_sha, dtype=np.uint8)]
+    out = bytearray(_CORE_V3_HEADER.pack(_CORE_V3_MAGIC, 1, flags, owner, orig_edges, core_edges, ghosts, arcs,
+                                         n_blocks))
+    for array in arrays:
+        out += b'\0' * (_align8(len(out)) - len(out))
+        out += np.ascontiguousarray(array).tobytes()
+    return bytes(out)
+
+
+def decode_core_v3(blob):
+    """(header, columns) of a v3 core chunk, columns in the v2 types (for tools and tests; the router reads v3
+    cores natively)."""
+    if len(blob) < _CORE_V3_HEADER.size:
+        raise TileIntegrityError('not a v3 core')
+    magic, version, flags, owner, orig_edges, core_edges, ghosts, arcs, n_blocks = _CORE_V3_HEADER.unpack_from(blob)
+    if magic != _CORE_V3_MAGIC or version != 1 or flags & ~3:
+        raise TileIntegrityError('not a v3 core')
+    affine, narrow = bool(flags & 1), bool(flags & 2)
+    idt = '<u2' if narrow else '<u4'
+    spec = [('c0', '<f8', arcs)] + ([('ca', '<f8', arcs), ('cb', '<f8', arcs)] if affine else []) + [
+        ('arc_off', '<u4', core_edges + ghosts + 1), ('ub_root', '<u4', n_blocks + 1), ('ub_rel', '<u4', n_blocks + 1),
+        ('arc_out', idt, arcs), ('dst_tile', idt, core_edges), ('dst_slot', idt, core_edges),
+        ('ub_sha', 'u1', 32 * n_blocks)]
+    off, cols = _CORE_V3_HEADER.size, {}
+    for name, dt, count in spec:
+        off = _align8(off)
+        cols[name] = np.frombuffer(blob, dtype=dt, count=count, offset=off)
+        off += cols[name].nbytes
+    if off != len(blob):
+        raise TileIntegrityError('v3 core length does not match its header')
+    cols['arc_off'] = widen_offsets(cols['arc_off'])
+    for key in ('arc_out', 'dst_tile', 'dst_slot'):
+        cols[key] = widen_u32(cols[key]) if narrow else cols[key].astype(np.uint32)
+    cols['ub_sha'] = cols['ub_sha'].reshape(n_blocks, 32)
+    header = dict(tile_id=owner, kind='core', orig_edges=orig_edges, core_edges=core_edges, ghosts=ghosts,
+                  core_format=3, static=not affine, narrow=narrow)
+    return header, cols
+
+
+def core_v2_to_v3(core, span_first):
+    """The v3 chunk of a v2 core chunk whose unpack blocks start at `span_first` in transit.bin."""
+    header, cols = decode_tile(core)
+    if header.get('kind') != 'core' or header.get('core_format') != 2:
+        raise TileIntegrityError('not a v2 core')
+    n_blocks = len(cols['ub_root']) - 1
+    rel = np.zeros(n_blocks + 1, dtype=np.int64)
+    if n_blocks:
+        starts = cols['ub_off'].astype(np.int64) - int(span_first)
+        ends = starts + cols['ub_size'].astype(np.int64)
+        if starts[0] != 0 or (n_blocks > 1 and not np.array_equal(starts[1:], ends[:-1])):
+            raise TileIntegrityError(f"transit core {header.get('tile_id')}: unpack blocks are not contiguous")
+        rel[1:] = ends
+    static = bool(header.get('static'))
+    return encode_core_v3(int(header['tile_id']), int(header['orig_edges']), int(header['core_edges']),
+                          int(header['ghosts']), cols['arc_off'], cols['arc_out'], cols['c0'],
+                          None if static else cols['ca'], None if static else cols['cb'], cols['dst_tile'],
+                          cols['dst_slot'], cols['ub_root'], rel, cols['ub_sha'])
+
+
+def upgrade_sidecar(store, src, dst, params=None, *, log=None):
+    """Write a v3 sidecar `dst` from the compact v2 sidecar `src`: every search core rewritten as a v3 core
+    (`core_v2_to_v3`), each checked against the index first; unpack blocks copied byte for byte; every other file
+    shared (hard-linked where the file system allows). Returns size statistics."""
+    from .native_pages import _publish_index, _read_index
+    from ..engine.profile import Params
+
+    params = params or Params.load()
+    src, dst = Path(src), Path(dst)
+    index = _read_index(store, src, params)
+    if index.get('format') != FORMAT_V2 or index.get('transit_core_v2') is None:
+        raise TileMismatchError('the source sidecar is not a compact v2 sidecar with transit cores')
+    dst.mkdir(parents=True, exist_ok=False)
+    stats = dict(cores=0, core_bytes_v2=0, core_bytes_v3=0, narrow_cores=0, static_cores=0, unpack_block_bytes=0)
+    transit = []
+    with BoundedReader(src / 'transit.bin') as stream, (dst / 'transit.bin').open('xb') as out:
+        for owner, pair in enumerate(index['transit_core_v2']):
+            if pair is None:
+                transit.append(None)
+                continue
+            (core_at, core_size, digest), (first, total) = pair
+            core = _read(stream, pair[0], f'transit core {owner}')
+            stream.seek(first)
+            blocks = stream.read(total)
+            if len(blocks) != total:
+                raise TileIntegrityError(f'transit unpack {owner}: short read')
+            v3 = core_v2_to_v3(core, first)
+            base = out.tell()
+            out.write(blocks)
+            at = out.tell()
+            out.write(v3)
+            transit.append([[at, len(v3), sha256_bytes(v3)], [base, total]])
+            header, _ = decode_core_v3(v3)
+            stats['cores'] += 1
+            stats['core_bytes_v2'] += core_size
+            stats['core_bytes_v3'] += len(v3)
+            stats['narrow_cores'] += int(header['narrow'])
+            stats['static_cores'] += int(header['static'])
+            stats['unpack_block_bytes'] += total
+            if log and (owner + 1) % 500 == 0:
+                log(f'v3 cores: {owner + 1}/{len(index["transit_core_v2"])}')
+    for name in ('pages.bin', 'details.bin', 'snap.bin', 'bounds.bin', 'landmarks.bin', 'components.bin'):
+        if (src / name).exists():
+            _link_or_copy(src / name, dst / name)
+    out_index = {key: value for key, value in index.items() if key not in ('manifest_hash', 'transit_core_v2')}
+    out_index.update(format=FORMAT_V3, transit_core_v3=transit)
+    _publish_index(dst, out_index)
+    return stats
 
 
 # ---------------------------------------------------------------------------------------------------------

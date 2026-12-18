@@ -580,15 +580,14 @@ enum Entry {
 }
 
 /// Byte-bounded LRU of checked, parsed directories and blocks, keyed by file offset, charged at file size.
+/// Shared by the readers of one sidecar opened with `opennav_snap_v2_open_shared` (thread routers on one page
+/// cache, review 2 WP-C): one budget and one copy of each block for all of them.
 struct Lru {
     budget: u64,
     resident: u64,
     tick: u64,
     map: HashMap<u64, (Entry, u64, u64)>,
     order: BTreeMap<u64, u64>,
-    hits: u64,
-    reads: u64,
-    bytes_read: u64,
     evictions: u64,
 }
 
@@ -600,12 +599,11 @@ impl Lru {
         *t = tick;
         self.order.insert(tick, key);
         self.tick = tick;
-        self.hits += 1;
         Some(entry.clone())
     }
 
     fn put(&mut self, key: u64, entry: Entry, size: u64) {
-        if size > self.budget {
+        if size > self.budget || self.map.contains_key(&key) {
             return;
         }
         while self.resident + size > self.budget {
@@ -626,7 +624,7 @@ impl Lru {
 /// `fileio.BoundedReader`'s page-cache policy on Linux: random access, and the clean pages of every read
 /// dropped right after it (a cgroup charges them otherwise). A no-op elsewhere, as in Python.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-mod fadvise {
+pub(crate) mod fadvise {
     use std::os::unix::io::AsRawFd;
 
     extern "C" {
@@ -651,7 +649,7 @@ mod fadvise {
 }
 
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-mod fadvise {
+pub(crate) mod fadvise {
     pub fn random(_: &std::fs::File) {}
 
     pub fn drop(_: &std::fs::File, _: u64, _: u64) -> bool {
@@ -659,7 +657,7 @@ mod fadvise {
     }
 }
 
-fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+pub(crate) fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -779,14 +777,18 @@ struct Cand {
 }
 
 pub struct Snapper {
-    file: File,
+    file: Arc<File>,
     file_len: u64,
-    dirs: Vec<DirRef>,
-    extents: Vec<[f64; 4]>,
+    dirs: Arc<Vec<DirRef>>,
+    extents: Arc<Vec<[f64; 4]>>,
     fma: bool,
     drop_cache: bool,
+    // this reader's counters (one thread's); the LRU's own (resident, evictions) are shared
     drops: u64,
-    lru: Lru,
+    hits: u64,
+    reads: u64,
+    bytes_read: u64,
+    lru: Arc<Mutex<Lru>>,
     pending: Option<Pending>,
     edges: Vec<SnapEdge>,
     error: String,
@@ -815,24 +817,24 @@ impl Snapper {
             return Err("incorrect snap page count or size".into());
         }
         Ok(Snapper {
-            file,
+            file: Arc::new(file),
             file_len,
-            dirs,
-            extents,
+            dirs: Arc::new(dirs),
+            extents: Arc::new(extents),
             fma,
             drop_cache,
             drops: 0,
-            lru: Lru {
+            hits: 0,
+            reads: 0,
+            bytes_read: 0,
+            lru: Arc::new(Mutex::new(Lru {
                 budget,
                 resident: 0,
                 tick: 0,
                 map: HashMap::new(),
                 order: BTreeMap::new(),
-                hits: 0,
-                reads: 0,
-                bytes_read: 0,
                 evictions: 0,
-            },
+            })),
             pending: None,
             edges: vec![],
             error: String::new(),
@@ -843,8 +845,39 @@ impl Snapper {
         })
     }
 
+    /// A reader of the same sidecar with this one's LRU (one budget, one copy of each block), file, directory
+    /// refs and extents, and its own query state, scratch and counters: for another thread.
+    pub fn share(&self) -> Snapper {
+        Snapper {
+            file: self.file.clone(),
+            file_len: self.file_len,
+            dirs: self.dirs.clone(),
+            extents: self.extents.clone(),
+            fma: self.fma,
+            drop_cache: self.drop_cache,
+            drops: 0,
+            hits: 0,
+            reads: 0,
+            bytes_read: 0,
+            lru: self.lru.clone(),
+            pending: None,
+            edges: vec![],
+            error: String::new(),
+            geo: vec![],
+            verts: vec![],
+            cum: vec![],
+            seg: vec![],
+        }
+    }
+
+    fn lru(&self) -> std::sync::MutexGuard<'_, Lru> {
+        self.lru.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn fetch(&mut self, offset: u64, size: u64, digest: &[u8; 32], tile: u32, dir: bool) -> Result<Entry, (i32, String)> {
-        if let Some(e) = self.lru.get(offset) {
+        let hit = self.lru().get(offset);
+        if let Some(e) = hit {
+            self.hits += 1;
             return Ok(e);
         }
         let mut buf = vec![0u8; size as usize];
@@ -855,14 +888,18 @@ impl Snapper {
         if &sha256::digest(&buf) != digest {
             return Err((CHECKSUM, format!("snap page for tile {tile}: SHA-256 mismatch")));
         }
-        self.lru.reads += 1;
-        self.lru.bytes_read += size;
+        self.reads += 1;
+        self.bytes_read += size;
         let entry = if dir {
             Entry::Dir(Arc::new(Directory::parse(&buf, tile, self.file_len).map_err(|e| (FORMAT, e))?))
         } else {
             Entry::Block(Arc::new(Block::parse(&buf, tile).map_err(|e| (FORMAT, e))?))
         };
-        self.lru.put(offset, entry.clone(), size);
+        let mut lru = self.lru();
+        if let Some(e) = lru.get(offset) {
+            return Ok(e); // another reader of this LRU cached it meanwhile: keep one copy
+        }
+        lru.put(offset, entry.clone(), size);
         Ok(entry)
     }
 
@@ -1173,6 +1210,26 @@ pub unsafe extern "C" fn opennav_snap_v2_open(
     })
 }
 
+/// A new handle on the sidecar of `other` that shares its block LRU (budget, entries) and file (`Snapper::share`);
+/// both handles stay valid and are freed independently.
+///
+/// # Safety
+/// `other` is a valid handle; writes a new handle only on success.
+#[no_mangle]
+pub unsafe extern "C" fn opennav_snap_v2_open_shared(other: *mut Handle, handle: *mut *mut Handle) -> i32 {
+    guarded(|| {
+        if other.is_null() || handle.is_null() {
+            return INVALID;
+        }
+        let s = match (*other).0.lock() {
+            Ok(s) => s,
+            Err(_) => return INVALID,
+        };
+        *handle = Box::into_raw(Box::new(Handle(Mutex::new(s.share()))));
+        OK
+    })
+}
+
 /// # Safety
 /// `handle` came from `opennav_snap_v2_open` and is not used afterwards.
 #[no_mangle]
@@ -1301,8 +1358,8 @@ pub unsafe extern "C" fn opennav_snap_v2_stats(handle: *mut Handle, out: *mut u6
             Ok(s) => s,
             Err(_) => return INVALID,
         };
-        let l = &s.lru;
-        let v = [l.resident, l.hits, l.reads, l.bytes_read, l.evictions, l.map.len() as u64, l.budget, s.drops];
+        let l = s.lru();
+        let v = [l.resident, s.hits, s.reads, s.bytes_read, l.evictions, l.map.len() as u64, l.budget, s.drops];
         slice::from_raw_parts_mut(out, 8).copy_from_slice(&v);
         OK
     })

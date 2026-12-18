@@ -373,6 +373,10 @@ def deep_sizeof(obj, _seen=None) -> int:
         if isinstance(nb, int) and hasattr(v, "dtype"):
             total += nb
             continue
+        nb = getattr(v, "ledger_nbytes", None)   # array-backed tables (`native_pages.EntryTable`)
+        if isinstance(nb, int):
+            total += sys.getsizeof(v) + nb
+            continue
         total += sys.getsizeof(v)
         if isinstance(v, dict):
             stack.extend(v.keys())
@@ -416,7 +420,9 @@ def register_router(ledger: "Ledger | None", router) -> dict:
     if ledger is not None:
         key = id(router)
         ledger.set("index", (key, "manifest"), parts.get("manifest_excess", 0), basis="model(getsizeof)")
-        ledger.set("index", (key, "native"), parts.get("native_index", 0), basis="model(getsizeof)")
+        # thread routers share their owner's index tables: one line per set of tables, so it is counted once
+        native_key = (id(getattr(prepared, "pages", None)), "native") if prepared is not None else (key, "native")
+        ledger.set("index", native_key, parts.get("native_index", 0), basis="model(getsizeof)")
         guard = getattr(router, "path_guard", None)
         if guard is not None:
             def x_keys() -> int:   # since review WP2.3 the sets live only inside one check: nothing persists

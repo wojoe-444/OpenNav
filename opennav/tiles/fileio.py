@@ -75,6 +75,18 @@ def by_file_since(before: dict) -> dict:
     return out
 
 
+def count_reads(kind: str, reads: int, nbytes: int, drops: int = 0) -> None:
+    """Count reads made outside `BoundedReader` (the native chunk store, `native/src/chunks.rs`, which reads with
+    the same policy) as `BoundedReader` counts its own: process totals and by file kind."""
+    with _COUNT_LOCK:
+        STATS["reads"] += reads
+        STATS["bytes"] += nbytes
+        STATS["drops"] += drops
+        count = BY_FILE.setdefault(kind, [0, 0])
+        count[0] += reads
+        count[1] += nbytes
+
+
 def drop_enabled() -> bool:
     """True when reads drop their file pages afterwards (Linux and other fadvise platforms, unless
     ``OPENNAV_FILE_CACHE=keep``)."""
