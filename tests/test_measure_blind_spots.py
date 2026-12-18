@@ -62,18 +62,94 @@ def test_io_delta_and_rate():
     assert not cg.io_delta(None, {"rbytes": 1}, 1.0)["measured"]
 
 
-def test_io_within_disk_budget():
+def test_io_within_disk_budget_at_the_required_throughput():
+    # G8: (physical bytes / trip) x target trips/s <= fraction x disk rate. 10 trips, 40 MB whole run.
     io = {"measured": True, "source": "cgroup v2 io.stat", "rbytes": 40_000_000, "rios": 100}
-    ev = _ev(_meter(io=io), disk_read_mb_s=100.0, max_io_fraction=0.5)  # 40 MB over 4 s = 10 MB/s
-    c = ev["checks"]["io_within_disk_budget"]
-    assert c["ok"] and c["read_mb_per_s"] == 10.0 and c["limit_mb_per_s"] == 50.0
-    assert ev["physical_io"]["fraction_of_disk"] == 0.1
-    ev = _ev(_meter(io=io), disk_read_mb_s=15.0, max_io_fraction=0.5)
+    ev = _ev(_meter(io=io), disk_read_mb_s=300.0, max_io_fraction=0.5)
+    c, pio = ev["checks"]["io_within_disk_budget"], ev["physical_io"]
+    # 4 MB/trip x 27.78 trips/s = 111.1 MB/s required vs 150 MB/s budget
+    assert c["ok"] and c["bytes_per_trip"] == 4_000_000 and c["required_mb_per_s"] == pytest.approx(111.111, abs=1e-3)
+    assert c["budget_mb_per_s"] == 150.0 and c["ratio"] == pytest.approx(0.7407, abs=1e-4)
+    assert pio["basis"].startswith("whole run")          # no routing-phase reading: the upper bound
+    # burst = 40 MB / 4 s = 10 MB/s: context only
+    assert pio["burst_mb_per_s"] == 10.0 and pio["burst_fraction_of_disk"] == pytest.approx(0.0333, abs=1e-4)
+    # over budget at the target rate
+    ev = _ev(_meter(io=io), disk_read_mb_s=200.0, max_io_fraction=0.5)
     assert not ev["checks"]["io_within_disk_budget"]["ok"] and not ev["all_checks_ok"]
+    assert "io_within_disk_budget" in ev["gate_evidence"]
+    # the target is a parameter: at 20 trips/s, 80 MB/s required <= 100 MB/s
+    assert _ev(_meter(io=io), disk_read_mb_s=200.0, target_trips_per_s=20.0)["checks"]["io_within_disk_budget"]["ok"]
     # not measured (io controller off): fails closed when the budget is asked for, absent otherwise
     ev = _ev(_meter(io={"measured": False, "reason": "io.stat unreadable"}), disk_read_mb_s=100.0)
     assert not ev["checks"]["io_within_disk_budget"]["ok"]
     assert "io_within_disk_budget" not in _ev()["checks"]
+
+
+def test_a_kernel_that_finishes_early_does_not_fail_g8():
+    # the CI case: ~487 MB for 100 trips in 1.3 s is a 370 MB/s burst, 0.69 of a 536.6 MB/s disk; at the
+    # required 27.8 trips/s it needs 135 MB/s of the 268 MB/s budget
+    io = {"measured": True, "source": "cgroup v2 io.stat", "rbytes": 487_000_000, "rios": 4300}
+    w = _work(trips=100, routed=100, route_wall_s=1.3)
+    ev = _ev(_meter(io=io), w, disk_read_mb_s=536.6)
+    c = ev["checks"]["io_within_disk_budget"]
+    assert ev["physical_io"]["burst_mb_per_s"] > 0.5 * 536.6     # the old check failed here
+    assert c["ok"] and c["ratio"] == pytest.approx(135.278 / 268.3, abs=1e-3)
+    # the same bytes over 10x the time: identical verdict, since G8 limits bytes per trip at the target rate
+    w10 = _work(trips=100, routed=100, route_wall_s=13.0)
+    assert _ev(_meter(io=io), w10, disk_read_mb_s=536.6)["checks"]["io_within_disk_budget"] == {
+        **c, "burst_mb_per_s": round(487 / 13.0, 3)}
+
+
+def test_routing_phase_reads_and_logical_vs_physical():
+    rs = {"io": {"rbytes": 100_000_000, "rios": 10}, "t": 2.0}
+    st = {"io": {"rbytes": 340_000_000, "rios": 1010}, "t": 6.0}
+    r = cg.routing_io(rs, st)
+    assert r == {"measured": True, "source": "cgroup v2 io.stat at route start and after the last route",
+                 "rbytes": 240_000_000, "rios": 1000, "seconds": 4.0}
+    assert not cg.routing_io(None, st)["measured"] and not cg.routing_io(rs, {"t": 1})["measured"]
+    io = {"measured": True, "source": "cgroup v2 io.stat", "rbytes": 400_000_000, "rios": 1100, "routing": r}
+    w = _work()
+    for i, s in enumerate(w["router_stats"]):
+        s["file_io_routing"] = {"reads": 50, "bytes": 60_000_000}
+        s["prepared"].update(bytes_read=30_000_000 + i, transit_bytes_read=10_000_000)
+    pio = _ev(_meter(io=io), w, disk_read_mb_s=1000.0)["physical_io"]
+    assert pio["basis"].startswith("routing phase") and pio["bytes_per_trip"] == 24_000_000
+    assert pio["routing_read_bytes"] == 240_000_000 and pio["load_read_bytes"] == 160_000_000
+    assert pio["logical"]["bytes"] == 120_000_000 and pio["logical"]["page_bytes"] == 80_000_001
+    assert pio["physical_over_logical"] == 2.0 and pio["physical_over_page_bytes"] == pytest.approx(3.0, abs=1e-4)
+    # an engine without package-file stats (the monolith) has no logical figure
+    assert "logical" not in _ev(_meter(io=io))["physical_io"]
+
+
+def test_route_start_mark_handshake(tmp_path):
+    import threading
+    from opennav.measure.workload import route_start_mark
+    assert route_start_mark({"sync_dir": str(tmp_path)}) is None          # meter does not answer: no wait
+    assert route_start_mark({"sync_dir": str(tmp_path), "io_marks": True}, timeout=0.05) == {"acked": False}
+    (tmp_path / "route_start.json").unlink()
+
+    def answer():
+        while not (tmp_path / "route_start.json").exists():
+            pass
+        (tmp_path / "route_start.ack").write_text("1")
+    t = threading.Thread(target=answer)
+    t.start()
+    assert route_start_mark({"sync_dir": str(tmp_path), "io_marks": True}) == {"acked": True}
+    t.join()
+
+
+def test_ledger_rule_not_checked_for_the_monolith():
+    from opennav.measure.cli import NOT_LEDGER_ACCOUNTED
+    w = _work(ledger={"peak_sum_of_process_peaks": 100_000_000, "peak_lines": {"graph": 1}})  # -64 %
+    assert not _ev(work=w)["checks"]["ledger_within_tolerance"]["ok"]
+    ev = _ev(work=w, ledger_check=NOT_LEDGER_ACCOUNTED["monolith"])
+    assert "ledger_within_tolerance" not in ev["checks"] and ev["all_checks_ok"]
+    assert ev["ledger_rule"] == {"applied": False, "reason": NOT_LEDGER_ACCOUNTED["monolith"]}
+    assert ev["ledger_vs_meter"]["relative_difference"] < -0.6           # still reported
+    assert "not a ledger-accounted engine" in ev["gate_evidence"]
+    # every other check still applies to it
+    assert not _ev(_meter(oom_kills=1), w, ledger_check="x")["all_checks_ok"]
+    assert set(NOT_LEDGER_ACCOUNTED) == {"monolith"}                    # G6/G9 engines keep the rule
 
 
 def test_device_io_reads_counters(tmp_path):

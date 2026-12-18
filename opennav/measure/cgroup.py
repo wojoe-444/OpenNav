@@ -173,6 +173,19 @@ def io_delta(before: dict | None, after: dict | None, wall_s: float | None) -> d
             "read_mb_per_s": round(d["rbytes"] / 1e6 / wall_s, 3) if wall_s else None}
 
 
+def routing_io(route_start: dict | None, steady: dict | None) -> dict:
+    """Physical reads of the routing phase alone: io.stat read when the workload started routing (every engine
+    loaded) and again at the steady reading (after the last route, every process still alive). Load-time reads
+    (libraries, graph, bounds, snap index) are outside it."""
+    a, b = (route_start or {}).get("io"), (steady or {}).get("io")
+    if a is None or b is None:
+        return {"measured": False, "reason": "no io.stat reading at route start and after the last route "
+                                             "(handshake not answered, or io controller not enabled)"}
+    return {"measured": True, "source": "cgroup v2 io.stat at route start and after the last route",
+            "rbytes": b["rbytes"] - a["rbytes"], "rios": b["rios"] - a["rios"],
+            "seconds": round(steady["t"] - route_start["t"], 3)}
+
+
 def cgroup_available() -> bool:
     return (CGROUP_ROOT / "cgroup.controllers").exists()
 
@@ -190,6 +203,7 @@ class CgroupMeter:
 
     kind = "linux-cgroup-v2"
     qualifying = True
+    io_marks = True  # answers the workload's route-start handshake (io.stat at the start of routing)
 
     def __init__(self, memory_max: int, cpus: int = 2, *, mode: str = "create", parent: Path | None = None,
                  sample_hz: float = 10.0, drop_privileges: bool = True):
@@ -206,6 +220,7 @@ class CgroupMeter:
         self.max_anon = 0
         self.sync_dir: Path | None = None
         self.steady: dict | None = None
+        self.route_start: dict | None = None
         self._stop = threading.Event()
 
     # ------------------------------------------------------------ setup
@@ -276,6 +291,13 @@ class CgroupMeter:
         while not self._stop.wait(self.interval):
             self._sample()
 
+    def _check_route_start(self):
+        if self.sync_dir is None or self.route_start is not None \
+                or not (self.sync_dir / "route_start.json").exists():
+            return
+        self.route_start = {"io": io_stat(self.path), "t": round(time.monotonic() - self._t0, 3)}
+        (self.sync_dir / "route_start.ack").write_text("1")
+
     def _check_steady(self):
         if self.sync_dir is None or self.steady is not None or not (self.sync_dir / "steady.json").exists():
             return
@@ -287,10 +309,11 @@ class CgroupMeter:
                        "smaps": smaps_rollup(pids),
                        "comparable_bytes": st.get("anon"),
                        "comparable_source": "anon (memory.stat) after warm-up",
-                       "t": round(time.monotonic() - self._t0, 3)}
+                       "io": io_stat(self.path), "t": round(time.monotonic() - self._t0, 3)}
         (self.sync_dir / "steady.ack").write_text("1")
 
     def _sample(self):
+        self._check_route_start()
         self._check_steady()
         cur = _read(self.path / "memory.current")
         if not cur or not cur.isdigit():
@@ -346,6 +369,7 @@ class CgroupMeter:
         stat_end = {k: st.get(k) for k in STAT_COUNTERS}
         binding = peak is not None and (peak >= self.memory_max - (1 << 20) or reclaim > 0)
         io = io_delta(before.get("io"), after.get("io"), wall)
+        io["routing"] = routing_io(self.route_start, self.steady)
         return {
             "meter": self.kind, "qualifying": not problems, "mode": self.mode, "cgroup": str(self.path),
             "limits_requested": {"memory_max": self.memory_max, "swap_max": 0, "cpus": self.cpus},

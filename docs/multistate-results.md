@@ -399,7 +399,8 @@ The bytes per trip are unchanged, so the bytes reading of G8 is unchanged. The s
   - These are logical reads, an upper bound on disk reads: OS cache hits are included.
   - Two workers at this speed would also finish 100,000 trips in about 40 minutes, not an hour.
   - Whether G8's "sustained MB/s" means the rate at the G9 deadline or the rate of unthrottled workers is the
-    owner's call. Under the second reading G8 fails here.
+    owner's call. Under the second reading G8 fails here. **Decided (#123): the rate at the required throughput**
+    (100,000 trips / 3,600 s). The unthrottled rate is context only, so G8 is the bytes reading above.
 - The lever for either reading is fewer bytes per trip. Unpack chunks are most of the transit bytes; a
   sub-chunked unpack format would read only the roots a path uses. That needs a sidecar re-preparation. Not
   done here.

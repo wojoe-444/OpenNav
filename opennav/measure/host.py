@@ -50,7 +50,9 @@ def _linux_disk(path: Path) -> dict:
         if cand.exists():
             model = cand.read_text().strip()
             break
+    ra = (queue / "read_ahead_kb").read_text().strip() if (queue / "read_ahead_kb").exists() else None
     return {"class": cls, "device": name, "rotational": rot, "model": model,
+            "read_ahead_kb": int(ra) if ra and ra.isdigit() else None,
             "note": "virtual disks on cloud runners report their backing class, not real throughput"}
 
 
@@ -180,6 +182,11 @@ def host_report(data_path: Path | None = None, *, disk_label: str | None = None,
         **commit_info(),
     }
     rep["disk"] = disk_class(data_path or Path.cwd())
+    if sys.platform.startswith("linux"):
+        # shared libraries and Python modules are mmap-faulted with the readahead of *their* disk (wsl-host.md)
+        lib = _linux_disk(Path(sys.prefix))
+        rep["disk"]["python_prefix_device"] = lib.get("device")
+        rep["disk"]["python_prefix_read_ahead_kb"] = lib.get("read_ahead_kb")
     if disk_label:
         rep["disk"]["label"] = disk_label
     if disk_read_mb_s:
