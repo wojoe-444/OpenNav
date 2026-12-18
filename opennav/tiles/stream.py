@@ -68,6 +68,7 @@ from ..engine.profile import Params
 from .build import MANIFEST, TRAFFIC_GEO_FIELDS, _profile_text, manifest_hash, profile_fields
 from .format import MAGIC, SCHEMA_VERSION, decode_tile, encode_tile
 from .keys import NONE32, edge_key, h64, morton, node_key_from_end, piece_key, sha256_bytes
+from .snap import ORDER_DIR, ORDER_INDEX, write_order_index, write_order_tile
 
 BUILDER = "stream@1"
 NATIONAL = "national@1"
@@ -256,8 +257,9 @@ class _Inline:
 # --------------------------------------------------------------------------------------------- options
 class _Opts:
     def __init__(self, work: Path, order: str, traffic: str, anchors: list, H: int, params: Params,
-                 profile: str = "car@1"):
+                 profile: str = "car@1", snap_order: bool = False):
         self.work = str(work)
+        self.snap_order = bool(snap_order)  # carry each edge's monolithic index (gix) to stage 5
         self.profile_key = profile          # the package's access profile; x-edges: denied by it, allowed by
         self.other_key = "hgv@1" if profile == "car@1" else "car@1"   # the other built profile
         self.order = order
@@ -902,7 +904,7 @@ _LIGHT_O = ["tile", "ekey", "pkey", "segh", "fwd", "ident", "named", "cls", "fla
 
 
 def _edge_route(job) -> dict:
-    bi, H, bnd, tile_group, part_lo, domains, C, o = job
+    bi, H, bnd, tile_group, part_lo, domains, C, o, ebase = job
     n_groups = int(part_lo[-1])
     work = Path(o.work)
     with _Spill(work / "map" / f"b{bi:06d}.sp") as s:
@@ -937,6 +939,10 @@ def _edge_route(job) -> dict:
     e["src_nkey"], e["dst_nkey"], e["dst_tile"] = r_nkey[src_i], r_nkey[dst_i], dst_tile
     e["tile"] = src_tile
     e["fwd"] = ((e["eord"] & U64(1)) == 0).astype(np.uint8)
+    if o.snap_order:
+        # the monolithic edge index (`engine.graph.build_graph` order: rows in file order, pieces, forward then
+        # backward, exactly the order stage 1 appended this batch's edges in) = edges of earlier batches + rank here
+        e["gix"] = (np.int64(ebase) + np.arange(n, dtype=np.int64)).astype(np.uint32)
     # owned records (full), grouped by the owner's tile group, tile-sorted inside
     g_src = tile_group[src_tile] if n else np.zeros(0, np.int64)
     order = np.lexsort((src_tile, g_src)) if n else np.zeros(0, np.int64)
@@ -963,7 +969,7 @@ def _edge_route(job) -> dict:
         if off[gb] == off[ga] and i_off[gb] == i_off[ga] and x_goff[gb] == x_goff[ga]:
             continue
         ok_ = order[off[ga]:off[gb]]
-        cols = {"o_" + c: e[c][ok_] for c in _O_NAMES}
+        cols = {"o_" + c: e[c][ok_] for c in _O_NAMES + (["gix"] if o.snap_order else [])}
         cols["o_goff"], cols["o_geom"] = _ragged_take(e["goff"], e["geom"], ok_)
         cols["o_off"] = off[ga:gb + 1] - off[ga]
         ik = o2[i_off[ga]:i_off[gb]]
@@ -1097,7 +1103,7 @@ def _urban_table(work: Path, C: int, domains: list[tuple[int, float]], o: _Opts,
 
 
 # --------------------------------------------------------------------------------------------- stages 4-5: tiles
-def _load_group(g: int, src: tuple, H: int, work: Path, heavy: bool) -> dict:
+def _load_group(g: int, src: tuple, H: int, work: Path, heavy: bool, snap_order: bool = False) -> dict:
     """All records of tile group `g`. `src` = (partition, its first group, the row batches that have records for
     `g`): only those batches' spill files are opened, one at a time."""
     part, g0, batches = src
@@ -1116,7 +1122,7 @@ def _load_group(g: int, src: tuple, H: int, work: Path, heavy: bool) -> dict:
             if hi > lo:
                 bans.append({k: s.get("bn_" + k, lo, hi) for k in ("tile", "nkey", "from", "head", "to", "fin")})
                 bans[-1]["tile"] = bans[-1]["tile"].astype(np.int64)
-    o_names = _O_NAMES if heavy else _LIGHT_O
+    o_names = (_O_NAMES + (["gix"] if snap_order else [])) if heavy else _LIGHT_O
     j = g - g0
     for bi in batches:
         with _Spill(work / "edges" / f"p{part:03d}" / f"b{int(bi):06d}.sp") as s:
@@ -1303,7 +1309,8 @@ def _empty_own(heavy: bool) -> dict:
          "named": np.zeros(0, np.uint8), "cls": np.zeros(0, np.int8), "flags": np.zeros(0, np.int32),
          "length": np.zeros(0), "spd": np.zeros(0), "bs": np.zeros(0), "be": np.zeros(0),
          "am": np.zeros(0, np.uint64), "vr": np.zeros(0, np.int32), "src_nkey": np.zeros(0, U64),
-         "dst_nkey": np.zeros(0, U64), "dst_tile": np.zeros(0, np.int64), "fwd": np.zeros(0, np.uint8)}
+         "dst_nkey": np.zeros(0, U64), "dst_tile": np.zeros(0, np.int64), "fwd": np.zeros(0, np.uint8),
+         "gix": np.zeros(0, np.uint32)}
     if heavy:
         d["geom"] = np.zeros((0, 2))
         d["glen"] = np.zeros(0, np.int64)
@@ -1317,8 +1324,8 @@ def _empty_inc() -> dict:
             "length": np.zeros(0), "be": np.zeros(0), "dst_nkey": np.zeros(0, U64)}
 
 
-def _group_records(g, tile_group, src, H, work, heavy):
-    d = _load_group(g, src, H, work, heavy)
+def _group_records(g, tile_group, src, H, work, heavy, snap_order=False):
+    d = _load_group(g, src, H, work, heavy, snap_order)
     tiles = _group_tiles(g, tile_group)
     per = {"nodes": _slice_by_tile(d["nodes"], tiles), "own": _slice_by_tile(d["own"], tiles),
            "inc": _slice_by_tile(d["inc"], tiles), "bans": _slice_by_tile(d["bans"], tiles)}
@@ -1418,7 +1425,7 @@ def _tile_write(job) -> dict:
     g, tile_group, src, H, o, ctx = job
     work = Path(o.work)
     out_dir = Path(ctx["out_dir"])
-    d, tiles, per = _group_records(g, tile_group, src, H, work, heavy=True)
+    d, tiles, per = _group_records(g, tile_group, src, H, work, heavy=True, snap_order=o.snap_order)
     index = _Index(work, tile_group)
     with _Spill(work / "urban.sp") as s:
         urban_ck, urban_sm = s.get("ck"), s.get("sm")
@@ -1429,7 +1436,7 @@ def _tile_write(job) -> dict:
     x_tile: dict[int, list] = {}
     for xe in d["x"]:
         x_tile.setdefault(int(xe["tile"]), []).append(xe)
-    metas, stats = [], {"arcs": 0, "cross": 0, "bans": 0, "x_edges": 0}
+    metas, orders, stats = [], [], {"arcs": 0, "cross": 0, "bans": 0, "x_edges": 0}
     for t in tiles:
         nd = _take(d["nodes"], per["nodes"][t], ("nkey", "lat", "lon")) or \
             {"nkey": np.zeros(0, U64), "lat": np.zeros(0), "lon": np.zeros(0)}
@@ -1533,12 +1540,14 @@ def _tile_write(job) -> dict:
         if ctx["tile_lat0"]:
             meta["proj_lat0"] = float(np.median(nd["lat"])) if len(no) else None
         metas.append(meta)
+        if o.snap_order:  # snap.write_snap_order's file for this tile: owned edges' monolithic indices, key order
+            orders.append(write_order_tile(out_dir, t, own["gix"][eo]))
         stats["arcs"] += int(len(a_out))
         stats["cross"] += cross
         stats["bans"] += c["n_bans"]
         stats["x_edges"] += len(xs)
         del blob, cols
-    return {"peak_mb": _peak_mb(), "g": g, "metas": metas, **stats}
+    return {"peak_mb": _peak_mb(), "g": g, "metas": metas, "orders": orders, **stats}
 
 
 # --------------------------------------------------------------------------------------------- driver
@@ -1596,7 +1605,7 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
                           tile_target_edges: int = 15000, boundaries=None, data_version: str | None = None,
                           workers: int | None = None, memory_mb: int = 2048, work_dir=None, order: str = "canonical",
                           traffic: str = "global", anchors=None, national: bool = False, keep_work: bool = False,
-                          tuning: dict | None = None, profile=None, log=print) -> dict:
+                          tuning: dict | None = None, profile=None, snap_order: bool = False, log=print) -> dict:
     """Overture segments parquet (a file, a list of files, or a directory of *.parquet read in name order)
     -> tile package, in bounded memory. Returns the manifest dict (build statistics in `.build_stats`
     of the returned dict are not part of the manifest).
@@ -1606,7 +1615,12 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
     and per-tile projection latitudes in the manifest. `tuning` overrides derived sizes (batch_rows, H, C,
     group_edges, chunk); tests use it to force many small batches, buckets and groups. `profile`: the access
     profile of the package (an `engine.access.Profile` or its key; default car@1), as
-    `build_tiles_from_parquet(profile=...)`."""
+    `build_tiles_from_parquet(profile=...)`.
+
+    `snap_order=True` also writes the optional snap-order sidecar (`snap-order/`, `snap-order.json`), byte for
+    byte what `snap.write_snap_order(build_graph(segments_parquet), out_dir)` writes, without the graph: each
+    edge's monolithic index is its batch's edge offset plus its rank in the batch (4 bytes per edge in the
+    stage 3 spills). Any snap-order sidecar already in `out_dir` is removed (it belonged to the old package)."""
     t_start = time.perf_counter()
     if national:
         order, traffic = "canonical", "anchored"
@@ -1640,8 +1654,13 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
         old.unlink()
     if (out_dir / MANIFEST).exists():
         (out_dir / MANIFEST).unlink()
+    (out_dir / ORDER_INDEX).unlink(missing_ok=True)     # index first: a sidecar without it is never read
+    if (out_dir / ORDER_DIR).exists():
+        shutil.rmtree(out_dir / ORDER_DIR)
+    if snap_order:
+        (out_dir / ORDER_DIR).mkdir()
     profile_key = A.get_profile(profile if isinstance(profile, str) else profile.key).key if profile else "car@1"
-    o = _Opts(work, order, traffic, anchors, sz["H"], params, profile_key)
+    o = _Opts(work, order, traffic, anchors, sz["H"], params, profile_key, snap_order)
     timings = {}
     pool = (ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) if workers > 1
             else _Inline())
@@ -1677,6 +1696,13 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
         log(f"stream: map {row_base} rows in {n_batches} batches -> {n_edges} edges ({timings['map']:.1f} s)")
         if n_edges == 0:
             raise ValueError("no drivable edges in the input")
+        if snap_order and n_edges > 0xFFFFFFFF:
+            raise ValueError("snap_order: more edges than a uint32 edge index can hold")
+        # edges of the batches before each batch (the monolithic index of its first edge)
+        ebase = np.zeros(n_batches + 1, dtype=np.int64)
+        for s_ in map_stats:
+            ebase[s_["bi"] + 1] = s_["edges"]
+        np.cumsum(ebase, out=ebase)
         peaks, disk = {"map": map_stats}, {}
         main_mb = {"map": _main_mb()}
         disk["after_map"] = _dir_bytes(work)
@@ -1736,8 +1762,8 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
         timings["route"] = time.perf_counter() - t0
         # ---- 3 edges + urban
         t0 = time.perf_counter()
-        peaks["edges"] = list(pool.map(_edge_route, [(b, sz["H"], bnd, tile_group, part_lo, domains, sz["C"], o)
-                                                     for b in range(n_batches)]))
+        peaks["edges"] = list(pool.map(_edge_route, [(b, sz["H"], bnd, tile_group, part_lo, domains, sz["C"], o,
+                                                      int(ebase[b])) for b in range(n_batches)]))
         disk["after_edges"] = _dir_bytes(work)
         shutil.rmtree(work / "map", ignore_errors=True)
         shutil.rmtree(work / "route", ignore_errors=True)
@@ -1824,6 +1850,9 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
     tmp = out_dir / (MANIFEST + ".tmp")
     tmp.write_text(json.dumps(body, indent=1, sort_keys=True))
     os.replace(tmp, out_dir / MANIFEST)
+    if snap_order:  # bound to the manifest hash, so written after it (and its index last, as write_snap_order)
+        write_order_index(out_dir, body["manifest_hash"], data_version, n_edges,
+                          sorted((m for r in res for m in r["orders"]), key=lambda m: m["id"]))
     if not keep_work:
         shutil.rmtree(work, ignore_errors=True)
     timings["total"] = time.perf_counter() - t_start

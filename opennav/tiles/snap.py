@@ -69,10 +69,33 @@ _CHUNK = 32
 
 
 # ----------------------------------------------------------------------------- the optional order sidecar
+def write_order_tile(root, tile: int, ranks: np.ndarray) -> dict:
+    """Write one tile's `snap-order/NNNNN.u32` (the monolithic edge index of each owned edge, tile-local order)
+    and return its index entry. Shared by `write_snap_order` and the streaming builder (stream.py), so both
+    write the same bytes."""
+    blob = np.asarray(ranks).astype("<u4").tobytes() if len(ranks) else b""
+    name = f"{ORDER_DIR}/{tile:05d}.u32"
+    tmp = Path(root) / (name + ".tmp")
+    tmp.write_bytes(blob)
+    os.replace(tmp, Path(root) / name)
+    return {"id": tile, "file": name, "bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}
+
+
+def write_order_index(root, manifest_hash: str, data_version: str, edges: int, tiles: list) -> dict:
+    """Write `snap-order.json` (last: a sidecar is read only through its index) and return it."""
+    body = {"format": ORDER_FORMAT, "version": 1, "manifest_hash": manifest_hash, "data_version": data_version,
+            "edges": int(edges), "tiles": tiles}
+    tmp = Path(root) / (ORDER_INDEX + ".tmp")
+    tmp.write_text(json.dumps(body, indent=1, sort_keys=True))
+    os.replace(tmp, Path(root) / ORDER_INDEX)
+    return body
+
+
 def write_snap_order(graph, root) -> dict:
     """Write `<root>/snap-order/` for a package cut from `graph`: per tile, the monolithic edge index of each
     owned edge (uint32, little-endian, in tile-local order). Offline, needs the build graph; the package
-    itself is not modified and still verifies identically."""
+    itself is not modified and still verifies identically. Packages from the streaming builder can get the
+    same files without the graph: `build_tiles_streaming(..., snap_order=True)`."""
     from .store import TileStore  # local: store imports build
 
     root = Path(root)
@@ -82,8 +105,7 @@ def write_snap_order(graph, root) -> dict:
                      for e in range(graph.n_edges)], dtype=np.uint64)
     order = np.argsort(keys, kind="stable")
     sorted_keys = keys[order]
-    out = root / ORDER_DIR
-    out.mkdir(exist_ok=True)
+    (root / ORDER_DIR).mkdir(exist_ok=True)
     tiles = []
     for t in range(store.n_tiles):
         tile = store.load(t)
@@ -91,18 +113,8 @@ def write_snap_order(graph, root) -> dict:
         pos = np.searchsorted(sorted_keys, have)
         if len(have) and (pos.max() >= len(sorted_keys) or not np.array_equal(sorted_keys[pos], have)):
             raise TileIntegrityError(f"tile {t}: edge keys are not those of this graph")
-        blob = order[pos].astype("<u4").tobytes() if len(have) else b""
-        name = f"{ORDER_DIR}/{t:05d}.u32"
-        tmp = root / (name + ".tmp")
-        tmp.write_bytes(blob)
-        os.replace(tmp, root / name)
-        tiles.append({"id": t, "file": name, "bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()})
-    body = {"format": ORDER_FORMAT, "version": 1, "manifest_hash": store.manifest["manifest_hash"],
-            "data_version": store.data_version, "edges": int(graph.n_edges), "tiles": tiles}
-    tmp = root / (ORDER_INDEX + ".tmp")
-    tmp.write_text(json.dumps(body, indent=1, sort_keys=True))
-    os.replace(tmp, root / ORDER_INDEX)  # the index is written last
-    return body
+        tiles.append(write_order_tile(root, t, order[pos] if len(have) else np.zeros(0, np.uint32)))
+    return write_order_index(root, store.manifest["manifest_hash"], store.data_version, graph.n_edges, tiles)
 
 
 class SnapOrder:

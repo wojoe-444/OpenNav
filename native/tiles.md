@@ -157,8 +157,9 @@ is global across tiles, with equal-distance vertices retained for tie handling.
 Highway/link filtering comes **after** selecting the 64 nearest vertices, not before.
 Pruning by box lower bounds is conservative: tiles, blocks and pieces are skipped only when clearly
 beyond the current 64th distance. The same 5 cm hysteresis, piece selection, tie flag and
-fractional projections apply. The optional `snap-order.json` and rank files must still be written
-from the original graph with `write_snap_order(graph, root)`; ranks are looked up only for the
+fractional projections apply. The optional `snap-order.json` and rank files are written from the
+original graph with `write_snap_order(graph, root)`, or by `build-streaming --snap-order` without the graph (same
+bytes, docs/tile-usage.md); ranks are looked up only for the
 candidate owners, through the existing 4 MB rank LRU. Without ranks, ties use deterministic edge-key
 order. The existing radius limit and potential ambiguity at a tied 64th vertex still apply.
 

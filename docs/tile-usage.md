@@ -47,8 +47,21 @@ python -m opennav.tiles build-streaming SEGMENTS.parquet|DIR OUT [--tile-edges N
                                         [--work-dir DIR] [--order canonical|file] [--traffic global|anchored]
                                         [--anchor NAME=W,S,E,N ...] [--anchors-file PATH] [--national]
                                         [--data-version V] [--keep-work]
-                                        [--profile car@1|hgv@1]
+                                        [--profile car@1|hgv@1] [--snap-order]
 ```
+
+`--snap-order` (`snap_order=True`) also writes the snap-order sidecar (`snap-order/`, `snap-order.json`, 4 bytes
+per edge; see "Deviations" below) **without the monolithic graph**: stage 1 appends each batch's edges in
+`build_graph`'s edge order, so an edge's monolithic index is the number of edges in earlier batches plus its rank
+in its batch. Stage 3 carries that index (4 bytes per owned edge in the edge spills) and stage 5 writes each
+tile's file next to its `.otile`; the index is written after the manifest, whose hash it carries. The files are
+byte-identical to `write_snap_order(build_graph(SEGMENTS), OUT)`: tested on random corpora split over many
+batches, two input files and two workers (`tests/test_stream_build.py`), and measured on Atlanta (64 tiles,
+1,010,903 edges: all 64 rank files and the index identical, 4,043,612 bytes; the tiles and manifest unchanged).
+The tiles keep G2 (row-shuffle byte identity); the ranks themselves follow row order, as the oracle's edge index
+does. A rebuild removes any snap-order sidecar already in `OUT` (it belonged to the old manifest). Off by default:
+with the sidecar the router resolves snap ties by the oracle's order instead of flagging them (`TileSnap.tie`),
+which can change the snapped edge of a tied point, so existing measured outputs would move.
 
 The input is one parquet file or a directory of `*.parquet` read in name order (row ordinals continue across files).
 Stages, each parallel over independent slices that spill to `--work-dir` (default `OUT.work` beside `OUT`,
@@ -279,7 +292,8 @@ oracle does (tested, documented, not endorsed); `build_tiles(graph)` without the
 * Default snapping considers owners of the 64 nearest densified vertices, subject to `r_max_m`.
   Exact ties at the 64th vertex can differ from the monolithic KD-tree. To reproduce the monolith's
   0.05 m tie preference, call `opennav.tiles.snap.write_snap_order(graph, root)` after each build
-  with the original graph. The Atlanta benchmark does this automatically. Set `snap_order=True`
+  with the original graph, or build with `build-streaming --snap-order` (same files, no graph). The Atlanta
+  benchmark does this automatically. Set `snap_order=True`
   to require the sidecar. Without it the router uses stable edge keys and flags ambiguous choices
   with `TileSnap.tie`. Use `snap_mode='radius'` for the previous all-edges-in-radius rule.
 * Projection latitude: per area (R5, "Snapping" above). Outside every anchor a national@1 package projects at the

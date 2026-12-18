@@ -96,10 +96,21 @@ def prepare(args, process):
     loaded_rss = process.memory_info().rss
     cpu = process_time()
     stats = prepare_pages(store, args.pages, fine_bounds=args.fine_bounds, snap_index=args.snap_index,
-                          transit_core=args.transit_core, library=args.library)
+                          transit_core=args.transit_core, library=args.library, compact_pages=args.compact,
+                          workers=args.workers)
     return dict(load_s=loaded-start, loaded_rss=loaded_rss, prepare_s=perf_counter()-loaded,
                 cpu_s=process_time()-cpu, reads=store.n_tiles, bytes_read=sum(t['bytes'] for t in store.tiles),
                 sidecar_bytes=sum(file.stat().st_size for file in args.pages.iterdir()), **stats, **peak(process))
+
+
+def convert(args):
+    """v1 sidecar (--pages) -> compact v2 sidecar (--out) with `convert_sidecar(..., workers=--workers)`."""
+    from opennav.tiles import TileStore
+    from opennav.tiles.compact import convert_sidecar
+
+    start = perf_counter()
+    stats = convert_sidecar(TileStore(args.root), args.pages, args.out, workers=args.workers)
+    return dict(convert_s=perf_counter() - start, workers=args.workers, **stats)
 
 
 def oracle_route(router, source, target, departure):
@@ -293,7 +304,7 @@ def main():
     import psutil
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['build', 'oracle', 'prepare', 'native'])
+    parser.add_argument('phase', choices=['build', 'oracle', 'prepare', 'convert', 'native'])
     parser.add_argument('root', type=Path)
     parser.add_argument('--rows', type=int, default=8, help='build: number of trips')
     parser.add_argument('--seed', type=int, default=52)
@@ -305,12 +316,18 @@ def main():
     parser.add_argument('--fine-bounds', action='store_true', help='prepare: use 0.005-degree entrance cells')
     parser.add_argument('--snap-index', action='store_true', help='prepare: include checked spatial snap blocks')
     parser.add_argument('--transit-core', action='store_true', help='prepare: include exact affine transit cores')
+    parser.add_argument('--compact', action='store_true',
+                        help='prepare: write the compact (v2) sidecar directly (the bytes of prepare + convert_sidecar)')
+    parser.add_argument('--workers', type=int, default=1, help='prepare, convert: processes (same bytes as 1)')
+    parser.add_argument('--out', type=Path, help='convert: new directory for the compact (v2) sidecar')
     parser.add_argument('--profile', action='store_true', help='native: record exclusive wall times')
     parser.add_argument('--snap-only', action='store_true', help='oracle/native: compare just endpoints, including failures')
     parser.add_argument('--limit', type=int, help='time a prefix of the saved trips')
     args = parser.parse_args()
     if args.phase == 'prepare' and not args.pages:
         parser.error('prepare requires --pages')
+    if args.phase == 'convert' and not (args.pages and args.out):
+        parser.error('convert requires --pages (v1) and --out')
     if min(args.rows, args.minutes, args.tile_edges, args.limit or 1) <= 0 or args.cache_bytes < 0:
         parser.error('require positive counts and nonnegative cache')
     for name in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
@@ -322,6 +339,8 @@ def main():
         report = dict(**build(args), **peak(process))
     elif args.phase == 'prepare':
         report = prepare(args, process)
+    elif args.phase == 'convert':
+        report = dict(**convert(args), **peak(process))
     else:
         report = run(args, process)
     print(json.dumps(dict(phase=args.phase, **report), indent=2))

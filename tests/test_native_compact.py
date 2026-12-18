@@ -164,6 +164,80 @@ def test_compact_fails_closed(grid, monkeypatch):
     path.write_bytes(original)
 
 
+# ---- WP-D: parallel conversion, direct-v2 preparation, bounds on a v2 sidecar (byte identity) ----------------
+def _files(directory):
+    return {p.name: p.read_bytes() for p in sorted(directory.iterdir()) if p.is_file()}
+
+
+def test_parallel_convert_is_byte_identical(grid):
+    store, params, tmp = grid['store'], grid['params'], grid['tmp']
+    serial, parallel = tmp / 'wpd-serial', tmp / 'wpd-parallel'
+    a = convert_sidecar(store, grid['v1'], serial, params, block_bytes=300)
+    b = convert_sidecar(store, grid['v1'], parallel, params, block_bytes=300, workers=2)
+    assert a == b and a['unpack_blocks'] > store.n_tiles  # several blocks per tile: offsets move
+    assert _files(serial) == _files(parallel)
+
+
+@pytest.mark.parametrize('workers,detail_edges', [(1, 8), (2, compact.DETAIL_EDGES)])
+def test_direct_v2_prepare_equals_prepare_then_convert(grid, monkeypatch, workers, detail_edges):
+    """`prepare_pages(compact_pages=True)` writes the files `prepare_pages` + `convert_sidecar` write, static
+    tiles included (their traffic columns are rebuilt as zeros for bounds and transit cores)."""
+    monkeypatch.setattr(compact, 'DETAIL_EDGES', detail_edges)
+    store, params, tmp = grid['store'], grid['params'], grid['tmp']
+    ref, direct = tmp / f'wpd-ref-{workers}', tmp / f'wpd-direct-{workers}'
+    convert_sidecar(store, grid['v1'], ref, params)
+    stats = prepare_pages(store, direct, params, fine_bounds=True, snap_index=True, transit_core=True,
+                          compact_pages=True, workers=workers)
+    assert stats['static_cores'] and stats['transit_tiles']
+    assert _files(ref) == _files(direct)
+    assert not (direct / 'details.bin').stat().st_size % 16
+
+
+def test_prepare_bounds_on_a_v2_sidecar(grid):
+    """New bounds computed on a v2 sidecar (its v1 pages gone) equal those computed on the v1 sidecar and then
+    converted; the v1 sidecar the v2 one hard-links its bounds from is not touched."""
+    from opennav.tiles.native_pages import prepare_bounds
+    store, params, tmp = grid['store'], grid['params'], grid['tmp']
+    v1 = tmp / 'wpd-v1-rebound'
+    shutil.copytree(grid['v1'], v1)
+    v2 = tmp / 'wpd-v2-rebound'
+    convert_sidecar(store, v1, v2, params)
+    before = _files(v1)
+    a = prepare_bounds(store, v2, params, cell_deg=0.004)
+    assert _files(v1) == before
+    prepare_bounds(store, v1, params, cell_deg=0.004)
+    ref = tmp / 'wpd-v2-ref'
+    convert_sidecar(store, v1, ref, params)
+    assert a['bound_groups'] and _files(ref) == _files(v2)
+    # and the routes on it are those of the v1 sidecar
+    r1 = NativeTileRouter(store, params, pages=v1)
+    r2 = NativeTileRouter(store, params, pages=v2)
+    compared = 0
+    for origin, destination, when, traffic in _queries(random.Random(4), 16):
+        source, target = r1.snap(*origin), r1.snap(*destination)
+        try:
+            want = r1.search(source, target, when, traffic=traffic)
+        except SnapError:
+            continue
+        got = r2.search(source, target, when, traffic=traffic)
+        assert got.edges == want.edges and got.cost == want.cost
+        compared += 1
+    assert compared >= 8
+
+
+def test_prepare_bounds_on_v2_fails_closed(grid):
+    from opennav.tiles.native_pages import prepare_bounds
+    store, params, tmp = grid['store'], grid['params'], grid['tmp']
+    v2 = tmp / 'wpd-v2-corrupt'
+    convert_sidecar(store, grid['v1'], v2, params)
+    data = bytearray((v2 / 'details.bin').read_bytes())
+    data[len(data) // 2] ^= 1
+    (v2 / 'details.bin').unlink()  # a hard link may share it with another sidecar: replace, do not edit
+    (v2 / 'details.bin').write_bytes(bytes(data))
+    with pytest.raises(TileIntegrityError):
+        prepare_bounds(store, v2, params, cell_deg=0.004)
+
+
 def test_snap_v2_sidecar_of_a_compact_sidecar_keeps_every_file(grid, monkeypatch):
     """`benchmarks.snap_v2 sidecar` on a compact (v2) sidecar: every file but snap.bin is carried over (details.bin
     too, which an earlier version dropped), the parallel writer keeps tile order, and the routes are unchanged."""

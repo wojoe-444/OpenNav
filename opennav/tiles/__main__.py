@@ -1,5 +1,6 @@
 """python -m opennav.tiles build SEGMENTS.parquet OUT_DIR [--tile-edges N] [--profile car@1|hgv@1]
                        | build-streaming SEGMENTS OUT_DIR [--workers N] [--memory-mb MB] [--national ...]
+                                       [--snap-order]
                        | verify PKG_DIR | measure ..."""
 from __future__ import annotations
 
@@ -70,6 +71,9 @@ def main(argv=None) -> int:
     s.add_argument("--data-version", default=None)
     s.add_argument("--keep-work", action="store_true")
     s.add_argument("--profile", choices=["car@1", "hgv@1"], default="car@1")
+    s.add_argument("--snap-order", action="store_true",
+                   help="also write the snap-order sidecar (snap-order/, 4 bytes per edge): exact snap tie order, "
+                        "the same files as snap.write_snap_order(build_graph(SEGMENTS)) without the graph")
     v = sub.add_parser("verify", help="check the manifest hash chain and every tile's SHA-256 (offline)")
     v.add_argument("package")
     a = ap.parse_args(argv)
@@ -84,7 +88,8 @@ def main(argv=None) -> int:
             m = build_tiles_streaming(a.parquet, a.out, tile_target_edges=a.tile_edges, workers=a.workers,
                                       memory_mb=a.memory_mb, work_dir=a.work_dir, order=a.order, traffic=a.traffic,
                                       anchors=a.anchor, national=a.national, data_version=a.data_version,
-                                      keep_work=a.keep_work, profile=a.profile)
+                                      keep_work=a.keep_work, profile=a.profile,
+                                      snap_order=a.snap_order)
             print(f"built {m['totals']['tiles']} tiles, data_version {m['data_version']}, "
                   f"stages {m['build_stats']['timings_s']}")
         else:

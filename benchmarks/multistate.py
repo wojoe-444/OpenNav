@@ -100,7 +100,8 @@ def prepare(args):
                                log=log)
     else:
         stats = prepare_pages(store, args.pages, fine_bounds=args.fine_bounds, snap_index=True, transit_core=True,
-                              bounds_cell_deg=args.bounds_cell, bounds_limits=limits, workers=args.workers, log=log)
+                              bounds_cell_deg=args.bounds_cell, bounds_limits=limits, workers=args.workers, log=log,
+                              compact_pages=args.compact)
     files = {f.name: f.stat().st_size for f in Path(args.pages).iterdir()}
     info = proc.memory_info()
     return dict(wall_s=time.perf_counter() - t0, cpu_s=time.process_time() - c0, tiles=store.n_tiles,
@@ -124,7 +125,7 @@ def compact_sidecar(args):
     log(f"landmarks: {landmarks}")
     if args.components:
         log(f"components: {prepare_components(store, args.src, log=log)}")
-    stats = convert_sidecar(store, args.src, args.dst, log=log)
+    stats = convert_sidecar(store, args.src, args.dst, log=log, workers=args.workers)
     files = {f.name: f.stat().st_size for f in Path(args.dst).iterdir()}
     info = proc.memory_info()
     return dict(wall_s=time.perf_counter() - t0, cpu_s=time.process_time() - c0, tiles=store.n_tiles,
@@ -925,7 +926,12 @@ def main(argv=None):
         p.add_argument("--max-groups", type=int, default=8192)
         p.add_argument("--max-arcs", type=int, default=500_000)
         p.add_argument("--workers", type=int, default=1)
+        if name == "prepare":
+            p.add_argument("--compact", action="store_true",
+                           help="write the compact (v2) sidecar directly: the files prepare + compact write, "
+                                "without the v1 pages and transit chunks")
     p = sub.add_parser("compact", help="landmarks for a v1 sidecar, then a compact (v2) copy")
+    p.add_argument("--workers", type=int, default=1, help="processes for the conversion (same bytes as 1)")
     p.add_argument("pkg"); p.add_argument("src"); p.add_argument("dst")
     p.add_argument("--landmarks", type=int, default=8, help="landmark count written to SRC first (0: none)")
     p.add_argument("--no-components", dest="components", action="store_false",
