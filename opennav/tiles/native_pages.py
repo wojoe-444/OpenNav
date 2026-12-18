@@ -8,8 +8,10 @@ from dataclasses import asdict
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from types import SimpleNamespace
+import warnings
 import weakref
 
 import numpy as np
@@ -18,7 +20,7 @@ from ..engine.profile import CostModel, Params, _vec
 from .manifest import manifest_hash
 from .fileio import BoundedReader
 from .format import decode_tile, encode_tile, layout_columns, tile_layout
-from .keys import NONE32, TileIntegrityError, TileMismatchError, sha256_bytes
+from .keys import NONE32, TileError, TileIntegrityError, TileMismatchError, sha256_bytes
 from .snap_pages import INDEX_KEY as SNAP_INDEX_KEY, snap_page_parts, write_snap_parts
 from . import compact
 
@@ -117,23 +119,28 @@ BOUND_LIMITS = dict(max_tiles=8192, max_ghosts=250_000, max_groups=8192, max_arc
 LANDMARKS = 8
 
 
-def _bounds_graph(library, columns, n_tiles):
-    """A Rust `BoundsGraph` handle for decoded `bounds.bin` columns (the caller frees it)."""
+def _bounds_graph(library, columns, n_tiles, compact=False):
+    """A Rust `BoundsGraph` handle for decoded `bounds.bin` columns (the caller frees it). With `compact` (and a
+    library that has it) the graph keeps its weights as rounded-down f32: half the weight bytes, still exact
+    routes (see `BoundsGraph::compact`). Returns (handle, whether the weights are f32)."""
     handle = ct.c_void_p()
     indptr = np.ascontiguousarray(columns['indptr'], dtype=np.int32)
     indices = np.ascontiguousarray(columns['indices'], dtype=np.int32)
     bdata = np.ascontiguousarray(columns['data'], dtype=np.float64)
     lookup = np.ascontiguousarray(columns['lookup'], dtype=np.int32)
     sizes = np.ascontiguousarray(columns['sizes'], dtype=np.uint32)
-    rc = library.opennav_tiles_bounds_graph_new_v1(
-        len(columns['owners']), sizes.ctypes.data, n_tiles,
-        lookup.ctypes.data if len(lookup) else 0, len(lookup),
-        indptr.ctypes.data, indices.ctypes.data if len(indices) else 0,
-        bdata.ctypes.data if len(bdata) else 0, len(bdata), ct.byref(handle),
-    )
+    args = (len(columns['owners']), sizes.ctypes.data, n_tiles,
+            lookup.ctypes.data if len(lookup) else 0, len(lookup),
+            indptr.ctypes.data, indices.ctypes.data if len(indices) else 0,
+            bdata.ctypes.data if len(bdata) else 0, len(bdata))
+    done = ct.c_uint32(0)
+    if compact and hasattr(library, 'opennav_tiles_bounds_graph_new_v2'):
+        rc = library.opennav_tiles_bounds_graph_new_v2(*args, 1, ct.byref(done), ct.byref(handle))
+    else:
+        rc = library.opennav_tiles_bounds_graph_new_v1(*args, ct.byref(handle))
     if rc != 0:
         raise TileIntegrityError('invalid native bounds graph')
-    return handle
+    return handle, bool(done.value)
 
 
 def _landmark_blob(bounds_blob, count, library=None):
@@ -152,7 +159,7 @@ def _landmark_blob(bounds_blob, count, library=None):
         return None
     _, columns = decode_tile(bounds_blob)
     n_groups = len(columns['owners'])
-    handle = _bounds_graph(lib, columns, len(columns['sizes']))
+    handle, _ = _bounds_graph(lib, columns, len(columns['sizes']))  # landmarks: on the stored weights
     try:
         ids = np.zeros(count, dtype=np.uint32)
         table = np.zeros(n_groups * 2 * count, dtype=np.uint32)
@@ -182,6 +189,182 @@ def _write_landmarks(directory, index, bounds_blob, count, library, stats):
     index['landmarks'] = [len(blob), sha256_bytes(blob)]
     stats['landmarks'] = int(decode_tile(blob)[0]['count'])
     stats['landmark_bytes'] = len(blob)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Weak components of the search graph (`components.bin`, WP1.2): a trip whose start edges and target edges lie
+# in different weakly connected components has no route, and the router says so before it searches. Without
+# this a trip from or to a small road island searched until the whole main component (or the bound graph) was
+# exhausted. The search graph's nodes are edges and ghost slots; its links are exactly the moves the search
+# makes: a turn (slot -> local edge, `arc_off`/`arc_out`) and an edge's arrival at its head slot (`dst_tile`,
+# `dst_slot`, in its own tile or as a ghost of the next tile). Every route is a chain of such links, so it
+# never joins two components: the test is exact. Links whose cost is infinite are kept (coarser, still exact).
+#
+# Format: one checked columnar blob (`encode_tile`). The largest component (by edges) is component 0. Per tile
+# `default` is the component of the tile's largest local part, and `off`/`edge`/`comp` list (sorted by edge)
+# the other edges whose component differs from `default`. On a road network that is a few bytes per island
+# edge, so the whole table is held in memory.
+# ---------------------------------------------------------------------------------------------------------
+
+COMPONENTS_FILE = 'components.bin'
+
+
+def _tile_components(tile):
+    """Local weak components of one package tile's search graph, compactly: (edges, label count, edge count per
+    label, the label most edges have, (edge, label) of the other edges, labels of the ghost slots, exits).
+    `exits` holds (local label, head tile, head slot) of every edge that leaves the tile."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    c = tile.c
+    n_edges, n_slots = int(tile.n_edges), int(tile.n_edges + tile.n_ghosts)
+    off = np.asarray(c['arc_off'], dtype=np.int64)
+    tails = np.repeat(np.arange(n_slots, dtype=np.int64), np.diff(off))
+    heads_tile = np.asarray(c['dst_tile'], dtype=np.int64)
+    heads_slot = np.asarray(c['dst_slot'], dtype=np.int64)
+    linked = heads_slot != NONE32
+    inner = linked & (heads_tile == tile.id)
+    rows = np.concatenate((tails, np.flatnonzero(inner)))
+    cols = np.concatenate((np.asarray(c['arc_out'], dtype=np.int64), heads_slot[inner]))
+    if n_slots:
+        graph = coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(n_slots, n_slots)).tocsr()
+        n_labels, labels = connected_components(graph, directed=True, connection='weak')
+    else:
+        n_labels, labels = 0, np.zeros(0, dtype=np.int64)
+    labels = labels.astype(np.uint32)
+    sizes = np.bincount(labels[:n_edges], minlength=n_labels).astype(np.int64)
+    major = int(np.argmax(sizes)) if n_edges else 0
+    other = np.flatnonzero(labels[:n_edges] != major).astype(np.uint32)
+    out = np.flatnonzero(linked & ~inner)
+    exits = (labels[out], heads_tile[out].astype(np.uint32), heads_slot[out].astype(np.uint32))
+    return (n_edges, int(n_labels), sizes, major, other, labels[other], labels[n_edges:].copy(), exits)
+
+
+def _components_blob(parts):
+    """`components.bin` from every tile's `_tile_components` (tile order). Deterministic."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    n_tiles = len(parts)
+    edges_of = np.array([part[0] for part in parts], dtype=np.int64)
+    base = np.concatenate(([0], np.cumsum([part[1] for part in parts]))).astype(np.int64)
+    total = int(base[-1])
+    rows, cols = [np.arange(total, dtype=np.int64)], [np.arange(total, dtype=np.int64)]
+    for tile, part in enumerate(parts):
+        lab, head, slot = part[7]
+        if not len(lab):
+            continue
+        rows.append(base[tile] + lab.astype(np.int64))
+        target = np.empty(len(lab), dtype=np.int64)
+        for h in np.unique(head).tolist():  # a head slot is a ghost of tile h: its label is a ghost label
+            sel = head == h
+            ghost = slot[sel].astype(np.int64) - edges_of[h]
+            if h >= n_tiles or np.any(ghost < 0) or np.any(ghost >= len(parts[h][6])):
+                raise TileIntegrityError(f'tile {tile}: an exit does not arrive at a ghost slot of tile {h}')
+            target[sel] = base[h] + parts[h][6][ghost]
+        cols.append(target)
+    rows, cols = np.concatenate(rows), np.concatenate(cols)
+    graph = coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(total, total)).tocsr()
+    n_comp, comp_of = connected_components(graph, directed=True, connection='weak')
+    sizes = np.concatenate([part[2] for part in parts]) if total else np.zeros(0, dtype=np.int64)
+    edge_counts = np.bincount(comp_of, weights=sizes, minlength=n_comp).astype(np.int64) if total else sizes
+    # the largest component (by edges) becomes 0; the others keep their (deterministic) order after it
+    giant = int(np.argmax(edge_counts)) if n_comp else 0
+    order = np.arange(n_comp, dtype=np.int64)
+    order[giant], order[:giant] = 0, order[:giant] + 1
+    comp_of = order[comp_of]
+    default = np.zeros(n_tiles, dtype=np.uint32)
+    off = np.zeros(n_tiles + 1, dtype=np.uint64)
+    edges, comps = [], []
+    for tile, (n_edges, _, _, major, other, other_lab, _, _) in enumerate(parts):
+        listed = 0
+        if n_edges:
+            default[tile] = comp_of[base[tile] + major]
+            comp = comp_of[base[tile] + other_lab.astype(np.int64)]
+            keep = comp != default[tile]
+            edges.append(other[keep].astype(np.uint32))
+            comps.append(comp[keep].astype(np.uint32))
+            listed = int(keep.sum())
+        off[tile + 1] = off[tile] + listed
+    edges = np.concatenate(edges) if edges else np.zeros(0, dtype=np.uint32)
+    comps = np.concatenate(comps) if comps else np.zeros(0, dtype=np.uint32)
+    header = dict(kind='components', tiles=n_tiles, components=int(n_comp),
+                  giant_edges=int(edge_counts[giant]) if n_comp else 0, listed_edges=int(len(edges)))
+    return encode_tile(header, dict(default=default, off=off, edge=edges, comp=comps))
+
+
+def _write_components(directory, index, parts, stats):
+    (directory / COMPONENTS_FILE).unlink(missing_ok=True)
+    index.pop('components', None)
+    blob = _components_blob(parts)
+    (directory / COMPONENTS_FILE).write_bytes(blob)
+    index['components'] = [len(blob), sha256_bytes(blob)]
+    header = decode_tile(blob)[0]
+    stats.update(components=header['components'], component_listed_edges=header['listed_edges'],
+                 component_bytes=len(blob))
+
+
+def _components_task(task):
+    root, owner = task
+    return _tile_components(_worker_store(root).load(owner))
+
+
+def prepare_components(store, directory, params=None, *, workers=1, log=None):
+    """(Re)compute only `components.bin` of an existing sidecar from the package tiles (offline; no router may
+    have the sidecar open). Every tile is read once. Returns the statistics."""
+    params = params or Params.load()
+    directory = Path(directory)
+    index = _read_index(store, directory, params)
+    stats = {}
+    if workers > 1:
+        pool = _pool(workers)
+        try:
+            parts = list(_ordered(pool, _components_task,
+                                  ((str(store.root), owner) for owner in range(store.n_tiles)), workers))
+        finally:
+            pool.shutdown(cancel_futures=True)
+    else:
+        parts = []
+        for owner in range(store.n_tiles):
+            parts.append(_tile_components(store.load(owner)))
+            if log and (owner + 1) % 200 == 0:
+                log(f'components: {owner + 1}/{store.n_tiles}')
+    _write_components(directory, index, parts, stats)
+    _publish_index(directory, index)
+    return stats
+
+
+class _Components:
+    """The loaded `components.bin`: the weak component of any (tile, local edge), O(log) per lookup."""
+
+    def __init__(self, blob, n_tiles):
+        header, columns = decode_tile(blob)
+        default, off = columns.get('default'), columns.get('off')
+        edge, comp = columns.get('edge'), columns.get('comp')
+        if (header.get('kind') != 'components' or header.get('tiles') != n_tiles or default is None
+                or off is None or edge is None or comp is None or default.shape != (n_tiles,)
+                or off.shape != (n_tiles + 1,) or int(off[0]) != 0 or int(off[-1]) != len(edge)
+                or len(edge) != len(comp) or np.any(np.diff(off.astype(np.int64)) < 0)):
+            raise TileIntegrityError('invalid weak component table')
+        # copies: the blob is dropped (the table is a few bytes per island edge)
+        self.default = default.astype(np.uint32)
+        self.off = off.astype(np.int64)
+        self.edge = edge.astype(np.uint32)
+        self.comp = comp.astype(np.uint32)
+        self.count = int(header['components'])
+        self.nbytes = self.default.nbytes + self.off.nbytes + self.edge.nbytes + self.comp.nbytes
+
+    def of(self, tile, local):
+        a, b = int(self.off[tile]), int(self.off[tile + 1])
+        if a != b:
+            i = a + int(np.searchsorted(self.edge[a:b], local))
+            if i < b and int(self.edge[i]) == local:
+                return int(self.comp[i])
+        return int(self.default[tile])
+
+    def disjoint(self, sources, targets):
+        """True when no (tile, local) of `sources` shares a component with one of `targets`: no route."""
+        if not sources or not targets:
+            return False
+        return not ({self.of(t, l) for t, l in sources} & {self.of(t, l) for t, l in targets})
 
 
 def _groups(tile, fine, cell_deg=None):
@@ -599,11 +782,12 @@ def _bounds_wanted(store, limits):
             and sum(tile['ghosts'] for tile in store.tiles) <= limits['max_ghosts'])
 
 
-def _tile_parts(store, owner, params, fine_bounds, cell_deg, snap_index, want_groups):
+def _tile_parts(store, owner, params, fine_bounds, cell_deg, snap_index, want_groups, want_components=False):
     tile = store.load(owner)
     snap = snap_page_parts(tile) if snap_index else None
     groups = _groups(tile, fine_bounds, cell_deg) if want_groups else None
-    return _encode(tile, params), snap, groups
+    parts = _tile_components(tile) if want_components else None
+    return _encode(tile, params), snap, groups, parts
 
 
 def _tile_parts_task(task):
@@ -618,8 +802,11 @@ def _groups_task(task):
 
 def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_index=False,
                   transit_core=False, library=None, bounds_cell_deg=None, bounds_limits=None, workers=1, log=None,
-                  landmarks=LANDMARKS):
+                  landmarks=LANDMARKS, components=True):
     """Write a new immutable sidecar directory, publishing its index last.
+
+    With `components` (default) it also writes `components.bin`, the weak components of the search graph:
+    a trip between two components fails before it searches (see `_tile_components`).
 
     The optional lower-bound graph groups each tile's incoming ghosts by geographic cells of 0.01 degree
     (0.005 with `fine_bounds`) and is skipped above `BOUND_LIMITS`. For multi-state packages pass a coarser
@@ -641,7 +828,8 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
     groups = [] if _bounds_wanted(store, bounds_limits) else None
     if snap_index:
         index[SNAP_INDEX_KEY] = []
-    args = (params, fine_bounds, bounds_cell_deg, snap_index, groups is not None)
+    args = (params, fine_bounds, bounds_cell_deg, snap_index, groups is not None, bool(components))
+    component_parts = [] if components else None
     pool = _pool(workers) if workers > 1 else None
     if pool is not None:
         parts = _ordered(pool, _tile_parts_task, ((str(store.root), owner, *args) for owner in range(store.n_tiles)),
@@ -651,7 +839,9 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
     snap_file = (directory / 'snap.bin').open('xb') if snap_index else nullcontext()
     try:
         with snap_file as blocks, (directory / 'pages.bin').open('xb') as stream:
-            for owner, (data, snap, tile_groups) in enumerate(parts):
+            for owner, (data, snap, tile_groups, tile_parts) in enumerate(parts):
+                if component_parts is not None:
+                    component_parts.append(tile_parts)
                 if blocks is not None:
                     index[SNAP_INDEX_KEY].append(write_snap_parts(owner, *snap, blocks))
                 if groups is not None:
@@ -665,6 +855,9 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
         if pool is not None:
             pool.shutdown(cancel_futures=True)
     stats = dict(page_reads=0, page_bytes_read=0)
+    if component_parts is not None:
+        _write_components(directory, index, component_parts, stats)
+        del component_parts
     if groups is None:
         stats['bounds_skipped'] = 'tile or ghost count above limits'
     else:
@@ -881,34 +1074,81 @@ class QueryPages:
         self._pages_fin = None
         self._transit_stream = None
         self._transit_fin = None
-        self.bound_bytes = 0
+        self.bound_bytes = 0          # bounds.bin size: what the page budget is charged (>= the one copy kept)
+        self.bound_memory_bytes = 0   # bytes the loaded bound graph holds (one copy: Rust, or Python if no library)
+        self.bounds_f32 = False
+        self.bounds_skipped = self.landmarks_skipped = None
         self.landmarks = self.landmark_bytes = 0
+        self.n_groups = 0
         self.bounds_handle = None
         self._bounds_fin = None
-        if 'bounds' in index and index['bounds'][0] <= budget:
+        if 'bounds' in index:
             size, digest = index['bounds']
-            with BoundedReader(self.directory / 'bounds.bin') as stream:
-                data = stream.read(size + 1)
+            if size > budget:
+                self.bounds_skipped = (f'bounds.bin ({size} bytes) is larger than the page budget ({budget} bytes)')
+            else:
+                self._load_bounds(store, index, library, size, digest, budget)
+        for reason in (self.bounds_skipped, self.landmarks_skipped):
+            if reason is None:
+                continue
+            # Never silent (WP1.1): routes are the same without bounds or landmarks, but long trips cost several
+            # times more CPU. OPENNAV_REQUIRE_BOUNDS=1 makes it an error (measurement runs: --require-bounds).
+            message = f'{reason}; routes are unchanged but long trips get much slower. Raise the cache budget.'
+            if os.environ.get('OPENNAV_REQUIRE_BOUNDS', '') not in ('', '0'):
+                raise TileError(message)
+            warnings.warn(message, RuntimeWarning, stacklevel=3)
+        # Weak components (optional, a few bytes per island edge): unreachable trips fail before they search.
+        self.components = None
+        if 'components' in index:
+            size, digest = index['components']
+            try:
+                with BoundedReader(self.directory / COMPONENTS_FILE) as stream:
+                    data = stream.read(size + 1)
+            except OSError as error:
+                raise TileIntegrityError(f'the index lists {COMPONENTS_FILE}, which cannot be read') from error
             if len(data) != size or sha256_bytes(data) != digest:
-                raise TileIntegrityError('invalid native bounds digest')
-            _, columns = decode_tile(data)
-            self.owners = columns['owners']
-            self.lookup = columns['lookup']
-            self.sizes = columns['sizes']
-            expected = [(tile['edges'], tile['ghosts']) for tile in store.tiles]
-            if (self.sizes.dtype != np.uint32 or not self.sizes.flags.aligned or not self.sizes.flags.c_contiguous
-                    or not np.array_equal(self.sizes, expected)
-                    or self.lookup.shape != (sum(row[1] for row in expected),)):
-                raise TileIntegrityError('invalid native bound dimensions')
+                raise TileIntegrityError('invalid weak component digest')
+            self.components = _Components(data, store.n_tiles)
+            del data
+
+    def _load_bounds(self, store, index, library, size, digest, budget):
+        """Read and check `bounds.bin`, and keep one copy of the bound graph: the Rust `BoundsGraph` when the
+        library has the v2 kernel (the decoded file is dropped), else the Python arrays of the legacy solver."""
+        with BoundedReader(self.directory / 'bounds.bin') as stream:
+            data = stream.read(size + 1)
+        if len(data) != size or sha256_bytes(data) != digest:
+            raise TileIntegrityError('invalid native bounds digest')
+        _, columns = decode_tile(data)
+        sizes, lookup = columns['sizes'], columns['lookup']
+        expected = [(tile['edges'], tile['ghosts']) for tile in store.tiles]
+        if (sizes.dtype != np.uint32 or not sizes.flags.aligned or not sizes.flags.c_contiguous
+                or not np.array_equal(sizes, expected) or lookup.shape != (sum(row[1] for row in expected),)):
+            raise TileIntegrityError('invalid native bound dimensions')
+        self.n_groups = len(columns['owners'])
+        self.bound_bytes = size
+        native = (library is not None and hasattr(library, 'opennav_tiles_bounds_graph_new_v1')
+                  and hasattr(library, 'opennav_tiles_v2_begin_v1'))
+        if not native:  # legacy solver (`bounds`): Python keeps the graph
+            self.owners, self.lookup, self.sizes = columns['owners'], lookup, sizes
             self.reverse = (columns['data'], columns['indices'], columns['indptr'])  # CSR parts; v1 `bounds` only
-            self.bound_bytes = size
-            if library is not None and hasattr(library, 'opennav_tiles_bounds_graph_new_v1'):
-                handle = _bounds_graph(library, columns, len(expected))
-                self.bounds_handle = handle
-                self._bounds_fin = weakref.finalize(self, library.opennav_tiles_bounds_graph_free_v1, handle)
-                if 'landmarks' in index and hasattr(library, 'opennav_tiles_bounds_graph_set_landmarks_v1') \
-                        and size + index['landmarks'][0] <= budget:
-                    self._load_landmarks(library, index, digest, len(self.owners))
+            self._bounds_data = data
+            self.bound_memory_bytes = size
+            return
+        weights = os.environ.get('OPENNAV_BOUND_WEIGHTS', 'f32')
+        if weights not in ('f32', 'f64'):
+            raise ValueError(f"OPENNAV_BOUND_WEIGHTS must be 'f32' or 'f64', not {weights!r}")
+        handle, self.bounds_f32 = _bounds_graph(library, columns, len(expected), compact=weights == 'f32')
+        self.bounds_handle = handle
+        self._bounds_fin = weakref.finalize(self, library.opennav_tiles_bounds_graph_free_v1, handle)
+        del columns, sizes, lookup, data  # the Rust graph is the only copy
+        if 'landmarks' in index and hasattr(library, 'opennav_tiles_bounds_graph_set_landmarks_v1'):
+            if size + index['landmarks'][0] <= budget:
+                self._load_landmarks(library, index, digest, self.n_groups)
+            else:
+                self.landmarks_skipped = (f"landmarks.bin ({index['landmarks'][0]} bytes) and bounds.bin do not fit "
+                                          f'the page budget ({budget} bytes)')
+        bytes_fn = getattr(library, 'opennav_tiles_bounds_graph_bytes_v1', None)
+        self.bound_memory_bytes = int(bytes_fn(handle)) if bytes_fn is not None else size + self.landmark_bytes
 
     def _load_landmarks(self, library, index, bounds_digest, n_groups):
         size, digest = index['landmarks']

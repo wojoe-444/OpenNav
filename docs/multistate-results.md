@@ -614,3 +614,126 @@ remains are snap ties, which a snap-order sidecar would settle; see above for wh
   9.5 GB. Nationally (package about 39 GB, so about 6.3x this one), that is roughly 12 GB more.
   After conversion, v1's `pages.bin` and `transit.bin` can be deleted: v2 does not read them, and the hard
   links keep snap, bounds and landmarks. But `bounds` (re-preparing the bound graph) needs a v1 sidecar.
+
+## 12. Kernel memory, island trips and path-check reads (WP1)
+
+Same package and v2 sidecar as section 11 (`ms2-pkg`, `ms2-pages-v2`, read-only). The new run adds one file,
+`components.bin`, in a separate sidecar directory that hard-links every other file. Details of each change are in
+[native/tiles.md](../native/tiles.md).
+
+1. **One bound-graph copy, rounded-down f32 weights (WP1.1).**
+   - Before: the bound graph was held twice: the decoded Python arrays plus a scipy CSR, and the Rust copy.
+     The budget charged it once.
+   - Now Rust holds the only copy. Its weights are rounded *down* to f32, so they are still lower bounds.
+     If any weight would round below its landmark floor (`floor(w*16)/16`), the graph stays f64.
+   - `OPENNAV_BOUND_WEIGHTS=f64` keeps f64.
+   - Bounds or landmarks that do not fit the budget are no longer dropped silently. They raise a `RuntimeWarning`,
+     or a `TileError` under `OPENNAV_REQUIRE_BOUNDS=1`.
+2. **Weak components (WP1.2, `components.bin`).** These are the edge-level weak components of the search graph.
+   A trip whose source and target edges share no component is refused before any page is read. Note that the
+   review's proposal, a component id per bound group, cannot do this, because a coarse group can merge an island
+   with the mainland.
+3. **Reusable query workspace (WP1.3).**
+   - `opennav_tiles_v2_reset_v1` reuses one `QueryV2` per thread, and only touched entries are cleared between
+     queries.
+   - Labels shrink from 48 to 32 B.
+   - `resolve_tile` no longer allocates a HashMap per call.
+4. **Path check (G4 runtime guard).**
+   - `PathChecker` now makes one pass in route order, so each tile is read once per visit instead of twice
+     (once for edges, once for turns).
+   - `sample:N` checks one route in N, uniformly. Before, the first route of every process was always checked.
+     In a short multi-worker run, that cost a long-trip check per worker and dominated the reads.
+
+**Exactness.** On the 2,400 G7a trips, against the base run (`benchmarks.multistate compare`):
+- **f32 weights:** 2,395 / 2,395 routable trips identical, `path_diff 0`, `numeric_diff 0`, ETA deviation max 0.
+  The same 5 `no_route` trips (ids 75, 1088, 1569, 1677, 2092) are now all refused by components, with 0 page
+  bytes. `states` differs on 3 long trips (ids 184, 1276, 1638: +1 to +23 labels), because the f32 bounds are a
+  little looser.
+- **f64 weights (`OPENNAV_BOUND_WEIGHTS=f64`):** `states` and expansions are identical on all 2,395 trips.
+- **Tests:**
+  - `tests/test_native_wp1.py`: components refuse exactly the unreachable trips; a reused workspace matches a
+    fresh one, including after a search-limit error; f32 matches f64.
+  - `tests/test_tile_gates.py`: the one-pass check returns the same messages as the two-pass check on good and
+    forged routes.
+  - `cargo test` checks that f32 rounds down and that `LabelV2` is 32 B.
+  - Full suite: 1,304 passed, 23 skipped.
+
+**Measurement method.** Frozen copies of the code and DLL; interleaved runs in the same order as section 11.
+
+### G7a: three interleaved pairs (2,400 trips, 200 MB page budget)
+
+| Run | Host busy | Mean CPU ms/trip | Local / regional / long ms | p99 latency ms | Cold start | Bytes/trip | Loaded RSS | Peak working set |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| base-1 | 67 % | 39.2 | 25.0 / 32.3 / 63.8 | 149 | 2.5 s | 1,701,731 | 157 MB | 462 MB |
+| **new-1** | 51 % | **34.8** | 22.7 / 28.5 / 56.1 | 123 | 2.7 s | 1,699,747 | **120 MB** | **420 MB** |
+| base-2 | 45 % | 37.5 | 24.7 / 30.7 / 60.3 | 132 | 2.4 s | 1,701,731 | 157 MB | 461 MB |
+| **new-2** | 44 % | **33.2** | 21.3 / 27.1 / 54.1 | 127 | 2.8 s | 1,699,747 | 121 MB | 422 MB |
+| base-3 | 44 % | 34.6 | 21.9 / 27.7 / 57.4 | 125 | 2.2 s | 1,701,731 | 157 MB | 462 MB |
+| **new-3** | 42 % | **34.1** | 22.2 / 28.1 / 54.8 | 120 | 2.3 s | 1,699,747 | 120 MB | 420 MB |
+
+- **Base** is `4a30515` (#126). #122, which landed while this work was in progress, does not touch the kernel.
+- **Mean CPU** is 37.1 → 34.0 ms/trip (about −8 %). Long trips are 60.5 → 55.0 ms (about −9 %). In pair 3, the
+  least loaded pair, the mean gain is only 1.5 %, so read the CPU gain as about 2-9 %.
+- **Bytes per trip** change by −2 KB: the 5 refused trips no longer read pages.
+- **Memory:**
+  - Resident memory after load falls by 37 MB. That is the second bound-graph copy plus f32 weights. The bound
+    graph is now 23.7 MB in memory (4.4 MB of it landmarks), against about 61 MB before (`bounds.bin` itself is
+    28.4 MB).
+  - The peak working set falls by 41 MB.
+
+### Stress set (60 adversarial trips, `stress-trips.csv`: 20 coastal long, 20 into islands, 20 out of islands)
+
+| | Base | New |
+|---|---:|---:|
+| island_in, mean / max CPU ms | 85.9 / 1,297 | **11.7 / 16** (all 20 refused, 0 page bytes) |
+| island_out, mean CPU ms | 39.1 | **8.6** (all 20 refused, 0 page bytes) |
+| coast long (1,154-1,391 km, run alone), mean CPU ms, 2 runs | 207.0 / 206.2 | 194.5 / 193.0 |
+| coast long, bytes/trip | 3.41 MB | 3.41 MB |
+| mixed run: bytes/trip | 2.28 MB | 1.31 MB |
+
+- **The 1,297 ms trip** was one island trip that read 36.6 MB before failing.
+- **Coast runs** were run alone because, in a mixed run, island trips no longer warm the LRU for them.
+
+### Routing reads with two workers (`opennav tiles measure --meter none`, 200 G7a trips, 150 MB budget)
+
+| | Base (`ef61629`, #122) | New |
+|---|---:|---:|
+| routing bytes, worker 0 / worker 1 | 303 / 774 MB | 225 / 214 MB |
+| **bytes per trip** | **5.38 MB** | **2.19 MB** |
+| package tile reads (path check) | 1 check per worker (first route) | none (200 < 1000 routes) |
+| mean CPU ms/trip | 45.1 | 35.8 |
+
+- **Per-file attribution (new):**
+
+  | File | Share of new reads |
+  |---|---:|
+  | `pages.bin` | 38 % |
+  | `transit.bin` | 33 % |
+  | `details.bin` | 16 % |
+  | `snap.bin` | 12 % (about 125 KB per snap with v1 snap blocks) |
+
+  It is reported in `file_io_routing.by_file`.
+- **One check of a long trip:**
+  - 5 coastal trips of 1,150-1,390 km read 1,304 tiles (4.80 GB) with the two-pass check through its 16 MB cache,
+    and 654 tiles (2.41 GB) with the one-pass check. That is about 480 MB per checked long trip.
+  - At `sample:1000`, that is about 0.5 MB per trip for a long check, amortized.
+  - With `all` (tests, gate runs), each long trip still reads its tiles once.
+
+### National projection (*estimate*, not measured)
+
+- **Memory per worker.**
+  - The bound graph scales with groups; assume about 6.3x this package, as in section 11.
+  - That is about 150 MB in Rust for bounds and landmarks, against about 385 MB before (two copies plus scipy).
+    About 235 MB less per worker.
+  - Per-query scratch:
+    - Before: about 17 B per bound group, allocated per trip. That is about 7 MB per trip at about 435 k groups.
+    - Now it is allocated once per thread and cleared in O(touched).
+- **CPU.** About −2 to −9 % on section 11's national mean of 47-68 ms gives about **44-66 CPU-ms/trip**. Island
+  and ferry-cut trips are refused in about 10 ms, so the tail is better. 100,000 trips on 2 vCPUs: about
+  2,200-3,300 s.
+- **Bytes.**
+  - Unchanged for routed trips: about 1.8-2.2 MB/trip.
+  - The path check adds about 0.2-0.5 MB/trip, amortized at `sample:1000`. Before, it added twice that, plus one
+    forced check per worker.
+- **Disk.** `components.bin` is about 333 KB here and about 2 MB nationally. It takes 28 s to prepare here and
+  about 3 min nationally.

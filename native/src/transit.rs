@@ -212,6 +212,34 @@ unsafe extern "C" fn opennav_tiles_reweight_v1(
 // 2. Persistent Rust BoundsGraph
 // ============================================================================
 
+/// Arc weights of the bound graph: the lower bounds as stored (`F64`), or each rounded down to the next `f32`
+/// (`F32`, a weaker but still valid lower bound; see `BoundsGraph::compact`).
+enum BoundWeights {
+    F64(Vec<f64>),
+    F32(Vec<f32>),
+}
+
+impl BoundWeights {
+    fn bytes(&self) -> usize {
+        match self {
+            BoundWeights::F64(v) => v.capacity() * 8,
+            BoundWeights::F32(v) => v.capacity() * 4,
+        }
+    }
+}
+
+/// The largest `f32` that is not above `w` (`w` finite, >= 0).
+#[inline]
+fn f32_floor(w: f64) -> f32 {
+    let f = w as f32; // round to nearest
+    if (f as f64) > w {
+        // f > w >= 0, so f > 0 and the next f32 down is one ulp below (bit pattern minus one)
+        f32::from_bits(f.to_bits() - 1)
+    } else {
+        f
+    }
+}
+
 pub struct BoundsGraph {
     n_groups: usize,
     sizes: Vec<[u32; 2]>,
@@ -219,7 +247,7 @@ pub struct BoundsGraph {
     lookup: Vec<i32>,
     indptr: Vec<i32>,
     indices: Vec<i32>,
-    data: Vec<f64>,
+    data: BoundWeights,
     /// Optional landmark (ALT) table: per group `2 * lm_count` values in units of `1 / LM_SCALE` seconds,
     /// `[d(L_0 -> g) .. d(L_k -> g), d(g -> L_0) .. d(g -> L_k)]` on the *forward* bound graph (crossing
     /// direction), computed on weights rounded down to that grid and capped at `u32::MAX`. See `landmarks`.
@@ -268,10 +296,42 @@ impl BoundsGraph {
             lookup: lookup.to_vec(),
             indptr: indptr.to_vec(),
             indices: indices.to_vec(),
-            data: data.to_vec(),
+            data: BoundWeights::F64(data.to_vec()),
             lm_count: 0,
             lm: Vec::new(),
         })
+    }
+
+    /// Store the arc weights as `f32`, each rounded *down* (`f32_floor`): every weight stays a lower bound of
+    /// the one stored, so every settled distance stays a valid lower bound and the search stays exact. Half the
+    /// bytes of the weights. Kept as `f64` (returns false) if some weight's floor would fall below the landmark
+    /// grid's floor of it (`floor(w * LM_SCALE) / LM_SCALE`, which the landmark table was built on): the landmark
+    /// potential stays consistent only for weights at least that. That cannot happen below 2^20 s.
+    fn compact(&mut self) -> bool {
+        let BoundWeights::F64(data) = &self.data else {
+            return true;
+        };
+        let mut out = Vec::with_capacity(data.len());
+        for &w in data {
+            let f = f32_floor(w);
+            if (f as f64) < (w * LM_SCALE).floor() / LM_SCALE {
+                return false;
+            }
+            out.push(f);
+        }
+        self.data = BoundWeights::F32(out);
+        true
+    }
+
+    /// Heap bytes held by this graph (its arrays and the landmark table).
+    fn bytes(&self) -> usize {
+        self.sizes.capacity() * 8
+            + self.ghost_base.capacity() * std::mem::size_of::<usize>()
+            + self.lookup.capacity() * 4
+            + self.indptr.capacity() * 4
+            + self.indices.capacity() * 4
+            + self.data.bytes()
+            + self.lm.capacity() * 4
     }
 
     #[inline]
@@ -307,6 +367,45 @@ unsafe extern "C" fn opennav_tiles_bounds_graph_new_v1(
         *out_handle = Box::into_raw(Box::new(bg));
         Ok(())
     })
+}
+
+/// As `opennav_tiles_bounds_graph_new_v1`; `flags` bit 0 stores the weights as rounded-down `f32`
+/// (`BoundsGraph::compact`; queries only, never a landmark build). `*out_compact` says whether it did.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_bounds_graph_new_v2(
+    n_groups: usize,
+    sizes: *const [u32; 2],
+    n_tiles: usize,
+    lookup: *const i32,
+    n_ghosts: usize,
+    indptr: *const i32,
+    indices: *const i32,
+    data: *const f64,
+    nnz: usize,
+    flags: u32,
+    out_compact: *mut u32,
+    out_handle: *mut *mut BoundsGraph,
+) -> i32 {
+    status(|| {
+        let sizes_s = if n_tiles == 0 { &[] } else { slice::from_raw_parts(sizes, n_tiles) };
+        let lookup_s = if n_ghosts == 0 { &[] } else { slice::from_raw_parts(lookup, n_ghosts) };
+        let indptr_s = slice::from_raw_parts(indptr, n_groups + 1);
+        let indices_s = if nnz == 0 { &[] } else { slice::from_raw_parts(indices, nnz) };
+        let data_s = if nnz == 0 { &[] } else { slice::from_raw_parts(data, nnz) };
+        let mut bg = BoundsGraph::from_slices(n_groups, sizes_s, lookup_s, indptr_s, indices_s, data_s)?;
+        let compact = flags & 1 != 0 && bg.compact();
+        if !out_compact.is_null() {
+            *out_compact = compact as u32;
+        }
+        *out_handle = Box::into_raw(Box::new(bg));
+        Ok(())
+    })
+}
+
+/// Heap bytes held by a bound graph (arrays, landmark table); 0 for a null handle.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_bounds_graph_bytes_v1(handle: *const BoundsGraph) -> u64 {
+    handle.as_ref().map_or(0, |bg| bg.bytes() as u64)
 }
 
 #[no_mangle]
@@ -369,7 +468,10 @@ impl BoundsGraph {
         // The stored CSR is the reverse graph: an arc u -> v of weight w is a crossing from v into u.
         let rev_ptr: Vec<usize> = self.indptr.iter().map(|&x| x as usize).collect();
         let rev_idx: Vec<u32> = self.indices.iter().map(|&x| x as u32).collect();
-        let rev_w: Vec<u64> = self.data.iter().map(|&w| (w * LM_SCALE).floor() as u64).collect();
+        let BoundWeights::F64(data) = &self.data else {
+            return (Vec::new(), Vec::new()); // landmarks are built on the stored weights only (never compact)
+        };
+        let rev_w: Vec<u64> = data.iter().map(|&w| (w * LM_SCALE).floor() as u64).collect();
         let mut fwd_ptr = vec![0usize; n + 1];
         for &v in &rev_idx {
             fwd_ptr[v as usize + 1] += 1;
@@ -507,11 +609,20 @@ fn sub_down(a: f64, b: f64) -> f64 {
 /// Landmark potential of group `g`, cached in `pot` (NaN = not computed yet). `a[l]` is the largest
 /// `d(L_l -> o)` and `b[l]` the smallest `d(o -> L_l)` over the origin groups `o`.
 #[inline]
-fn landmark_potential(pot: &mut [f64], lm: &[u32], k: usize, a: &[i64], b: &[i64], g: usize) -> f64 {
+fn landmark_potential(
+    pot: &mut [f64],
+    touched: &mut Vec<u32>,
+    lm: &[u32],
+    k: usize,
+    a: &[i64],
+    b: &[i64],
+    g: usize,
+) -> f64 {
     let p = pot[g];
     if !p.is_nan() {
         return p;
     }
+    touched.push(g as u32);
     let row = &lm[g * 2 * k..(g + 1) * 2 * k];
     let mut best = 0i64;
     for l in 0..k {
@@ -1567,20 +1678,74 @@ enum LabelParent {
     StartExit { start_tile_idx: u32, exit_edge: u32 },
 }
 
+const PARENT_LABEL: u8 = 0;
+const PARENT_START_DIRECT: u8 = 1;
+const PARENT_START_EXIT: u8 = 2;
+const PARENT_MASK: u8 = 3;
+const LABEL_GHOST: u8 = 4;
+
+/// A search label in 32 bytes (48 before): the parent's kind and the ghost flag share one byte; a `StartExit`
+/// parent (two values) is an index into `QueryV2::start_exits`; the step's kind is `STEP_CORE` exactly when the
+/// label has a core node. Lossless: `parent()` and `step()` give back what was stored.
 #[derive(Clone, Copy)]
 struct LabelV2 {
     cost: f64,
-    parent: LabelParent,
-    step: StepV2,
-    is_ghost: bool,
+    parent: u32,
+    tile: u32,
+    local: u32,
+    slot: u32,
     core_node: u32, // for core internal node, else NONE
+    flags: u8,
+}
+
+impl LabelV2 {
+    #[inline]
+    fn is_ghost(&self) -> bool {
+        self.flags & LABEL_GHOST != 0
+    }
+
+    #[inline]
+    fn step(&self) -> StepV2 {
+        StepV2 {
+            tile: self.tile,
+            local: self.local,
+            slot: self.slot,
+            kind: if self.core_node != NONE { STEP_CORE } else { STEP_FULL },
+        }
+    }
+
+    #[inline]
+    fn parent(&self, exits: &[(u32, u32)]) -> LabelParent {
+        match self.flags & PARENT_MASK {
+            PARENT_LABEL => LabelParent::Label(self.parent),
+            PARENT_START_DIRECT => LabelParent::StartDirect(self.parent),
+            _ => {
+                let (start_tile_idx, exit_edge) = exits[self.parent as usize];
+                LabelParent::StartExit { start_tile_idx, exit_edge }
+            }
+        }
+    }
+
+    /// A label from a sweep: parent label `parent`, step `step`.
+    #[inline]
+    fn swept(cost: f64, parent: u32, step: StepV2, core_node: u32) -> Self {
+        debug_assert_eq!(step.kind == STEP_CORE, core_node != NONE);
+        Self {
+            cost,
+            parent,
+            tile: step.tile,
+            local: step.local,
+            slot: step.slot,
+            core_node,
+            flags: PARENT_LABEL,
+        }
+    }
 }
 
 struct WorkV2 {
     queue: BinaryHeap<Item>,
     ids: Vec<u32>,
     best_ghost: Vec<f64>,
-    orig_edges: usize,
     /// The tile's key in `tile_heap`: the smallest bounded priority of its queued arrivals. While
     /// `key_exact` is false it is only a lower bound (some arrival's bound group is not settled yet), and
     /// `next` settles enough of the bound graph to make it exact before the tile can be chosen.
@@ -1590,6 +1755,8 @@ struct WorkV2 {
     exact_min: f64,
     /// Arrivals whose bound group was not settled when they arrived: (cost, bound group).
     pending: Vec<(f64, u32)>,
+    /// Listed in `QueryV2::touched_tiles` (reset with the entry).
+    touched: bool,
 }
 
 impl Default for WorkV2 {
@@ -1598,11 +1765,11 @@ impl Default for WorkV2 {
             queue: BinaryHeap::new(),
             ids: Vec::new(),
             best_ghost: Vec::new(),
-            orig_edges: 0,
             minimum: None,
             key_exact: true,
             exact_min: f64::INFINITY,
             pending: Vec::new(),
+            touched: false,
         }
     }
 }
@@ -1631,9 +1798,16 @@ enum BestCompletion {
     GoalGhost { parent: LabelParent, goal_tile_idx: u32, ghost_slot: u32 },
 }
 
+/// Search state of one query, and a reusable workspace: `begin` starts the next query on it and undoes only
+/// what the last one touched (tiles, bound groups, potentials), so a query costs O(work done), not
+/// O(tiles + groups) of allocation and zeroing. One workspace per thread; the bound graph is shared read-only.
 pub struct QueryV2 {
     work: Vec<WorkV2>,
+    /// Tiles whose `work` entry this query changed (each listed once, see `touch`).
+    touched_tiles: Vec<u32>,
     labels: Vec<LabelV2>,
+    /// `(start_tile_idx, exit_edge)` of labels whose parent is a start-tile exit.
+    start_exits: Vec<(u32, u32)>,
     starts: Vec<Endpoint>,
     targets: Vec<Endpoint>,
     goal_tiles: Vec<GoalTile>,
@@ -1645,16 +1819,25 @@ pub struct QueryV2 {
     // chosen next (`next`), so the work is a disk around the target whose radius is about the route cost.
     group_dist: Vec<f64>,
     group_done: Vec<bool>,
+    /// Groups whose distance this query made finite (every group with `group_done` is among them).
+    group_touched: Vec<u32>,
+    /// True once `solve_bounds` ran for this query (the dedup of arrivals then knows each tile's edge count).
+    bounds_solved: bool,
     group_heap: IndexedHeap,
     local_heap: IndexedHeap, // scratch for the endpoint tiles' local Dijkstras
     group_mark: Vec<u32>, // per group: epoch of the current exit scan / tile resolution
     mark_epoch: u32,
+    /// Scratch of `resolve_tile`, kept to avoid an allocation per resolution.
+    open_scratch: Vec<(u32, f64)>,
+    order_scratch: Vec<(f64, u32)>,
     // Goal direction (A*) of the bound solve with landmark potentials, when the bound graph has landmarks:
     // the heap is keyed by `dist + pot`, so its minimum `F` bounds every unsettled group `g` by
     // `F - pot(g)` instead of by `F`. Off (`pot` == 0, plain Dijkstra order) until `init_origin`.
     lm_on: bool,
     origin_done: bool,
     pot: Vec<f64>,
+    /// Groups whose potential this query computed.
+    pot_touched: Vec<u32>,
     lm_a: Vec<i64>,
     lm_b: Vec<i64>,
     /// Profile counters, see `opennav_tiles_v2_stats_v1`.
@@ -1670,6 +1853,17 @@ pub struct QueryV2 {
     path: Vec<StepV2>,
 }
 
+/// Storage a reused workspace keeps between queries (entries); beyond it, it is released when the next query
+/// begins, so one huge query does not pin its peak scratch for the rest of the run.
+const KEEP_LABELS: usize = 1 << 17; // 4 MB of labels
+const KEEP_ENTRIES: usize = 1 << 16;
+
+fn shrink<T>(v: &mut Vec<T>, keep: usize) {
+    if v.capacity() > keep {
+        v.shrink_to(keep);
+    }
+}
+
 impl QueryV2 {
     fn create(
         tiles: u32,
@@ -1678,40 +1872,144 @@ impl QueryV2 {
         targets: &[Endpoint],
         bounds: Option<*const BoundsGraph>,
     ) -> Result<Self, i32> {
-        if starts.is_empty() || targets.is_empty() {
-            return Err(INVALID);
-        }
-        let n_tiles = tiles as usize;
-        Ok(Self {
-            work: (0..n_tiles).map(|_| WorkV2::default()).collect(),
+        let mut q = Self {
+            work: Vec::new(),
+            touched_tiles: Vec::new(),
             labels: Vec::new(),
-            starts: starts.to_vec(),
-            targets: targets.to_vec(),
+            start_exits: Vec::new(),
+            starts: Vec::new(),
+            targets: Vec::new(),
             goal_tiles: Vec::new(),
-            goal_index: vec![NONE; n_tiles],
+            goal_index: Vec::new(),
             start_tiles: Vec::new(),
             group_dist: Vec::new(),
             group_done: Vec::new(),
+            group_touched: Vec::new(),
+            bounds_solved: false,
             group_heap: IndexedHeap::new(),
             local_heap: IndexedHeap::new(),
             group_mark: Vec::new(),
             mark_epoch: 0,
+            open_scratch: Vec::new(),
+            order_scratch: Vec::new(),
             lm_on: false,
             origin_done: false,
             pot: Vec::new(),
+            pot_touched: Vec::new(),
             lm_a: Vec::new(),
             lm_b: Vec::new(),
             stats: [0; STATS],
             tile_heap: BinaryHeap::new(),
             bounds,
-            offset: targets.iter().map(|e| e.seconds).fold(0.0, f64::max) + 1.0,
+            offset: 0.0,
             limit,
-            states: starts.len() as u32,
+            states: 0,
             expansions: 0,
             best: f64::INFINITY,
             completion: BestCompletion::None,
             path: Vec::new(),
-        })
+        };
+        q.begin(tiles, limit, starts, targets, bounds)?;
+        Ok(q)
+    }
+
+    /// Start a new query on this workspace: the same state as a freshly created one, at O(what the previous
+    /// query touched) cost. Valid after any previous query that returned (including LIMIT and UNREACHABLE).
+    fn begin(
+        &mut self,
+        tiles: u32,
+        limit: u32,
+        starts: &[Endpoint],
+        targets: &[Endpoint],
+        bounds: Option<*const BoundsGraph>,
+    ) -> Result<(), i32> {
+        if starts.is_empty() || targets.is_empty() {
+            return Err(INVALID);
+        }
+        self.clear_query();
+        let n_tiles = tiles as usize;
+        if self.work.len() != n_tiles {
+            self.work = (0..n_tiles).map(|_| WorkV2::default()).collect();
+            self.goal_index = vec![NONE; n_tiles];
+        }
+        self.starts.clear();
+        self.starts.extend_from_slice(starts);
+        self.targets.clear();
+        self.targets.extend_from_slice(targets);
+        self.bounds = bounds;
+        self.bounds_solved = false;
+        self.lm_on = false;
+        self.origin_done = false;
+        self.lm_a.clear();
+        self.lm_b.clear();
+        self.stats = [0; STATS];
+        self.offset = targets.iter().map(|e| e.seconds).fold(0.0, f64::max) + 1.0;
+        self.limit = limit;
+        self.states = starts.len() as u32;
+        self.expansions = 0;
+        self.best = f64::INFINITY;
+        self.completion = BestCompletion::None;
+        Ok(())
+    }
+
+    /// Undo the last query's changes (only what it touched) and trim storage beyond the keep limits.
+    fn clear_query(&mut self) {
+        for &t in &self.touched_tiles {
+            self.work[t as usize] = WorkV2::default(); // releases the tile's queue, ids and arrivals
+        }
+        self.touched_tiles.clear();
+        shrink(&mut self.touched_tiles, KEEP_ENTRIES);
+        for gt in &self.goal_tiles {
+            if let Some(slot) = self.goal_index.get_mut(gt.tile as usize) {
+                *slot = NONE;
+            }
+        }
+        self.goal_tiles.clear();
+        self.start_tiles.clear();
+        self.labels.clear();
+        shrink(&mut self.labels, KEEP_LABELS);
+        self.start_exits.clear();
+        shrink(&mut self.start_exits, KEEP_ENTRIES);
+        self.tile_heap.clear();
+        if self.tile_heap.capacity() > KEEP_ENTRIES {
+            self.tile_heap.shrink_to(KEEP_ENTRIES);
+        }
+        self.path.clear();
+        shrink(&mut self.path, KEEP_ENTRIES);
+        for &g in &self.group_touched {
+            self.group_dist[g as usize] = f64::INFINITY;
+            self.group_done[g as usize] = false;
+        }
+        self.group_touched.clear();
+        shrink(&mut self.group_touched, KEEP_ENTRIES);
+        for &g in &self.pot_touched {
+            self.pot[g as usize] = f64::NAN;
+        }
+        self.pot_touched.clear();
+        shrink(&mut self.pot_touched, KEEP_ENTRIES);
+        let n = self.group_dist.len();
+        self.group_heap.clear(n);
+        self.group_heap.shrink_queue(KEEP_ENTRIES);
+    }
+
+    /// Record that this query changes `work[t]` (call before changing it).
+    #[inline]
+    fn touch(&mut self, t: usize) {
+        let w = &mut self.work[t];
+        if !w.touched {
+            w.touched = true;
+            self.touched_tiles.push(t as u32);
+        }
+    }
+
+    /// The edge count of tile `t` for the dedup of arrivals: from the bound graph once `solve_bounds` ran,
+    /// else 0 (no dedup), as before.
+    #[inline]
+    unsafe fn orig_edges(&self, t: usize) -> usize {
+        match (self.bounds_solved, self.bounds) {
+            (true, Some(bg)) => (&*bg).sizes[t][0] as usize,
+            _ => 0,
+        }
     }
 
     #[inline]
@@ -1836,23 +2134,28 @@ impl QueryV2 {
                 }
             }
         }
-        self.group_dist.clear();
-        self.group_dist.resize(bg.n_groups, f64::INFINITY);
-        self.group_done.clear();
-        self.group_done.resize(bg.n_groups, false);
-        self.group_heap.reset(bg.n_groups);
-        self.group_mark.clear();
-        self.group_mark.resize(bg.n_groups, 0);
-        self.mark_epoch = 0;
+        // Per-group arrays are sized once per bound graph and kept clean between queries (`clear_query`).
+        let n = bg.n_groups;
+        if self.group_dist.len() != n {
+            self.group_dist = vec![f64::INFINITY; n];
+            self.group_done = vec![false; n];
+            self.group_mark = vec![0; n];
+            self.mark_epoch = 0;
+            self.pot = Vec::new();
+            self.group_touched.clear();
+            self.pot_touched.clear();
+        }
+        self.group_heap.clear(n);
         for (grp, d) in seeds {
             if d < self.group_dist[grp] {
+                if self.group_dist[grp] == f64::INFINITY {
+                    self.group_touched.push(grp as u32);
+                }
                 self.group_dist[grp] = d;
                 self.group_heap.push_or_decrease(grp as u32, d);
             }
         }
-        for (t, w) in self.work.iter_mut().enumerate() {
-            w.orig_edges = bg.sizes[t][0] as usize;
-        }
+        self.bounds_solved = true;
         Ok(())
     }
 
@@ -1879,7 +2182,7 @@ impl QueryV2 {
             return 0.0;
         }
         let bg = &*self.bounds.unwrap_unchecked();
-        landmark_potential(&mut self.pot, &bg.lm, bg.lm_count, &self.lm_a, &self.lm_b, g)
+        landmark_potential(&mut self.pot, &mut self.pot_touched, &bg.lm, bg.lm_count, &self.lm_a, &self.lm_b, g)
     }
 
     /// Lower bound on the distance of unsettled group `g` given the heap minimum `floor`.
@@ -1913,11 +2216,13 @@ impl QueryV2 {
         }
         self.lm_a = a;
         self.lm_b = b;
-        self.pot.clear();
-        self.pot.resize(bg.n_groups, f64::NAN);
+        if self.pot.len() != bg.n_groups {
+            self.pot = vec![f64::NAN; bg.n_groups]; // else clean: `clear_query` reset what was computed
+            self.pot_touched.clear();
+        }
         self.lm_on = true;
         let queued: Vec<u32> = self.group_heap.nodes().collect();
-        self.group_heap.reset(bg.n_groups);
+        self.group_heap.clear(bg.n_groups);
         for g in queued {
             let key = self.group_dist[g as usize] + self.pot(g as usize);
             self.group_heap.push_or_decrease(g, key);
@@ -1937,33 +2242,47 @@ impl QueryV2 {
         self.stats[1] += (hi - lo) as u64;
         // Arc weights are >= 0 (checked when the graph is built) and the potential is consistent, so a settled
         // `v` is never improved: no `done` test is needed here.
-        let (indices, data) = (&bg.indices[lo..hi], &bg.data[lo..hi]);
+        let indices = &bg.indices[lo..hi];
+        match &bg.data {
+            BoundWeights::F64(data) => self.relax(bg, cost, indices, &data[lo..hi]),
+            BoundWeights::F32(data) => self.relax(bg, cost, indices, &data[lo..hi]),
+        }
+        Some((u, cost))
+    }
+
+    /// Relax the reverse arcs of a settled group at distance `cost` (one loop per weight type).
+    #[inline(always)]
+    unsafe fn relax<W: Copy + Into<f64>>(&mut self, bg: &BoundsGraph, cost: f64, indices: &[i32], data: &[W]) {
         if self.lm_on {
             let (k, lm) = (bg.lm_count, &bg.lm[..]);
             for (&v, &w) in indices.iter().zip(data) {
                 let v = v as usize;
-                let nd = cost + w;
+                let nd = cost + w.into();
                 let slot = self.group_dist.get_unchecked_mut(v);
                 if nd < *slot {
+                    if *slot == f64::INFINITY {
+                        self.group_touched.push(v as u32);
+                    }
                     *slot = nd;
-                    let p = landmark_potential(&mut self.pot, lm, k, &self.lm_a, &self.lm_b, v);
+                    let p = landmark_potential(&mut self.pot, &mut self.pot_touched, lm, k, &self.lm_a, &self.lm_b, v);
                     self.group_heap.push_or_decrease(v as u32, nd + p);
                 }
             }
         } else {
-            let dist = &mut self.group_dist;
             for (&v, &w) in indices.iter().zip(data) {
                 let v = v as usize;
-                let nd = cost + w;
-                // SAFETY: every index was checked against n_groups (= dist.len()) in `from_slices`
-                let slot = dist.get_unchecked_mut(v);
+                let nd = cost + w.into();
+                // SAFETY: every index was checked against n_groups (= group_dist.len()) in `from_slices`
+                let slot = self.group_dist.get_unchecked_mut(v);
                 if nd < *slot {
+                    if *slot == f64::INFINITY {
+                        self.group_touched.push(v as u32);
+                    }
                     *slot = nd;
                     self.group_heap.push_or_decrease(v as u32, nd);
                 }
             }
         }
-        Some((u, cost))
     }
 
     /// Bounded priority of an arrival with `cost` at group `grp`: `(priority, exact)`. With a finite `limit`
@@ -1997,12 +2316,7 @@ impl QueryV2 {
     /// past `best` (about 24k extra groups per long multi-state trip, more than the whole goal-directed search).
     unsafe fn exit_bound(&mut self, exits: &mut dyn Iterator<Item = (u32, u32)>) -> f64 {
         self.stats[4] += 1;
-        self.mark_epoch = self.mark_epoch.wrapping_add(1);
-        if self.mark_epoch == 0 {
-            self.group_mark.iter_mut().for_each(|m| *m = 0);
-            self.mark_epoch = 1;
-        }
-        let epoch = self.mark_epoch;
+        let epoch = self.next_epoch();
         let mut best_exit = f64::INFINITY;
         let mut open = 0usize;
         // Every open exit group `g` has distance >= floor - pot(g) >= floor - max_pot.
@@ -2048,20 +2362,27 @@ impl QueryV2 {
         let mut pending = std::mem::take(&mut self.work[t].pending);
         let mut exact = self.work[t].exact_min;
         // Arrivals whose group is settled are exact now. For the rest only the cheapest arrival per group
-        // matters (`bounded` grows with the cost), so keep that, cheapest first.
-        let mut open: std::collections::HashMap<u32, f64> = std::collections::HashMap::new();
+        // matters (`bounded` grows with the cost), so keep that, cheapest first. `open` is (group, cheapest
+        // cost) sorted by group; its groups carry this resolution's epoch in `group_mark` (no hash map).
+        let mut open = std::mem::take(&mut self.open_scratch);
+        open.clear();
         for &(c, g) in &pending {
             if self.group_done[g as usize] {
                 exact = exact.min(bounded(c, self.group_dist[g as usize]));
             } else {
-                let e = open.entry(g).or_insert(c);
-                if c < *e {
-                    *e = c;
-                }
+                open.push((g, c));
             }
         }
         pending.clear();
-        let mut order: Vec<(f64, u32)> = open.iter().map(|(&g, &c)| (c, g)).collect();
+        open.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        open.dedup_by_key(|x| x.0); // keeps the cheapest arrival of each group
+        let epoch = self.next_epoch();
+        for &(g, _) in &open {
+            self.group_mark[g as usize] = epoch;
+        }
+        let mut order = std::mem::take(&mut self.order_scratch);
+        order.clear();
+        order.extend(open.iter().map(|&(g, c)| (c, g)));
         order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         // With goal direction an open arrival (c, g) is bounded by `bounded(c, floor - pot(g))`. The smallest of
         // those is at least `max(min c, (min (c - pot) + floor) * (1 - slack))`, so the arrivals are also kept in
@@ -2099,8 +2420,10 @@ impl QueryV2 {
             }
             match self.settle_next() {
                 Some((u, d)) => {
-                    if let Some(&c) = open.get(&(u as u32)) {
-                        exact = exact.min(bounded(c, d));
+                    if self.group_mark[u] == epoch {
+                        if let Ok(i) = open.binary_search_by(|x| x.0.cmp(&(u as u32))) {
+                            exact = exact.min(bounded(open[i].1, d));
+                        }
                     }
                 }
                 None => {
@@ -2130,11 +2453,24 @@ impl QueryV2 {
                 }
             }
         }
+        self.open_scratch = open;
+        self.order_scratch = order;
         let w = &mut self.work[t];
         w.exact_min = exact;
         w.pending = pending;
         w.minimum = Some(key);
         w.key_exact = true;
+    }
+
+    /// A fresh epoch for `group_mark` (marks of earlier scans never equal it).
+    #[inline]
+    fn next_epoch(&mut self) -> u32 {
+        self.mark_epoch = self.mark_epoch.wrapping_add(1);
+        if self.mark_epoch == 0 {
+            self.group_mark.iter_mut().for_each(|m| *m = 0);
+            self.mark_epoch = 1;
+        }
+        self.mark_epoch
     }
 
     unsafe fn arrive_at_ghost(
@@ -2181,9 +2517,11 @@ impl QueryV2 {
         }
 
         // Deduplicate dominated arrivals at the exact same ghost slot
+        let orig_edges = self.orig_edges(tt);
+        self.touch(tt);
         let work = &mut self.work[tt];
-        if work.orig_edges > 0 {
-            if let Some(gi) = (ghost_slot as usize).checked_sub(work.orig_edges) {
+        if orig_edges > 0 {
+            if let Some(gi) = (ghost_slot as usize).checked_sub(orig_edges) {
                 if work.best_ghost.len() <= gi {
                     work.best_ghost.resize(gi + 1, f64::INFINITY);
                 }
@@ -2199,18 +2537,24 @@ impl QueryV2 {
         }
         self.states += 1;
         let node = self.labels.len() as u32;
+        let (kind, index) = match parent {
+            LabelParent::Label(p) => (PARENT_LABEL, p),
+            LabelParent::StartDirect(si) => (PARENT_START_DIRECT, si),
+            LabelParent::StartExit { start_tile_idx, exit_edge } => {
+                self.start_exits.push((start_tile_idx, exit_edge));
+                (PARENT_START_EXIT, (self.start_exits.len() - 1) as u32)
+            }
+        };
         self.labels.push(LabelV2 {
             cost,
-            parent,
-            step: StepV2 {
-                tile: target_tile,
-                local: NONE,
-                slot: ghost_slot,
-                kind: STEP_FULL,
-            },
-            is_ghost: true,
+            parent: index,
+            tile: target_tile,
+            local: NONE,
+            slot: ghost_slot,
             core_node: NONE,
+            flags: kind | LABEL_GHOST,
         });
+        let work = &mut self.work[tt];
         let old = work.minimum.unwrap_or(f64::INFINITY);
         let minimum = old.min(bound);
         let changed = work.minimum != Some(minimum);
@@ -2504,8 +2848,8 @@ impl QueryV2 {
                 continue;
             }
             self.expansions += 1;
-            let core_slot = if current.is_ghost {
-                let gi = (current.step.slot as usize).checked_sub(orig_edges).ok_or(INVALID)?;
+            let core_slot = if current.is_ghost() {
+                let gi = (current.slot as usize).checked_sub(orig_edges).ok_or(INVALID)?;
                 core_edges + gi
             } else {
                 current.core_node as usize
@@ -2531,13 +2875,7 @@ impl QueryV2 {
                     slot: if head != page.tile { head_slot } else { NONE },
                     kind: STEP_CORE,
                 };
-                let label = LabelV2 {
-                    cost: ncost,
-                    parent: LabelParent::Label(item.node),
-                    step,
-                    is_ghost: false,
-                    core_node: v as u32,
-                };
+                let label = LabelV2::swept(ncost, item.node, step, v as u32);
                 let new_node = if id == NONE {
                     if self.states >= self.limit {
                         return Err(LIMIT);
@@ -2606,7 +2944,7 @@ impl QueryV2 {
                 continue;
             }
             self.expansions += 1;
-            let slot = current.step.slot as usize;
+            let slot = current.slot as usize;
             if slot >= slots_cnt {
                 return Err(INVALID);
             }
@@ -2627,13 +2965,7 @@ impl QueryV2 {
                     slot: head_slot,
                     kind: STEP_FULL,
                 };
-                let label = LabelV2 {
-                    cost: ncost,
-                    parent: LabelParent::Label(item.node),
-                    step,
-                    is_ghost: false,
-                    core_node: NONE,
-                };
+                let label = LabelV2::swept(ncost, item.node, step, NONE);
                 let new_node = if id == NONE {
                     if self.states >= self.limit {
                         return Err(LIMIT);
@@ -2749,10 +3081,10 @@ impl QueryV2 {
                     match parent {
                         LabelParent::Label(nid) => {
                             let lbl = self.labels[nid as usize];
-                            if !lbl.is_ghost {
-                                mid.push(lbl.step);
+                            if !lbl.is_ghost() {
+                                mid.push(lbl.step());
                             }
-                            parent = lbl.parent;
+                            parent = lbl.parent(&self.start_exits);
                         }
                         other => break other,
                     }
@@ -2810,6 +3142,33 @@ unsafe extern "C" fn opennav_tiles_v2_begin_v1(
         )?;
         *out_handle = Box::into_raw(Box::new(query));
         Ok(())
+    })
+}
+
+/// Start a new query on an existing handle (a workspace from `opennav_tiles_v2_begin_v1`): the same as freeing it
+/// and beginning again, but it reuses the allocations and undoes only what the last query touched (#56 WP1.3).
+/// Valid after a query that returned 0, LIMIT (-2) or UNREACHABLE (-3); after any other error free the handle.
+/// A handle is single-threaded: use one per thread. `bounds` may be shared by any number of handles.
+#[no_mangle]
+unsafe extern "C" fn opennav_tiles_v2_reset_v1(
+    handle: *mut QueryV2,
+    tiles: u32,
+    limit: u32,
+    starts: *const Endpoint,
+    n_starts: usize,
+    targets: *const Endpoint,
+    n_targets: usize,
+    bounds: *const BoundsGraph,
+) -> i32 {
+    status(|| {
+        let q = handle.as_mut().ok_or(INVALID)?;
+        q.begin(
+            tiles,
+            limit,
+            slice::from_raw_parts(starts, n_starts),
+            slice::from_raw_parts(targets, n_targets),
+            (!bounds.is_null()).then_some(bounds),
+        )
     })
 }
 
@@ -2941,7 +3300,13 @@ impl QueryV2 {
     fn scratch_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Self>()
             + vec_bytes(&self.work)
+            + vec_bytes(&self.touched_tiles)
             + vec_bytes(&self.labels)
+            + vec_bytes(&self.start_exits)
+            + vec_bytes(&self.group_touched)
+            + vec_bytes(&self.pot_touched)
+            + vec_bytes(&self.open_scratch)
+            + vec_bytes(&self.order_scratch)
             + vec_bytes(&self.starts)
             + vec_bytes(&self.targets)
             + vec_bytes(&self.goal_tiles)
@@ -3448,6 +3813,33 @@ mod tests {
 
     /// Random bound graph: A* with landmark potentials settles every group with exactly the Dijkstra distance,
     /// and `floor - pot(g)` never exceeds the distance of an unsettled group.
+    #[test]
+    fn compact_bound_weights_round_down_and_keep_landmarks_consistent() {
+        // f32_floor is the largest f32 not above w
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        for _ in 0..20000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let w = (seed % 1_000_000_007) as f64 / ((seed >> 40) % 977 + 1) as f64;
+            let f = f32_floor(w);
+            assert!((f as f64) <= w, "{w}");
+            let up = f32::from_bits(f.to_bits() + 1);
+            assert!((up as f64) > w, "{w}");
+        }
+        assert_eq!(f32_floor(0.0), 0.0);
+        let lookup = [0i32, 1];
+        let mut bg = BoundsGraph::from_slices(2, &[[0, 2]], &lookup, &[0, 1, 2], &[1, 0], &[0.1, 3.7]).unwrap();
+        assert!(bg.compact());
+        let BoundWeights::F32(w) = &bg.data else { panic!() };
+        assert!(w[0] as f64 <= 0.1 && w[1] as f64 <= 3.7);
+        // above 2^20 s an f32 floor can fall below the 1/16 s landmark grid: the weights then stay f64
+        let mut big = BoundsGraph::from_slices(2, &[[0, 2]], &lookup, &[0, 1, 2], &[1, 0], &[16777217.0, 1.0]).unwrap();
+        assert!(!big.compact());
+        assert!(matches!(big.data, BoundWeights::F64(_)));
+        assert_eq!(std::mem::size_of::<LabelV2>(), 32);
+    }
+
     #[test]
     fn landmark_astar_settles_exact_distances() {
         let n = 600usize;

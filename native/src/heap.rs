@@ -64,6 +64,26 @@ impl IndexedHeap {
         self.pos.resize(n, ABSENT);
     }
 
+    /// Empty, for nodes `0..n`, in O(queued) when it is already sized for `n` (a reused workspace): only the
+    /// queued nodes' positions are cleared. Same state as `reset(n)`.
+    pub fn clear(&mut self, n: usize) {
+        if self.pos.len() != n {
+            self.reset(n);
+            return;
+        }
+        for &(_, node) in &self.heap {
+            self.pos[node as usize] = ABSENT;
+        }
+        self.heap.clear();
+    }
+
+    /// Release the queue's storage beyond `keep` entries (it is empty or about to be cleared).
+    pub fn shrink_queue(&mut self, keep: usize) {
+        if self.heap.capacity() > keep {
+            self.heap.shrink_to(keep);
+        }
+    }
+
     /// The queued nodes, in no particular order.
     pub fn nodes(&self) -> impl Iterator<Item = u32> + '_ {
         self.heap.iter().map(|&(_, node)| node)

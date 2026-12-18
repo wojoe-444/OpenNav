@@ -155,9 +155,9 @@ def test_sampling_path_guard_holds_no_tiles_between_checks(pkg):
     guard = PathGuard(store, "sample:2")
     for _ in range(5):
         guard(route)
-        assert guard._checker.cache.bytes == 0 and len(guard._checker.cache) == 0
+        assert guard._checker is None or (guard._checker.cache.bytes == 0 and len(guard._checker.cache) == 0)
     s = guard.stats()
-    assert s["checked"] == 3 and s["tile_reads"] > 0 and s["bytes_read"] > 0 and s["peak_bytes"] > 0
+    assert s["checked"] == 2 and s["tile_reads"] > 0 and s["bytes_read"] > 0 and s["peak_bytes"] > 0
     assert not hasattr(guard._checker, "_x_keys")
     warm = PathGuard(store, "all")       # "all" keeps its (bounded) cache warm between routes
     warm(route)

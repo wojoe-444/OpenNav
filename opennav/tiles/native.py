@@ -9,6 +9,8 @@ import math
 import os
 from pathlib import Path
 import sys
+import threading
+import weakref
 
 import numpy as np
 
@@ -80,6 +82,15 @@ def _library(path):
         library.opennav_tiles_bounds_graph_new_v1.restype = ct.c_int32
         library.opennav_tiles_bounds_graph_free_v1.argtypes = [ct.c_void_p]
         library.opennav_tiles_bounds_graph_free_v1.restype = None
+    if hasattr(library, 'opennav_tiles_bounds_graph_new_v2'):
+        library.opennav_tiles_bounds_graph_new_v2.argtypes = [
+            ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t,
+            ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_uint32, ct.POINTER(ct.c_uint32),
+            ct.POINTER(ct.c_void_p),
+        ]
+        library.opennav_tiles_bounds_graph_new_v2.restype = ct.c_int32
+        library.opennav_tiles_bounds_graph_bytes_v1.argtypes = [ct.c_void_p]
+        library.opennav_tiles_bounds_graph_bytes_v1.restype = ct.c_uint64
     if hasattr(library, 'opennav_tiles_bounds_landmarks_build_v1'):
         library.opennav_tiles_bounds_landmarks_build_v1.argtypes = [
             ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_void_p, ct.POINTER(ct.c_size_t)]
@@ -111,12 +122,21 @@ def _library(path):
         library.opennav_tiles_v2_step_full_v1.restype = ct.c_int32
         library.opennav_tiles_v2_free_v1.argtypes = [ct.c_void_p]
         library.opennav_tiles_v2_free_v1.restype = None
+    if hasattr(library, 'opennav_tiles_v2_reset_v1'):
+        library.opennav_tiles_v2_reset_v1.argtypes = [
+            ct.c_void_p, ct.c_uint32, ct.c_uint32, ct.POINTER(_Endpoint), ct.c_size_t,
+            ct.POINTER(_Endpoint), ct.c_size_t, ct.c_void_p,
+        ]
+        library.opennav_tiles_v2_reset_v1.restype = ct.c_int32
     if hasattr(library, 'opennav_tiles_v2_run_cores_v1'):
         library.opennav_tiles_v2_run_cores_v1.argtypes = [
             ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_double, ct.c_double, ct.c_void_p, ct.c_size_t,
             ct.POINTER(ct.c_size_t), ct.POINTER(_ReportV2),
         ]
         library.opennav_tiles_v2_run_cores_v1.restype = ct.c_int32
+    if hasattr(library, 'opennav_tiles_v2_stats_v1'):
+        library.opennav_tiles_v2_stats_v1.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t]
+        library.opennav_tiles_v2_stats_v1.restype = ct.c_size_t
     if hasattr(library, 'opennav_tiles_v2_scratch_bytes_v1'):
         library.opennav_tiles_v2_scratch_bytes_v1.argtypes = [ct.c_void_p]
         library.opennav_tiles_v2_scratch_bytes_v1.restype = ct.c_uint64
@@ -354,6 +374,32 @@ class _QueryCache:
                     incoming, outgoing, routing=False)
 
 
+# Counters of the last v2 query (`opennav_tiles_v2_stats_v1`), in the kernel's order.
+KERNEL_STATS = ('groups_settled', 'bound_arcs', 'core_sweeps', 'full_sweeps', 'exit_scans', 'key_resolutions',
+                'labels', 'expansions')
+
+
+class _Workspace:
+    """A native search state (`QueryV2`) kept between queries of one thread (`opennav_tiles_v2_reset_v1`): a new
+    query undoes only what the last one touched instead of allocating and zeroing per-tile and per-group arrays.
+    Freed when the thread or the router goes away, or after an error the kernel did not return normally from."""
+
+    def __init__(self, library):
+        self.library = library
+        self.handle = ct.c_void_p()
+        self.reusable = hasattr(library, 'opennav_tiles_v2_reset_v1')
+        self._fin = weakref.finalize(self, _Workspace._free, library, self.handle)
+
+    @staticmethod
+    def _free(library, handle):
+        if handle.value:
+            library.opennav_tiles_v2_free_v1(handle)
+            handle.value = None
+
+    def release(self):
+        _Workspace._free(self.library, self.handle)
+
+
 _SCRATCH_BASIS = 'nbytes (native search-state capacities, high-water per process; unpack and sweep buffers)'
 
 
@@ -396,6 +442,9 @@ class NativeTileRouter(TileRouter):
         self._swept_buf = np.empty(4096, dtype=np.uint32)
         self._run_buffers = self._new_run_buffers(1024)
         self.last_sweeps = self.last_expansions = 0
+        self.unreachable_pruned = 0  # trips refused by the weak component test, before any search
+        self._workspaces = threading.local()
+        self.last_kernel_stats = {}
         self.peak_page_bytes = self.page_misses = 0
         self.last_scratch_bytes = self.peak_scratch_bytes = 0
         if self.ledger is not None:
@@ -409,11 +458,11 @@ class NativeTileRouter(TileRouter):
         if prepared is not None:
             led.set('pages', key, prepared.total_resident)
             if prepared.bound_bytes:
-                # Python keeps the decoded bounds buffer (its columns are views of it); Rust keeps its own
-                # copy of the graph (`BoundsGraph`), modelled as the same size.
-                rust = prepared.bound_bytes if prepared.bounds_handle else 0
-                led.set('overlay', key, prepared.bound_bytes + rust + prepared.landmark_bytes,
-                        basis='nbytes+model(rust bounds copy)+rust landmark table')
+                # One copy of the bound graph (WP1.1): the Rust `BoundsGraph` with its landmark table, as the
+                # library reports it (or the Python arrays without the v2 kernel); plus the weak component table.
+                comp = prepared.components.nbytes if prepared.components is not None else 0
+                led.set('overlay', key, prepared.bound_memory_bytes + comp,
+                        basis='rust bound graph bytes (incl. landmarks) + component table nbytes')
 
     def _run(self, handle, report, cache):
         touched = set()
@@ -463,6 +512,20 @@ class NativeTileRouter(TileRouter):
             self.last_sweeps += 1
         return len(touched)
 
+    def _workspace(self):
+        '''This thread's native search state (`_Workspace`): reused query after query, one per thread.'''
+        ws = getattr(self._workspaces, 'ws', None)
+        if ws is None:
+            ws = self._workspaces.ws = _Workspace(self.library)
+        return ws
+
+    def _note_kernel_stats(self, handle):
+        fn = getattr(self.library, 'opennav_tiles_v2_stats_v1', None)
+        if fn is not None:
+            values = (ct.c_uint64 * len(KERNEL_STATS))()
+            fn(handle, values, len(values))
+            self.last_kernel_stats = dict(zip(KERNEL_STATS, values))
+
     def _note_scratch(self, handle):
         '''Native search state of the query about to be freed. The ledger line holds the high-water mark: the
         allocator keeps freed blocks for reuse, so the process stays charged for the largest query so far.'''
@@ -497,6 +560,13 @@ class NativeTileRouter(TileRouter):
 
     def search(self, src: TileSnap, dst: TileSnap, departure: datetime | None, traffic: bool = True) -> TileRoute:
         self.last_sweeps = self.last_expansions = 0
+        components = self.prepared.components if self.prepared is not None else None
+        if components is not None and components.disjoint([(r.tile, r.local) for r, _ in src.edges],
+                                                           [(r.tile, r.local) for r, _ in dst.edges]):
+            # different weak components: no route exists (exact; see native_pages._tile_components). The same
+            # error as a search that runs out, without reading a page or settling the bound graph.
+            self.unreachable_pruned += 1
+            raise SnapError('no route found between origin and destination')
         if traffic and departure is None:
             departure = datetime.now()
         cache = _QueryCache(self, None, departure, traffic)
@@ -514,13 +584,21 @@ class NativeTileRouter(TileRouter):
         prepared = self.prepared
         lib = self.library
         _, _, alpha, beta, has_traffic = prepared.peak_scalars(cache.departure, cache.traffic)
-        handle, report = ct.c_void_p(), _ReportV2()
+        report = _ReportV2()
         bounds_ptr = prepared.bounds_handle if prepared.bounds_handle is not None else None
         touched = set()
+        workspace = self._workspace()
+        handle = workspace.handle
+        keep = False
         try:
-            _check(lib.opennav_tiles_v2_begin_v1(
-                self.store.n_tiles, self.max_states, starts, len(starts), targets, len(targets),
-                bounds_ptr, ct.byref(handle)), self.max_states)
+            if handle.value:  # reuse this thread's search state (O(touched) reset, no allocation)
+                _check(lib.opennav_tiles_v2_reset_v1(
+                    handle, self.store.n_tiles, self.max_states, starts, len(starts), targets, len(targets),
+                    bounds_ptr), self.max_states)
+            else:
+                _check(lib.opennav_tiles_v2_begin_v1(
+                    self.store.n_tiles, self.max_states, starts, len(starts), targets, len(targets),
+                    bounds_ptr, ct.byref(handle)), self.max_states)
             goal_tiles = []
             seen_goal = set()
             for point in targets:
@@ -557,10 +635,16 @@ class NativeTileRouter(TileRouter):
                                           shape=(report.length * 4,)).reshape(-1, 4).copy()
             cost = report.cost
             states = report.states
+            keep = True
+        except (SnapError, SearchLimitError):
+            keep = True  # the kernel returned normally (no route, state limit): its state is consistent
+            raise
         finally:
             if handle.value:
                 self._note_scratch(handle)
-                lib.opennav_tiles_v2_free_v1(handle)
+                self._note_kernel_stats(handle)
+                if not (keep and workspace.reusable):
+                    workspace.release()
         first, last = (int(steps[0, 0]), int(steps[0, 1])), (int(steps[-1, 0]), int(steps[-1, 1]))
         start = next(point.fraction for point in starts if first == (point.tile, point.local))
         end = next(point.fraction for point in targets if last == (point.tile, point.local))

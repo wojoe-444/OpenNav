@@ -335,6 +335,7 @@ class _Tiles:
         self.stages["loaded"] = process_memory()
         from ..tiles import fileio
         self.file_io_loaded = dict(fileio.STATS)  # package-file reads up to here are load-time reads
+        self.file_io_loaded_by_file = {k: list(v) for k, v in fileio.BY_FILE.items()}
 
     def route(self, o, d, when):
         r = self.router.route(o, d, _departure(when))
@@ -350,6 +351,7 @@ class _Tiles:
         out["file_io"] = {"policy": fileio.policy(), **fileio.STATS}
         # logical package-file bytes read after load (the routing phase), for the logical-vs-physical comparison
         out["file_io_routing"] = {k: fileio.STATS[k] - self.file_io_loaded.get(k, 0) for k in ("reads", "bytes")}
+        out["file_io_routing"]["by_file"] = fileio.by_file_since(getattr(self, "file_io_loaded_by_file", {}))
         for k in ("peak_page_bytes", "page_misses", "peak_scratch_bytes"):
             if hasattr(r, k):
                 out[k] = getattr(r, k)

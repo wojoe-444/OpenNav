@@ -336,7 +336,7 @@ def _read(stream, entry, what):
 
 def convert_sidecar(store, src, dst, params=None, *, library=None, log=None, block_bytes=UNPACK_BLOCK_BYTES):
     """Write a compact (v2) sidecar `dst` from the v1 sidecar `src` of the same package and parameters. The
-    bound graph, landmarks and snap blocks are shared (hard-linked where the file system allows). Returns
+    bound graph, landmarks, weak components and snap blocks are shared (hard-linked where the file system allows). Returns
     size statistics."""
     from .native import _library, tile_library_path
     from .native_pages import _publish_index, _read_index
@@ -394,7 +394,7 @@ def convert_sidecar(store, src, dst, params=None, *, library=None, log=None, blo
                 stats['static_cores'] += int(core_header['static'])
                 if log and (owner + 1) % 200 == 0:
                     log(f'compact transit: {owner + 1}/{len(index["transit_core_v1"])}')
-    for name in ('snap.bin', 'bounds.bin', 'landmarks.bin'):
+    for name in ('snap.bin', 'bounds.bin', 'landmarks.bin', 'components.bin'):
         if (src / name).exists():
             _link_or_copy(src / name, dst / name)
     out_index = {key: value for key, value in index.items() if key not in ('manifest_hash', 'transit_core_v1')}

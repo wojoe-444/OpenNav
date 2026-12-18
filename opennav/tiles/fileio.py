@@ -38,6 +38,25 @@ _HAVE_PREAD = hasattr(os, "pread")
 
 #: process-wide counters, reported by the measurement workload
 STATS = {"reads": 0, "bytes": 0, "drops": 0, "drop_errors": 0}
+#: the same reads by file kind (`file_kind`): {kind: [reads, bytes]}. Which files a run reads (pages, transit,
+#: snap blocks, package tiles for the path check, ...), so G8's bytes per trip can be attributed.
+BY_FILE: dict = {}
+
+
+def file_kind(path) -> str:
+    """`pages.bin`, `snap.bin`, ... for sidecar files; `tile` for package tiles (`*.otile`); else the name."""
+    path = Path(path)
+    return "tile" if path.suffix == ".otile" else path.name
+
+
+def by_file_since(before: dict) -> dict:
+    """`BY_FILE` minus an earlier copy of it (`{k: list(v) for k, v in BY_FILE.items()}`): {kind: {reads, bytes}}."""
+    out = {}
+    for kind, (reads, size) in BY_FILE.items():
+        r0, b0 = before.get(kind, (0, 0))
+        if reads - r0:
+            out[kind] = {"reads": reads - r0, "bytes": size - b0}
+    return out
 
 
 def drop_enabled() -> bool:
@@ -89,6 +108,7 @@ class BoundedReader:
     def __init__(self, path, drop: bool | None = None):
         self.path = Path(path)
         self.drop = drop_enabled() if drop is None else (bool(drop) and HAVE_FADVISE)
+        self._count = BY_FILE.setdefault(file_kind(self.path), [0, 0])
         self._fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0))
         self._pos = 0
         if self.drop:
@@ -144,6 +164,9 @@ class BoundedReader:
         data = parts[0] if len(parts) == 1 else b"".join(parts)
         STATS["reads"] += 1
         STATS["bytes"] += len(data)
+        count = self._count
+        count[0] += 1
+        count[1] += len(data)
         if self.drop:
             drop_range(self._fd, offset, size)
         return data

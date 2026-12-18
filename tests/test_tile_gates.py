@@ -448,12 +448,12 @@ def test_runtime_path_guard_counts_checks_and_fails_closed(fx, monkeypatch):
     with pytest.raises(PathViolationError, match="not allowed"):
         router.path_guard(bad)
     assert router.path_guard.violations == 1
-    # sampling: the first route and every N-th are checked; "off" only counts
+    # sampling: one route in N, uniformly (routes N, 2N, ...: the first is not special); "off" only counts
     sampled = PathGuard(store, "sample:3")
     for _ in range(7):
         sampled(good)
     assert {k: sampled.stats()[k] for k in ("routes", "checked", "violations")} == \
-        {"routes": 7, "checked": 3, "violations": 0}
+        {"routes": 7, "checked": 2, "violations": 0}
     off = PathGuard(store, "off")
     off(bad)
     assert off.stats()["checked"] == 0 and off.stats()["routes"] == 1
@@ -461,6 +461,77 @@ def test_runtime_path_guard_counts_checks_and_fails_closed(fx, monkeypatch):
     assert TileRouter(store, params).path_guard.every == 2
     with pytest.raises(ValueError):
         PathGuard(store, "sample:0")
+
+
+def _two_pass_violations(cache, refs):
+    """The previous `PathChecker.violations` (edges by tile, then turns by tile), kept as the reference."""
+    from opennav.tiles.keys import NONE32
+    out, n = [], len(refs)
+    head, by_tile = [None] * n, {}
+    for i, ref in enumerate(refs):
+        by_tile.setdefault(ref.tile, []).append(i)
+    for t, idx in by_tile.items():
+        with cache.acquire(t) as tile:
+            xs = set(tile.c["x_edge_key"].tolist())
+            for i in idx:
+                ref = refs[i]
+                if not 0 <= ref.local < tile.n_edges:
+                    out.append((2 * i, f"edge {i}: local index {ref.local} outside tile {ref.tile}"))
+                    continue
+                if int(tile.c["edge_key"][ref.local]) != int(ref.key):
+                    out.append((2 * i, f"edge {i}: key {int(ref.key):#x} is not stored at tile {ref.tile}/{ref.local}"))
+                if int(ref.key) in xs:
+                    out.append((2 * i, f"edge {i}: key {int(ref.key):#x} is denied for the profile (x-edge)"))
+                head[i] = (int(tile.c["dst_tile"][ref.local]), int(tile.c["dst_slot"][ref.local]))
+    turns = {}
+    for i in range(n - 1):
+        if head[i] is None:
+            continue
+        if head[i][1] == NONE32 or refs[i + 1].tile != head[i][0]:
+            out.append((2 * i + 1, f"turn {i}: no stored turn from {int(refs[i].key):#x} onto {int(refs[i + 1].key):#x}"))
+            continue
+        turns.setdefault(head[i][0], []).append(i)
+    for t, idx in turns.items():
+        with cache.acquire(t) as tile:
+            for i in idx:
+                lo, hi = tile.arcs(head[i][1])
+                if refs[i + 1].local not in set(tile.c["arc_out"][lo:hi].tolist()):
+                    out.append((2 * i + 1, f"turn {i}: {int(refs[i].key):#x} -> {int(refs[i + 1].key):#x} "
+                                           "is not an allowed turn"))
+    return [m for _, m in sorted(out, key=lambda x: x[0])]
+
+
+def test_path_checker_reads_each_route_tile_once_with_the_same_verdicts(grid):
+    """The check reads a tile once per visit of the route (it used to read every tile twice: edges, then
+    turns), and reports exactly what the two-pass check reported, on good and forged routes."""
+    from opennav.tiles.allowed import PathChecker
+    store, params = grid["store"], grid["params"]
+    router = TileRouter(store, params, path_check="off")
+    routes = []
+    for o, d, when, traffic in grid_trips(40, seed=5):
+        try:
+            routes.append(router.route(o, d, dep(when), traffic).edges)
+        except SnapError:
+            continue
+    assert any(len({e.tile for e in r}) >= 3 for r in routes)
+    rng = random.Random(7)
+    forged = []
+    for r in routes[:12]:
+        if len(r) < 4:
+            continue
+        r = list(r)
+        k = rng.randrange(1, len(r) - 1)
+        forged += [r[:k] + r[k + 1:], r[:k] + [EdgeRef(r[k].tile, 10 ** 6, r[k].key)] + r[k + 1:],
+                   r[:k] + [EdgeRef(r[k].tile, r[k].local, r[k].key ^ 1)] + r[k + 1:], r[::-1]]
+    found = 0
+    for refs in routes + forged:
+        tiny = PathChecker(store, cache_bytes=1)          # nothing survives between acquires
+        got = tiny.violations(refs)
+        visits = sum(1 for k, e in enumerate(refs) if k == 0 or e.tile != refs[k - 1].tile)
+        assert tiny.cache.stats["misses"] == visits
+        assert got == _two_pass_violations(PathChecker(store, cache_bytes=1).cache, refs)
+        found += bool(got)
+    assert found >= len(forged) // 2
 
 
 @needs_native
