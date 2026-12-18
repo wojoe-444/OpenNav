@@ -36,11 +36,21 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-from .ledger import Ledger, activate, arrays_nbytes, merge_reports, process_memory
+from .ledger import AllocatorTrim, Ledger, activate, arrays_nbytes, merge_reports, process_memory
 from .schedule import SCHEDULES, BlockScheduler, morton_code, od_order, trip_weight  # noqa: F401  (morton_code re-exported)
 
 ENGINES = ("monolith", "tiles", "native-tiles")
 WORKER_MODES = ("processes", "threads")
+
+_TRIM: AllocatorTrim | None = None
+
+
+def allocator_trim() -> AllocatorTrim:
+    """This process's allocator trim (`OPENNAV_MALLOC_TRIM`, see `ledger.AllocatorTrim`), made on first use."""
+    global _TRIM
+    if _TRIM is None:
+        _TRIM = AllocatorTrim()
+    return _TRIM
 
 
 # ---------------------------------------------------------------------------- trips
@@ -464,7 +474,9 @@ def run_threads(engines: list, trips: "TripTable", results: "ResultTable", sched
 
 def _end_stage(eng) -> dict:
     eng.stages["end"] = process_memory()
-    return eng.stats()
+    out = eng.stats()
+    out["allocator_trim"] = allocator_trim().stats()
+    return out
 
 
 def make_engine(spec: dict, ledger: Ledger):
@@ -480,6 +492,7 @@ def _iter_routes(eng, trips, ledger: Ledger, clock=time.process_time):
     """Route each `(index, id, origin, destination, departure)`; yield `(index, distance_m, duration_s, error,
     latency_ms, cpu_ms)`. An unparsable row yields its error with zero (untimed) latency and CPU. `clock`: the
     CPU clock (`time.thread_time` for worker threads: process CPU would count every thread)."""
+    trim = allocator_trim()
     first = True
     for i, _tid, o, d, when in trips:
         if not first and "first_route" not in eng.stages:
@@ -497,7 +510,9 @@ def _iter_routes(eng, trips, ledger: Ledger, clock=time.process_time):
         except Exception as e:  # noqa: BLE001 - every failure becomes a counted error row
             dist = dur = None
             err = f"{type(e).__name__}: {e}"[:300]
-        yield (i, dist, dur, err, (time.perf_counter() - t0) * 1e3, (clock() - c0) * 1e3)
+        row = (i, dist, dur, err, (time.perf_counter() - t0) * 1e3, (clock() - c0) * 1e3)
+        trim.note_trip()  # outside the trip's own timing; in the run's wall and routing CPU
+        yield row
         ledger.sample()
 
 
@@ -576,6 +591,7 @@ def _worker(wid: int, spec: dict, tasks, results, quit_event=None) -> None:
             return
         ledger.set("io_buffers", "chunk", 0)
         results.put(("chunk", wid, res))
+    allocator_trim().before_steady()  # this worker's part of the coordinator's steady reading
     stats = _end_stage(eng)
     stats["route_cpu_s"] = round(time.process_time() - cpu0, 3)
     results.put(("done", wid, ledger.report(), stats, process_memory(), time.perf_counter() - t0))
@@ -701,6 +717,7 @@ def run(spec: dict) -> dict:
         ledger.set("io_buffers", "results", results.nbytes, basis="nbytes(arrays)+model(strings)")
         ledger.sample()
         if not fatal:
+            allocator_trim().before_steady()
             steady = steady_handshake(spec, ledger.total, 1)
         schedule = _schedule_report(trips, sched, sched_mode, chunk, sched_info, given, spec, workers)
     elif workers <= 1:
@@ -716,6 +733,7 @@ def run(spec: dict) -> dict:
         stats.append(_end_stage(eng))
         ledger.set("io_buffers", "results", results.nbytes, basis="nbytes(arrays)+model(strings)")
         ledger.sample()
+        allocator_trim().before_steady()
         steady = steady_handshake(spec, ledger.total, 1)
     else:
         import multiprocessing as mp
@@ -779,6 +797,7 @@ def run(spec: dict) -> dict:
         ledger.set("io_buffers", "results", results.nbytes, basis="nbytes(arrays)+model(strings)")
         schedule = _schedule_report(trips, sched, sched_mode, chunk, sched_info, given, spec, workers)
         if not fatal:
+            allocator_trim().before_steady()
             steady = steady_handshake(spec, ledger.total + sum(r["total"] for r in worker_reports), workers + 1)
         quit_event.set()
         for p in procs:
@@ -837,6 +856,7 @@ def run(spec: dict) -> dict:
         "route_start_mark": route_mark,
         "output_sha256": h.hexdigest(), "ledger": merge_reports(reports), "steady": steady, "router_stats": stats,
         "schedule": schedule, "balance": balance(stats),
+        "allocator_trim": allocator_trim().stats(),
         "coordinator_process_memory": process_memory(),
     }
 

@@ -16,9 +16,9 @@ import numpy as np
 
 from ..engine.native import library_path
 from ..engine.search import traversed_fractions
-from .keys import NONE32, SearchLimitError, SnapError, TileIntegrityError
+from .keys import NONE32, NoRouteError, SearchLimitError, SnapError, TileIntegrityError
 from .native_pages import QueryPages, _CorePage
-from .router import EdgeRef, TileRoute, TileRouter, TileSnap
+from .router import EdgeList, EdgeRef, TileRoute, TileRouter, TileSnap
 
 
 class _Endpoint(ct.Structure):
@@ -419,7 +419,7 @@ class _QueryCache:
 
 # Counters of the last v2 query (`opennav_tiles_v2_stats_v1`), in the kernel's order.
 KERNEL_STATS = ('groups_settled', 'bound_arcs', 'core_sweeps', 'full_sweeps', 'exit_scans', 'key_resolutions',
-                'labels', 'expansions')
+                'labels', 'expansions', 'ghost_reuses')
 
 
 class _Workspace:
@@ -443,7 +443,7 @@ class _Workspace:
         _Workspace._free(self.library, self.handle)
 
 
-_SCRATCH_BASIS = 'nbytes (native search-state capacities, high-water per process; unpack and sweep buffers)'
+_SCRATCH_BASIS = 'nbytes (native search-state capacities held now, per workspace; unpack and sweep buffers)'
 
 
 def _return_budget(cache, nbytes):
@@ -456,7 +456,7 @@ def _check(status, limit):
     if status == -2:
         raise SearchLimitError(f'query exceeded {limit} states')
     if status == -3:
-        raise SnapError('no route found between origin and destination')
+        raise NoRouteError('no route found between origin and destination')
     if status:
         raise TileIntegrityError(f'invalid native tile search data (status {status})')
 
@@ -513,7 +513,10 @@ class NativeTileRouter(TileRouter):
                 self.prepared.cache.budget -= self._own_bytes
             weakref.finalize(self, _return_budget, self.prepared.cache, self._own_bytes)
         if self.prepared and self.prepared.bound_bytes and share is None:  # a shared graph is charged once
-            self.page_budget -= self.prepared.bound_bytes + self.prepared.landmark_bytes
+            # what the loaded graph holds (the Rust copy, its landmark table included), as the `overlay` ledger
+            # line reports it; not bounds.bin's size plus landmarks.bin's, which counted landmarks twice and f64
+            # weights the f32 graph does not keep
+            self.page_budget -= self.prepared.bound_memory_bytes
             self.library.opennav_tiles_bounds_v1.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t,
                                                             ct.c_void_p, ct.c_size_t]
             self.library.opennav_tiles_bounds_v1.restype = ct.c_int32
@@ -552,6 +555,14 @@ class NativeTileRouter(TileRouter):
     def _register_native_ledger(self):
         led, key, prepared = self.ledger, id(self), self.prepared
         led.gauge('snap_index', (key, 'pages'), lambda: self.snap_pages.resident if self.snap_pages else 0)
+        sp = self.snap_pages
+        if sp is not None and getattr(sp, 'native', False):
+            # the v2 reader's fixed part, one per router: Rust's block directory (48 B a tile) and extents (32 B a
+            # tile), plus the Python side's extents copy and answer buffers (its LRU is the 'pages' gauge)
+            fixed = len(sp.entries) * (48 + 32) + sum(
+                getattr(getattr(sp, name, None), 'nbytes', 0) for name in ('_extents', '_edges', '_owners'))
+            led.set('snap_index', (key, 'snapper'), fixed,
+                    basis='model(48+32 B per tile in Rust) + nbytes(extents, buffers)')
         if prepared is not None:
             prepared.cache.ledger_update(led)
             if prepared.bound_bytes and self.shared_with is None:  # shared: counted on the owner's line
@@ -624,17 +635,18 @@ class NativeTileRouter(TileRouter):
             self.last_kernel_stats = dict(zip(KERNEL_STATS, values))
 
     def _note_scratch(self, handle):
-        '''Native search state of the query about to be freed. The ledger line holds the high-water mark: the
-        allocator keeps freed blocks for reuse, so the process stays charged for the largest query so far.'''
+        '''Native search state of the query that just ended: what this thread's workspace holds until the next
+        query starts and trims it (labels beyond 4 MB, per-tile state). The ledger line is the current value, so
+        it falls after a large query; the ledger keeps the peak of the total itself. `peak_scratch_bytes` is the
+        high-water mark (reported in the router stats).'''
         fn = getattr(self.library, 'opennav_tiles_v2_scratch_bytes_v1', None)
         if fn is None:
             return
         now = int(fn(handle))
         self.last_scratch_bytes = now
-        if now > self.peak_scratch_bytes:
-            self.peak_scratch_bytes = now
-            if self.ledger is not None:
-                self.ledger.set('scratch', (id(self), 'native'), now, basis=_SCRATCH_BASIS)
+        self.peak_scratch_bytes = max(self.peak_scratch_bytes, now)
+        if self.ledger is not None:
+            self.ledger.set('scratch', (id(self), 'native'), now, basis=_SCRATCH_BASIS)
 
     def _endpoints(self, snap, cache):
         if not snap.edges:
@@ -694,7 +706,7 @@ class NativeTileRouter(TileRouter):
             # different weak components: no route exists (exact; see native_pages._tile_components). The same
             # error as a search that runs out, without reading a page or settling the bound graph.
             self.unreachable_pruned += 1
-            raise SnapError('no route found between origin and destination')
+            raise NoRouteError('no route found between origin and destination')
         if traffic and departure is None:
             departure = datetime.now()
         cache = _QueryCache(self, None, departure, traffic)
@@ -788,7 +800,7 @@ class NativeTileRouter(TileRouter):
         lib = self.library
         has_native_unpack = hasattr(lib, 'opennav_tiles_unpack_core_v1')
         has_run = hasattr(lib, 'opennav_tiles_unpack_run_v1')
-        refs = []
+        tile_chunks, local_chunks, key_chunks = [], [], []  # the path's edges, as arrays (`EdgeList`)
         len_chunks = []
         time_chunks = []
         turn_chunks = []
@@ -809,8 +821,9 @@ class NativeTileRouter(TileRouter):
             if kinds[a] == 0:
                 entry = cache.page(owner)
                 cols = entry.c
-                keys = cols['edge_key'][locs]
-                refs.extend(EdgeRef(owner, l, k) for l, k in zip(locs.tolist(), keys.tolist()))
+                tile_chunks.append(np.full(b - a, owner, dtype=np.int64))
+                local_chunks.append(locs)
+                key_chunks.append(cols['edge_key'][locs])
                 len_chunks.append(cols['length_m'][locs].astype(np.float64))
                 time_chunks.append(cols['edge_time'][locs].astype(np.float64))
                 turns = np.empty(b - a, dtype=np.float64)
@@ -820,9 +833,9 @@ class NativeTileRouter(TileRouter):
                 turn_chunks.append(turns)
             elif compact_runs is not None:
                 lo, hi = compact_runs[a]
-                n_out = hi - lo
-                refs.extend(map(EdgeRef, [owner] * n_out, compact_out[0][lo:hi].tolist(),
-                                compact_out[1][lo:hi].tolist()))
+                tile_chunks.append(np.full(hi - lo, owner, dtype=np.int64))
+                local_chunks.append(compact_out[0][lo:hi])
+                key_chunks.append(compact_out[1][lo:hi])
                 len_chunks.append(compact_out[2][lo:hi])
                 time_chunks.append(compact_out[3][lo:hi])
                 turn_chunks.append(compact_out[4][lo:hi])
@@ -834,7 +847,9 @@ class NativeTileRouter(TileRouter):
                 native = getattr(ucols, 'native', None) if has_run else None
                 if native is not None:
                     run = self._unpack_run(native, steps[a:b, 1], alpha, beta, has_traffic)
-                    refs.extend(EdgeRef(owner, l, k) for l, k in zip(run[0].tolist(), run[1].tolist()))
+                    tile_chunks.append(np.full(len(run[0]), owner, dtype=np.int64))
+                    local_chunks.append(run[0])
+                    key_chunks.append(run[1])
                     len_chunks.append(run[2])
                     time_chunks.append(run[3])
                     turn_chunks.append(run[4])
@@ -876,8 +891,9 @@ class NativeTileRouter(TileRouter):
                     leaves = np.asarray(out, dtype=np.uint32)
 
                 te = ucols['leaf_edge'][leaves]
-                refs.extend(EdgeRef(owner, l, k) for l, k in zip(ucols['t_local'][te].tolist(),
-                                                                 ucols['t_key'][te].tolist()))
+                tile_chunks.append(np.full(len(te), owner, dtype=np.int64))
+                local_chunks.append(ucols['t_local'][te])
+                key_chunks.append(ucols['t_key'][te])
                 len_chunks.append(ucols['t_length'][te])
                 if has_traffic:
                     f = np.clip(1.0 + ucols['t_u'][te] * (alpha + ucols['t_krad'][te] * beta), 0.8, 4.0)
@@ -886,6 +902,9 @@ class NativeTileRouter(TileRouter):
                     time_chunks.append(ucols['t_free'][te])
                 turn_chunks.append(ucols['eta'][ucols['leaf_eta_id'][leaves]])
 
+        refs = EdgeList(*(np.concatenate([c.astype(t, copy=False) for c in chunks])
+                          for chunks, t in ((tile_chunks, np.int64), (local_chunks, np.int64),
+                                            (key_chunks, np.uint64))))
         count = len(refs)
         fractions = traversed_fractions(count, start, end)
         arr_len = np.concatenate(len_chunks) * fractions

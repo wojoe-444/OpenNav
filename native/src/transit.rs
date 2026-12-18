@@ -16,8 +16,8 @@ const UNREACHABLE: i32 = -3;
 const BOUND_ROUNDING_SLACK: f64 = 1e-5;
 
 /// Profile counters of a query: groups settled, bound arcs scanned, sweeps (core), sweeps (full), exit
-/// scans, tile-key resolutions, labels, expansions.
-const STATS: usize = 8;
+/// scans, tile-key resolutions, labels, expansions, ghost arrivals that replaced a dearer one in place.
+const STATS: usize = 9;
 
 const STEP_FULL: u32 = 0;
 const STEP_CORE: u32 = 1;
@@ -1856,10 +1856,110 @@ impl LabelV2 {
     }
 }
 
+/// Labels in fixed slabs of `LABEL_SLAB` (2 MiB each). Growth adds one slab and never moves the others, so a
+/// large query holds its labels plus less than one slab: no power-of-two over-allocation and no reallocation
+/// that briefly holds the old and the new copy together (a `Vec` crossing 2^22 labels held 134 + 268 MB at once).
+/// `truncate_to` frees every slab beyond the kept ones.
+struct Labels {
+    slabs: Vec<Vec<LabelV2>>,
+    len: usize,
+}
+
+const LABEL_SLAB_SHIFT: u32 = 16;
+const LABEL_SLAB: usize = 1 << LABEL_SLAB_SHIFT;
+const LABEL_SLAB_MASK: usize = LABEL_SLAB - 1;
+
+impl Labels {
+    fn new() -> Self {
+        Self { slabs: Vec::new(), len: 0 }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push(&mut self, label: LabelV2) {
+        let s = self.len >> LABEL_SLAB_SHIFT;
+        if s == self.slabs.len() {
+            self.slabs.push(Vec::with_capacity(LABEL_SLAB));
+        }
+        self.slabs[s].push(label);
+        self.len += 1;
+    }
+
+    /// Empty; keeps the first `keep` labels' slabs (allocated) and frees the rest.
+    fn truncate_to(&mut self, keep: usize) {
+        let keep_slabs = keep.div_ceil(LABEL_SLAB);
+        self.slabs.truncate(keep_slabs);
+        for s in &mut self.slabs {
+            s.clear();
+        }
+        if self.slabs.capacity() > keep_slabs.max(64) {
+            self.slabs.shrink_to(keep_slabs.max(64));
+        }
+        self.len = 0;
+    }
+
+    /// Heap bytes held: every slab's capacity and the slab table.
+    fn capacity_bytes(&self) -> usize {
+        self.slabs.capacity() * std::mem::size_of::<Vec<LabelV2>>()
+            + self.slabs.iter().map(vec_bytes).sum::<usize>()
+    }
+}
+
+impl std::ops::Index<usize> for Labels {
+    type Output = LabelV2;
+    #[inline]
+    fn index(&self, i: usize) -> &LabelV2 {
+        debug_assert!(i < self.len);
+        &self.slabs[i >> LABEL_SLAB_SHIFT][i & LABEL_SLAB_MASK]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Labels {
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut LabelV2 {
+        debug_assert!(i < self.len);
+        &mut self.slabs[i >> LABEL_SLAB_SHIFT][i & LABEL_SLAB_MASK]
+    }
+}
+
+/// A tile queue entry: label `node` at `cost`, ordered by `(cost, seq)`. `seq` is the label's creation number
+/// counting every ghost improvement as a new label (as the kernel did before ghost labels were updated in
+/// place), so the pop order, and with it every tie between equal costs, is exactly the order before that change.
+#[derive(Clone, Copy)]
+struct QItem {
+    cost: f64,
+    node: u32,
+    seq: u32,
+}
+
+impl PartialEq for QItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for QItem {}
+impl PartialOrd for QItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for QItem {
+    // Reversed, so `BinaryHeap` (a max-heap) pops the smallest cost, then the smallest sequence number.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.cost.total_cmp(&self.cost).then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
 struct WorkV2 {
-    queue: BinaryHeap<Item>,
+    queue: BinaryHeap<QItem>,
     ids: Vec<u32>,
-    best_ghost: Vec<f64>,
+    /// Per ghost slot (index `slot - orig_edges`): the label of the best arrival so far, or NONE. A cheaper
+    /// arrival overwrites that label in place (as a sweep does for a core node), so a ghost holds one label.
+    ghost_ids: Vec<u32>,
     /// The tile's key in `tile_heap`: the smallest bounded priority of its queued arrivals. While
     /// `key_exact` is false it is only a lower bound (some arrival's bound group is not settled yet), and
     /// `next` settles enough of the bound graph to make it exact before the tile can be chosen.
@@ -1878,7 +1978,7 @@ impl Default for WorkV2 {
         Self {
             queue: BinaryHeap::new(),
             ids: Vec::new(),
-            best_ghost: Vec::new(),
+            ghost_ids: Vec::new(),
             minimum: None,
             key_exact: true,
             exact_min: f64::INFINITY,
@@ -1919,7 +2019,10 @@ pub struct QueryV2 {
     work: Vec<WorkV2>,
     /// Tiles whose `work` entry this query changed (each listed once, see `touch`).
     touched_tiles: Vec<u32>,
-    labels: Vec<LabelV2>,
+    labels: Labels,
+    /// `labels.len()` at each in-place ghost improvement (non-decreasing): label `i` was the
+    /// `i + (events at or below i)`-th label created, counting improvements as creations (see `QItem`).
+    ghost_reuses: Vec<u32>,
     /// `(start_tile_idx, exit_edge)` of labels whose parent is a start-tile exit.
     start_exits: Vec<(u32, u32)>,
     starts: Vec<Endpoint>,
@@ -1989,7 +2092,8 @@ impl QueryV2 {
         let mut q = Self {
             work: Vec::new(),
             touched_tiles: Vec::new(),
-            labels: Vec::new(),
+            labels: Labels::new(),
+            ghost_reuses: Vec::new(),
             start_exits: Vec::new(),
             starts: Vec::new(),
             targets: Vec::new(),
@@ -2080,8 +2184,9 @@ impl QueryV2 {
         }
         self.goal_tiles.clear();
         self.start_tiles.clear();
-        self.labels.clear();
-        shrink(&mut self.labels, KEEP_LABELS);
+        self.labels.truncate_to(KEEP_LABELS);
+        self.ghost_reuses.clear();
+        shrink(&mut self.ghost_reuses, KEEP_ENTRIES);
         self.start_exits.clear();
         shrink(&mut self.start_exits, KEEP_ENTRIES);
         self.tile_heap.clear();
@@ -2114,6 +2219,18 @@ impl QueryV2 {
             w.touched = true;
             self.touched_tiles.push(t as u32);
         }
+    }
+
+    /// The creation number of the next label or ghost improvement (see `QItem`).
+    #[inline]
+    fn next_seq(&self) -> Result<u32, i32> {
+        u32::try_from(self.labels.len() + self.ghost_reuses.len()).map_err(|_| LIMIT)
+    }
+
+    /// The creation number of label `id`: its index plus the ghost improvements made before it was created.
+    #[inline]
+    fn seq_of(&self, id: u32) -> u32 {
+        id + self.ghost_reuses.partition_point(|&p| p <= id) as u32
     }
 
     /// The edge count of tile `t` for the dedup of arrivals: from the bound graph once `solve_bounds` ran,
@@ -2630,27 +2747,40 @@ impl QueryV2 {
             return Ok(());
         }
 
-        // Deduplicate dominated arrivals at the exact same ghost slot
+        // Deduplicate dominated arrivals at the exact same ghost slot; a cheaper one replaces the slot's label.
         let orig_edges = self.orig_edges(tt);
         self.touch(tt);
-        let work = &mut self.work[tt];
+        let mut reuse = None;
         if orig_edges > 0 {
             if let Some(gi) = (ghost_slot as usize).checked_sub(orig_edges) {
-                if work.best_ghost.len() <= gi {
-                    work.best_ghost.resize(gi + 1, f64::INFINITY);
+                let work = &mut self.work[tt];
+                if work.ghost_ids.len() <= gi {
+                    work.ghost_ids.resize(gi + 1, NONE);
                 }
-                if cost >= work.best_ghost[gi] {
-                    return Ok(());
+                let id = work.ghost_ids[gi];
+                if id != NONE {
+                    if cost >= self.labels[id as usize].cost {
+                        return Ok(());
+                    }
+                    reuse = Some(id);
+                } else {
+                    reuse = Some(NONE);
                 }
-                work.best_ghost[gi] = cost;
             }
         }
 
-        if self.states >= self.limit {
-            return Err(LIMIT);
-        }
-        self.states += 1;
-        let node = self.labels.len() as u32;
+        // `seq`: this arrival's creation number as if every arrival made a new label (see `QItem`)
+        let seq = self.next_seq()?;
+        let node = match reuse {
+            Some(id) if id != NONE => id,
+            _ => {
+                if self.states >= self.limit {
+                    return Err(LIMIT);
+                }
+                self.states += 1;
+                self.labels.len() as u32
+            }
+        };
         let (kind, index) = match parent {
             LabelParent::Label(p) => (PARENT_LABEL, p),
             LabelParent::StartDirect(si) => (PARENT_START_DIRECT, si),
@@ -2659,7 +2789,7 @@ impl QueryV2 {
                 (PARENT_START_EXIT, (self.start_exits.len() - 1) as u32)
             }
         };
-        self.labels.push(LabelV2 {
+        let label = LabelV2 {
             cost,
             parent: index,
             tile: target_tile,
@@ -2667,7 +2797,21 @@ impl QueryV2 {
             slot: ghost_slot,
             core_node: NONE,
             flags: kind | LABEL_GHOST,
-        });
+        };
+        match reuse {
+            Some(id) if id != NONE => {
+                // the old arrival's queue entry (if any) no longer matches the label's cost and is skipped
+                self.labels[id as usize] = label;
+                self.ghost_reuses.push(self.labels.len() as u32);
+                self.stats[8] += 1;
+            }
+            Some(_) => {
+                self.labels.push(label);
+                let gi = ghost_slot as usize - orig_edges;
+                self.work[tt].ghost_ids[gi] = node;
+            }
+            None => self.labels.push(label),
+        }
         let work = &mut self.work[tt];
         let old = work.minimum.unwrap_or(f64::INFINITY);
         let minimum = old.min(bound);
@@ -2684,7 +2828,7 @@ impl QueryV2 {
             }
         }
         work.minimum = Some(minimum);
-        work.queue.push(Item { cost, node });
+        work.queue.push(QItem { cost, node, seq });
         if changed {
             self.tile_heap.push(Item { cost: minimum, node: target_tile });
         }
@@ -2990,18 +3134,19 @@ impl QueryV2 {
                     kind: STEP_CORE,
                 };
                 let label = LabelV2::swept(ncost, item.node, step, v as u32);
-                let new_node = if id == NONE {
+                let (new_node, seq) = if id == NONE {
                     if self.states >= self.limit {
                         return Err(LIMIT);
                     }
                     self.states += 1;
+                    let seq = self.next_seq()?;
                     let idx = self.labels.len() as u32;
                     self.labels.push(label);
                     ids[v] = idx;
-                    idx
+                    (idx, seq)
                 } else {
                     self.labels[id as usize] = label;
-                    id
+                    (id, self.seq_of(id))
                 };
                 if head != page.tile {
                     if head_slot != NONE {
@@ -3013,9 +3158,10 @@ impl QueryV2 {
                         have_min_rem = true;
                     }
                     if min_rem == 0.0 || (ncost + min_rem) * (1.0 - BOUND_ROUNDING_SLACK) < self.best {
-                        self.work[tile].queue.push(Item {
+                        self.work[tile].queue.push(QItem {
                             cost: ncost,
                             node: new_node,
+                            seq,
                         });
                     }
                 }
@@ -3080,27 +3226,29 @@ impl QueryV2 {
                     kind: STEP_FULL,
                 };
                 let label = LabelV2::swept(ncost, item.node, step, NONE);
-                let new_node = if id == NONE {
+                let (new_node, seq) = if id == NONE {
                     if self.states >= self.limit {
                         return Err(LIMIT);
                     }
                     self.states += 1;
+                    let seq = self.next_seq()?;
                     let idx = self.labels.len() as u32;
                     self.labels.push(label);
                     ids[v] = idx;
-                    idx
+                    (idx, seq)
                 } else {
                     self.labels[id as usize] = label;
-                    id
+                    (id, self.seq_of(id))
                 };
                 if head != page.tile {
                     if head_slot != NONE {
                         self.arrive_at_ghost(head, head_slot, ncost, LabelParent::Label(new_node))?;
                     }
                 } else if head_slot != NONE {
-                    self.work[tile].queue.push(Item {
+                    self.work[tile].queue.push(QItem {
                         cost: ncost,
                         node: new_node,
+                        seq,
                     });
                 }
             }
@@ -3415,7 +3563,8 @@ impl QueryV2 {
         let mut total = std::mem::size_of::<Self>()
             + vec_bytes(&self.work)
             + vec_bytes(&self.touched_tiles)
-            + vec_bytes(&self.labels)
+            + self.labels.capacity_bytes()
+            + vec_bytes(&self.ghost_reuses)
             + vec_bytes(&self.start_exits)
             + vec_bytes(&self.group_touched)
             + vec_bytes(&self.pot_touched)
@@ -3437,9 +3586,9 @@ impl QueryV2 {
             + self.tile_heap.capacity() * std::mem::size_of::<Item>()
             + vec_bytes(&self.path);
         for w in &self.work {
-            total += w.queue.capacity() * std::mem::size_of::<Item>()
+            total += w.queue.capacity() * std::mem::size_of::<QItem>()
                 + vec_bytes(&w.ids)
-                + vec_bytes(&w.best_ghost)
+                + vec_bytes(&w.ghost_ids)
                 + vec_bytes(&w.pending);
         }
         for g in &self.goal_tiles {
@@ -4023,6 +4172,48 @@ mod tests {
         assert!(!big.compact());
         assert!(matches!(big.data, BoundWeights::F64(_)));
         assert_eq!(std::mem::size_of::<LabelV2>(), 32);
+    }
+
+    fn label(cost: f64) -> LabelV2 {
+        LabelV2 { cost, parent: 0, tile: 0, local: 0, slot: 0, core_node: NONE, flags: 0 }
+    }
+
+    #[test]
+    fn labels_grow_by_slab_and_trim_to_the_kept_slabs() {
+        let mut labels = Labels::new();
+        let n = 3 * LABEL_SLAB + 5;
+        for i in 0..n {
+            labels.push(label(i as f64));
+        }
+        assert_eq!(labels.len(), n);
+        assert_eq!(labels.slabs.len(), 4);
+        assert!(labels.slabs.iter().all(|s| s.capacity() == LABEL_SLAB)); // never reallocated
+        for i in [0, LABEL_SLAB - 1, LABEL_SLAB, 2 * LABEL_SLAB + 7, n - 1] {
+            assert_eq!(labels[i].cost, i as f64);
+        }
+        labels[LABEL_SLAB + 3] = label(-1.0);
+        assert_eq!(labels[LABEL_SLAB + 3].cost, -1.0);
+        let slab_table = labels.slabs.capacity() * std::mem::size_of::<Vec<LabelV2>>();
+        assert_eq!(labels.capacity_bytes(), slab_table + 4 * LABEL_SLAB * 32);
+        labels.truncate_to(KEEP_LABELS);
+        assert_eq!(labels.len(), 0);
+        assert_eq!(labels.slabs.len(), KEEP_LABELS / LABEL_SLAB);
+        let slab_table = labels.slabs.capacity() * std::mem::size_of::<Vec<LabelV2>>();
+        assert_eq!(labels.capacity_bytes(), slab_table + KEEP_LABELS * 32);
+        labels.push(label(7.0));
+        assert_eq!((labels.len(), labels[0].cost), (1, 7.0));
+    }
+
+    #[test]
+    fn queue_order_is_cost_then_creation_number() {
+        let mut heap = BinaryHeap::new();
+        // node ids differ from creation numbers once ghost labels are reused; ties follow `seq`
+        heap.push(QItem { cost: 2.0, node: 1, seq: 9 });
+        heap.push(QItem { cost: 1.0, node: 5, seq: 4 });
+        heap.push(QItem { cost: 1.0, node: 2, seq: 6 });
+        heap.push(QItem { cost: 1.0, node: 9, seq: 3 });
+        let order: Vec<u32> = std::iter::from_fn(|| heap.pop().map(|i| i.node)).collect();
+        assert_eq!(order, vec![9, 5, 2, 1]);
     }
 
     #[test]

@@ -33,6 +33,11 @@ class SnapError(TileError, ValueError):
     """No admissible road within the snap radius."""
 
 
+class NoRouteError(SnapError):
+    """Both points snapped, but no route connects them (different components, or a one-way trap). A `SnapError`
+    subclass, so callers that catch `SnapError` behave as before; reports count it apart from snap failures."""
+
+
 class SearchLimitError(TileError, ValueError):
     """A query touched more states than the configured cap."""
 
