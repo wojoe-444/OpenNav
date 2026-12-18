@@ -477,3 +477,36 @@ def test_measure_real_cgroup_two_workers(grid, tmp_path):
         assert rep["physical_io"]["basis"].startswith("routing phase")
         assert rep["physical_io"]["logical"]["bytes"] > 0
     print(json.dumps({k: rep[k] for k in ("checks", "ledger_vs_meter")}, indent=1))
+
+
+def _exit_silently(code):
+    os._exit(code)
+
+
+def _say_then_exit(q):
+    q.put(("fatal", 1, "MemoryError: said before exiting"))
+
+
+def test_coordinator_counts_a_worker_that_dies_without_reporting():
+    """A worker killed by a native abort (e.g. a Rust allocation refused at the Job Object limit) sends nothing;
+    the coordinator must count it as fatal instead of waiting on the result queue forever."""
+    import multiprocessing as mp
+    from opennav.measure.workload import _recv
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    dead = ctx.Process(target=_exit_silently, args=(7,))
+    said = ctx.Process(target=_say_then_exit, args=(q,))
+    dead.start(); said.start()
+    dead.join(60); said.join(60)
+    first = _recv(q, {0: dead, 1: said}, {1}, poll=0.2)          # a message sent before exiting is delivered
+    assert first == ("fatal", 1, "MemoryError: said before exiting")
+    msg = _recv(q, {0: dead, 1: said}, {0}, poll=0.2)
+    assert msg[0] == "fatal" and msg[1] == 0 and "exited with code 7" in msg[2]
+
+
+def test_measure_passes_the_state_limit_to_the_router(grid, tmp_path):
+    p, rep = _measure(tmp_path, "--engine", "tiles", "--package", str(grid / "pkg"), "--trips",
+                      str(grid / "trips.csv"), "--meter", "none", "--max-states", "1")
+    w = rep["workload"]
+    assert w["routed"] == 0 and w["error_kinds"].get("SearchLimitError", 0) >= 1
+    assert w["errors"] + w["not_routed"] == w["trips"]
