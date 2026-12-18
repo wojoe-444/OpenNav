@@ -1429,9 +1429,12 @@ native/tiles.md, "Native chunk store and format v3 search cores".
 - Linux CI (run 50252084277): G6 `575e8e8d…`, the same as #133, in every variant including v3 in processes
   and threads; 2,000 trips `066dc389…` in every mode and format.
 
-The measurements below were taken before WP-B (#137) and WP-D (#132) merged. After rebasing onto both, the
-600-trip check still gives `d5e6db79…` (Python readers, 1 worker; chunk store, 2 processes; v3 cores, 3 threads,
-40 MB). `prepare_bounds` (now WP-B's `bounds_prep`) also reads v3 cores; the bound graph it builds equals the
+The measurements below were taken before WP-D (#132), WP-B (#137) and WP-E (#138) merged. After rebasing onto
+all three, the 600-trip check still gives `d5e6db79…`:
+- Python readers, 1 worker; chunk store, 2 processes;
+- v3 cores, 3 threads, 40 MB;
+- `OPENNAV_PAGE_EVICTION=segmented` (Python readers);
+- v3 with `lru`, 2 threads. `prepare_bounds` (now WP-B's `bounds_prep`) also reads v3 cores; the bound graph it builds equals the
 one built from v2, byte for byte (`test_prepare_bounds_on_a_v3_sidecar`).
 
 | Change | Code | Measured here | Review's claim |
@@ -1548,6 +1551,8 @@ mean of 2 runs: base 21.1 s, new v2 18.2 s (−14 %), new v3 16.1 s (−24 %). A
 - **The chunk store is on by default** for compact sidecars (`OPENNAV_NATIVE_CHUNKS=0` restores the Python
   readers).
 - **v2 stays the default format of every writer**, and v2 sidecars stay readable.
+- **`OPENNAV_PAGE_EVICTION=segmented`** (WP-E, section 17, opt-in) is not implemented by the store. With it,
+  v2 sidecars use the Python readers, as before this change, and v3 sidecars refuse to open.
 - **v3 is opt-in:**
   - New sidecars: `prepare_pages(compact_pages=3)` or `benchmarks.multistate prepare --compact --core-format 3`.
   - From v1: `convert_sidecar(core_format=3)` or `compact --core-format 3`.

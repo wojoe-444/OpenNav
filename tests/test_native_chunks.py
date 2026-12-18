@@ -227,3 +227,18 @@ def test_prepare_bounds_on_a_v3_sidecar(grid, tmp_path):
     reference = NativeTileRouter(store, params, pages=copies['v2'], cache_bytes=4_000_000)
     for o, d, w in _items(10, seed=21):
         assert outcome(router, o, d, w) == outcome(reference, o, d, w)
+
+
+def test_segmented_order_uses_the_python_readers(grid, monkeypatch):
+    """The store implements 'pages-first' and 'lru'; under WP-E's opt-in 'segmented' order a v2 sidecar uses the
+    Python readers (same routes) and a v3 sidecar refuses to open."""
+    store, params = grid['store'], grid['params']
+    items = _items(12, seed=4)
+    want = [outcome(NativeTileRouter(store, params, pages=grid['v2'], cache_bytes=60_000), o, d, w)
+            for o, d, w in items]
+    monkeypatch.setenv('OPENNAV_PAGE_EVICTION', 'segmented')
+    router = NativeTileRouter(store, params, pages=grid['v2'], cache_bytes=60_000)
+    assert router.prepared.chunks is None and router.prepared.cache.policy == 'segmented'
+    assert [outcome(router, o, d, w) for o, d, w in items] == want
+    with pytest.raises(Exception, match='eviction order'):
+        NativeTileRouter(store, params, pages=grid['v3'], cache_bytes=60_000)

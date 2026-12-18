@@ -531,7 +531,10 @@ With a compact sidecar, the kernel reads search cores, unpack blocks and detail 
   only within the rest of the budget. When room must come from Python's side (a page first under
   `pages-first`, or only from the query's own weighted pages), the call returns `NEED_ROOM`; Python makes room
   (`PageCache.admit`) and repeats the call once with `force`. `PageCache.trim` evicts from both sides in the
-  policy's order, so `OPENNAV_PAGE_EVICTION` and the budget mean what they did.
+  policy's order, so `OPENNAV_PAGE_EVICTION` and the budget mean what they did. The store implements
+  `pages-first` and `lru`. Under the opt-in `segmented` order (WP-E), compact v2 sidecars use the Python readers,
+  which implement it, and a v3 sidecar refuses to open (`TileMismatchError`). Porting `segmented` to the store is
+  not done.
 - **Kernel calls.** `opennav_tiles_v2_run_store_v1` sweeps while the next tile has a core, loading missing cores
   itself, so a run of core tiles is one call. `opennav_chunks_unpack_v1` expands every core step of a path in
   one call (reading its blocks in runs of up to 256 KiB). `opennav_chunks_details_v1` reads an endpoint
