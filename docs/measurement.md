@@ -248,6 +248,45 @@ Hosts:
   check still applies, and the CI job now fails when G0 fails one. The tile engines keep the rule as a check.
 * The Windows wall latency is about 3.6x its CPU time (contended host). On Linux wall ≈ CPU.
 
+### Lean runtime and OD scheduling (review WP2): Windows proxy, before and after
+
+These are Windows Job Object figures, **not qualifying**. The host was an 8-core laptop shared with other jobs, and
+each configuration ran once. "Before" is the parent commit, run from its own checkout; "after" is this change.
+Settings were 2 workers and `OPENBLAS_NUM_THREADS=1`, as the meter sets it. The same native library was used for
+both, and every output below has the same SHA-256 within its corpus.
+
+Import, one process (`TileStore` + `NativeTileRouter`, five runs each): working set fell from 89-94 MB to 31 MB,
+private commit from 94-100 MB to 54 MB, and module count from 862 to 230 (pyarrow, scipy and requests are gone).
+Import time fell from 11-19 s to 1.6-2.8 s, though that figure is noisy on this host.
+
+| | Atlanta 64 tiles, G6 corpus (100 trips, chunk 10, 32 MB cache) | multi-state 1,667 tiles, first 600 G7a trips (chunk 50, 200 MB cache) |
+|---|---:|---:|
+| peak job commit, before (`origin`) | 319.6 MB | 785.5 MB |
+| peak job commit, after: `od` / `origin` / `input` | 217.8 / 216.7 / 216.6 MB | 682.2 / 676.2 / 688.4 MB |
+| ledger `runtime` line per worker, before / after | 95.0 / 55.7 MB | 94.9 / 55.7 MB |
+| page + transit bytes read, after: `od` / `origin` / `input` | 261 / 253 / 323 MB | 2,802 / 2,785 / 3,852 MB |
+| route CPU max ÷ mean, after: `od` / `origin` / `input` | 1.004 / 1.046 / 1.000 | **1.002** / 1.045 / 1.085 |
+| page bytes max ÷ mean, after: `od` / `origin` / `input` | 1.035 / 1.007 / 1.009 | **1.010** / 1.071 / 1.082 |
+| route wall, after: `od` / `origin` / `input` | 15.4 / 15.2 / 14.4 s | 139 / 143 / 161 s |
+
+What this shows:
+
+* **Memory.** Dropping pyarrow and scipy from the worker saves about 39 MB of private commit per worker on Windows.
+  Peak job commit fell by 102 MB on Atlanta and by 97-109 MB on the multi-state run, both with 2 workers.
+* **Scheduling.** `od` reads the same bytes as `origin` (+0.6 % on the multi-state corpus, +3 % on the
+  100-trip Atlanta corpus). Both read 27 % fewer than `input`. So the two-level order did not cut bytes beyond
+  origin sorting at this size: per-worker caches of 200 MB already hold a worker's origin region. What `od`
+  improved is balance on the multi-state corpus: CPU max ÷ mean went from 1.045 to 1.002 and page bytes from
+  1.071 to 1.010. That came from cost-weighted blocks and block stealing. On Atlanta's 100 trips, balance is
+  decided by a few costly trips and is noise.
+* **Package metadata.** `TileStore` retains 203 B a tile against 1,106 B before: about 2 MB instead of 11.6 MB per
+  process at 10,500 tiles. On the multi-state package (1,667 tiles, warm cache), opening took a median 343 ms
+  against 816 ms before.
+* **Coordinator.** At 100,000 trips (tracemalloc), trips take 5.1 MB against 43.6 MB, and results 3.5 MB against
+  22.4 MB. The old `io_buffers` line used a shallow `getsizeof` and counted about 9 MB of the 43.6.
+
+Not measured here: the Linux cgroup figures (the `measure-atlanta` CI job), and the national package.
+
 ### G6 after page-cache bounding and origin scheduling (#113)
 
 Linux CI, GitHub-hosted `ubuntu-latest`. This was **a different runner type from #109's**: 4 vCPU Intel Xeon 6975P-C,
