@@ -181,7 +181,8 @@ def _meter(**kw):
 
 
 def _work(ledger_peak=270_000_000, **kw):
-    base = {"fatal": [], "not_routed": 0, "trips": 10, "routed": 9, "errors": 1,
+    base = {"fatal": [], "not_routed": 0, "trips": 10, "routed": 9, "errors": 1, "workers": 2,
+            "router_stats": [{"worker": 0, "route_cpu_s": 0.2}, {"worker": 1, "route_cpu_s": 0.3}],
             "ledger": {"peak_sum_of_process_peaks": ledger_peak, "peak_lines": {"runtime": 1}}}
     base.update(kw)
     return base
@@ -358,7 +359,13 @@ def _check_common(rep, trips=13):
     assert w["error_kinds"].get("bad row") == 1  # the malformed row is an error, never a route
     assert rep["host"]["commit"] or rep["host"]["version"]
     assert rep["host"]["disk"]["class"] in ("hdd", "ssd", "nvme-ssd", "unknown")
-    assert set(rep["checks"]) >= {"completed", "no_oom", "limits_enforced", "ledger_within_tolerance"}
+    assert set(rep["checks"]) >= {"completed", "no_oom", "limits_enforced", "all_trips_denominators"}
+    # the ledger rule is a check for ledger-accounted engines only (not the monolith: G0 does not include it)
+    assert ("ledger_within_tolerance" in rep["checks"]) == (w["engine"] != "monolith")
+    assert rep["ledger_rule"]["applied"] == (w["engine"] != "monolith")
+    # per-trip figures over every trip, failures and the malformed row included
+    assert w["cpu_ms_all_trips"]["trips"] == trips and w["latency_ms_all_trips"]["trips"] == trips
+    assert rep["checks"]["all_trips_denominators"]["ok"] and rep["per_trip"]["basis"] == "all trips (workload)"
     led = w["ledger"]
     assert led["processes"] == (1 if w["workers"] == 1 else w["workers"] + 1)
     assert all("runtime" in r["peak_lines"] for r in led["per_process"])
@@ -384,6 +391,8 @@ def test_measure_monolith_in_process(grid, tmp_path):
     assert {"runtime", "loaded", "end"} <= set(stats)
     lines = rep["workload"]["ledger"]["peak_lines"]
     assert lines["graph"] > 0 and lines["router"] > 0
+    assert "not a ledger-accounted engine" in rep["gate_evidence"]
+    assert rep["ledger_vs_meter"] is None or "relative_difference" in rep["ledger_vs_meter"]  # still reported
 
 
 def test_worker_output_is_independent_of_worker_count(grid, tmp_path):
@@ -460,4 +469,11 @@ def test_measure_real_cgroup_two_workers(grid, tmp_path):
     # one 500-trip chunk: a worker may get no work, so only the sum of reads must be positive
     assert all(s["policy"] == "pread + fadvise(DONTNEED)" and s["drops"] >= s["reads"] for s in io), io
     assert sum(s["reads"] for s in io) > 0, io
+    # route-start handshake: io.stat read at the start of routing, so the routing phase excludes load reads
+    assert rep["workload"]["route_start_mark"] == {"acked": True}
+    if m["io"].get("measured"):
+        r = m["io"]["routing"]
+        assert r["measured"] and 0 <= r["rbytes"] <= m["io"]["rbytes"], m["io"]
+        assert rep["physical_io"]["basis"].startswith("routing phase")
+        assert rep["physical_io"]["logical"]["bytes"] > 0
     print(json.dumps({k: rep[k] for k in ("checks", "ledger_vs_meter")}, indent=1))

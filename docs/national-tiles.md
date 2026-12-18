@@ -619,7 +619,7 @@ All gates are measured, reported with the commit, host, kernel, disk class, and 
 | **G6 memory (proxy)** | Atlanta as 64 tiles, batch mode, 2 workers: cgroup `memory.peak` <= 350 MB (vs 685 MB monolith), `oom_kill == 0`, ledger-vs-cgroup within 15 % |
 | **G7a speed (multi-state)** | on a >= 15 M-edge multi-state package (not Atlanta extrapolated): mean <= 50 CPU-ms/trip, p99 <= 500 ms, cold start <= 30 s; time key quantisation: ETA deviation vs exact-minute oracle <= 0.5 % at p99 |
 | **G7b overlay budget** | measured overlay bytes and build hours at that scale, extrapolated linearly in edges, fit the disk/time the operator can provide; reported, with the extrapolation explicitly labelled |
-| **G8 I/O** | measured bytes read per trip and sustained MB/s extrapolate to <= the benchmark disk's measured sustained random-read rate x 0.5 |
+| **G8 I/O** | measured bytes read per trip and sustained MB/s extrapolate to <= the benchmark disk's measured sustained random-read rate x 0.5. Evaluated **at the required throughput** (owner decision, #123): (physical bytes read per trip) x (100,000 trips / 3,600 s) <= 0.5 x the disk's measured sustained random-read rate. A run that routes faster than the target reads faster for a shorter time; its burst rate is reported as context and does not fail G8 |
 | **G9 national** (= #52) | 100,000 scattered/regional/long-distance trips, cold and warm, <= 3,600 s, `memory.peak` <= 1,000,000,000 B, swap off, oom 0, failures/exclusions separately counted, coverage gaps listed |
 
 **No-go and fallback ladder** (decided on measured data, never silently):

@@ -117,6 +117,55 @@ measurement on `workflow_dispatch` or when a PR gets the `measure-atlanta` label
 * Windows: after a limit hit, `PeakJobMemoryUsed` includes the rejected request, so it can exceed the limit.
   Measured on Windows 11 with a 150 MB limit: one rejected 10 MB request gave a peak of ~160 MB.
 * Windows CPU time per route has 15.6 ms resolution (`process_time`), so its p50 reads 31.25 ms.
+* `per_trip` is CPU per trip over **all** trips, failures included. The workload's `cpu_ms_per_route` and
+  `latency_ms` average routed trips only, which flatters a run with failures: a search that exhausts its component
+  and fails is the expensive kind. Sources, in order:
+  1. `cpu_ms_all_trips` (or `cpu_ms_per_trip`) from the workload, whose `trips` must equal the run's trips. The
+     workload reports it for every engine (with `latency_ms_all_trips`): routed trips, failed trips and malformed
+     rows (cost 0). A trip a crashed worker never returned has no figure, so the count falls short and the check
+     fails;
+  2. the routed-only figures, when every trip routed;
+  3. the sum of the workers' routing CPU (`route_cpu_s`) divided by all trips.
+
+  With none of these, the check `all_trips_denominators` fails.
+* `state_limit_not_hit` fails on any `SearchLimitError`. `--max-states` sets the limit (router default 5,000,000).
+  A trip over the limit is a capacity failure, not "no route".
+* `bounds`: whether each worker loaded the lower-bound graph (`router_stats[].prepared.bound_bytes > 0`).
+  `QueryPages` skips `bounds.bin` without an error when the file is larger than the page budget, and long trips then
+  cost several times more CPU. `--require-bounds` turns this into the failing check `bounds_loaded`.
+* `physical_io` (G8): bytes and requests the cgroup read from block devices (`io.stat`, so page-cache hits are not
+  in it). `io.stat` exists only when the `io` controller is enabled for the delegated subtree
+  (`echo +io > $D/cgroup.subtree_control`); without it the report says so.
+  - **Routing phase.** With the cgroup meter, the workload hands over once every engine is loaded and before the
+    first route (`route_start.json` / `route_start.ack`, like the steady reading). The meter reads `io.stat` then
+    and again at the steady reading after the last route. `routing_read_bytes` is the difference, and
+    `load_read_bytes` is the rest of the run: libraries, the graph, `bounds.bin`, the snap index. When there is
+    no routing-phase reading, the whole run's bytes are used instead. That is an upper bound, and `basis` says so.
+  - **G8 is evaluated at the required throughput** (design section 12; owner decision on #123):
+    `bytes_per_trip` (physical, routing phase, divided by **all** trips) x `--target-trips-per-s` (default
+    100,000 / 3,600 s = 27.78) = `required_mb_per_s`. With `--disk-read-mb-s R` (from
+    `python -m benchmarks.multistate diskread FILE`: O_DIRECT on Linux, `FILE_FLAG_NO_BUFFERING` on Windows,
+    `F_NOCACHE` on macOS, 256 KiB random reads at QD1), the check `io_within_disk_budget` requires
+    `required_mb_per_s` <= `budget_mb_per_s` = `--max-io-fraction` (default 0.5) x R. `ratio` is required ÷ budget.
+  - `burst_mb_per_s` (bytes ÷ routing wall time) is **context only**. A kernel that routes 100 trips in 1.3 s
+    reads at several hundred MB/s while it runs. That is not what G8 limits, and it must not fail G8. Until #123
+    the check compared this burst rate with the budget, so every Atlanta G6 run failed it (370 MB/s vs 268).
+  - `logical` holds the package-file bytes the routing processes asked for after load: every `BoundedReader` read
+    (`router_stats[].file_io_routing`), and of it `page_bytes`, the prepared pages + transit chunks (the
+    `page_bytes_read` of `balance`). `physical_over_logical` and `physical_over_page_bytes` compare them with the
+    routing-phase physical bytes. See "Open: physical vs logical reads" below.
+  - `device_io` is the same delta read from the data disk's `/sys/dev/block/M:m/stat`. It covers every process on
+    that device, so it is context, not the figure.
+* Ledger lines `index` and `path_check`:
+  - `index` is the parsed manifest's Python objects beyond the manifest file size (which `skeleton` counts), plus
+    the native page index lists. Both are measured once with `getsizeof`.
+  - `path_check` now also gauges `PathGuard`'s per-tile transition-key sets, on top of the tiles it reads.
+* Worst-case trips: `python -m benchmarks.multistate stress PKG OUT.csv` writes three kinds:
+  - `coast`: farthest west x farthest east nodes of the main road component;
+  - `island_out`: the origin is on a small component disconnected from the main one;
+  - `island_in`: the reverse of `island_out`. Its search can exhaust the main component before it fails.
+
+  The `Measure` workflow runs them on the 64-tile cut as a non-gate run (`stress-linux.json`).
 * Job notifications are asynchronous. The meter waits up to 3 s for the job's `active_process_zero` before it
   counts limit hits. Before this fix, 3 of 15 over-limit probes reported 0 hits; after it, 0 of 25 did. The Windows
   runs below predate the fix, but they cannot have hit their limits: their peaks were 292 MB against 350 MB and
@@ -166,7 +215,10 @@ Hosts:
   different Overture build (+0.4 % edges) is too small. It was not pursued further.
 * The monolith ledger counts numpy arrays only. Python objects (strings, dicts, ban sets), the cKDTree internals
   (modelled) and per-query CSR scratch are missing, so it fails the 15 % rule on both hosts. That is expected: the
-  monolith is not a ledger-accounted engine.
+  monolith is not a ledger-accounted engine. G0 records its peak, B/edge and latency. The 15 % rule belongs to
+  G6 (and G9), not G0. Since #123 `measure` reports the comparison for `--engine monolith` but does not check it:
+  `ledger_rule.applied` is false, with the reason, and `gate_evidence` says "ledger rule not checked". Every other
+  check still applies, and the CI job now fails when G0 fails one. The tile engines keep the rule as a check.
 * The Windows wall latency is about 3.6x its CPU time (contended host). On Linux wall ≈ CPU.
 
 ### G6 after page-cache bounding and origin scheduling (#113)
@@ -237,6 +289,73 @@ reads are a no-op change; its schedule changed). Atlanta is 1.0 M edges and 100 
   MB on the same 100 trips. Origin-tile ordering of chunks (design 9.2) is not implemented; the coordinator uses
   input order.
 
+### G6 / G8 on Linux CI at #123 (run 50195890435, commit `79174a0`)
+
+GitHub-hosted `ubuntu-latest`: AMD EPYC 9V74, kernel 7.0.0-1024-azure, 16.8 GB RAM, virtual NVMe (`MSFT NVMe
+Accelerator`), `read_ahead_kb` 128. Disk (`diskread`, O_DIRECT, 256 KiB, QD1, 2,000 reads): **521.0 MB/s**, p50
+0.36 ms, p99 2.86 ms. G8 budget 0.5 x 521.0 = 260.5 MB/s at 27.78 trips/s. Output SHA-256 equal across all six
+G6 variants.
+
+| | G6 x3 (350 MB) | G6, 1 GB | malloc A/B (350 MB) | stress (1 GB) | before (cache kept, input order, 1 GB) |
+|---|---:|---:|---:|---:|---:|
+| `memory.peak` | **311.5 / 309.6 / 311.6 MB** | 311.4 MB | 303.8 MB | 293.2 MB | 493.3 MB |
+| reclaim / oom | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| ledger vs anon after warm-up | -2.8 / -2.5 / -3.0 % | -2.8 % | +0.1 % | +4.2 % | -2.8 % |
+| routed / trips | 99 / 100 | 99 / 100 | 99 / 100 | 20 / 40 | 99 / 100 |
+| CPU per trip, all trips: mean | 16.6 / 16.9 / 16.8 ms | 16.6 ms | 18.9 ms | 22.3 ms | 16.1 ms |
+| physical bytes per trip (routing) | 4.14 / 4.14 / 4.11 MB | 4.13 MB | 4.13 MB | 9.08 MB | 1.81 MB |
+| G8 required ÷ budget | **0.44** (115 MB/s) | 0.44 | 0.44 | 0.97 (252 MB/s) | 0.19 |
+| burst MB/s (context) | 263 / 317 / 234 | 320 | 279 | 437 | 178 |
+| gate evidence | pass | pass | pass | pass (not a gate run) | FAIL `peak_within_target` |
+
+* G6 peaks are higher than at `6e9c678` (281-282 MB) because of the runtime path check (#116, about 29 MB anon;
+  wsl-host.md).
+* glibc `MALLOC_MMAP_THRESHOLD_=131072` saves about 7 MB of anon at G6 (223 vs 229-230 MB) and costs about 13 %
+  CPU (18.9 vs 16.6-16.9 ms/trip). In G0 it gives 790.6 vs 845.4 MB anon after warm-up, and a peak of 1,195.0 vs
+  1,233.7 MB.
+* Stress: all 20 coast trips (48-66 km, the widest pairs of the 64-tile Atlanta cut) route; all 20 island trips
+  fail as `SnapError: no route found`. At 9.1 MB per trip they need 0.97 of the G8 budget. These are 40
+  adversarial trips, not the G8 mix, but long trips read a lot of package bytes.
+* G0 (monolith, 2 GB cap): peak 1,233.7 MB, 845.4 MB anon after warm-up, CPU 201.6 ms/trip over all 100 trips.
+  Load reads 235 MB (`graph.pkl`); routing reads 0.8 MB. The ledger is -35.1 %, reported but not checked.
+
+## Open: physical vs logical reads (for the kernel / I/O work)
+
+**Before the routing-phase split.** On CI run 50192039319 (`36fcba4`), Atlanta G6 read about 487 MB physical
+(whole run) per 100 trips. That was about 2.0x the 241.7 MB of `page_bytes_read` (prepared pages + transit chunks).
+It looked like readahead or alignment amplification under `fadvise(DONTNEED)`.
+
+**Measured with the split (#123, run 50195890435, `79174a0`, `read_ahead_kb` 128 on the data and library disk):
+it is not amplification.** Figures per run of the 4 G6 runs that use the default page-cache and scheduling
+policies (3 at 350 MB, 1 at 1 GB):
+
+| | bytes |
+|---|---:|
+| physical, whole run (io.stat) | 487.2-490.0 MB |
+| physical, load (libraries, Python modules, `bounds.bin`, snap index; before the first route) | 75.5-76.2 MB |
+| physical, routing phase | 410.9-414.1 MB |
+| logical, routing phase: every package-file `pread` (`file_io_routing`, 2 workers) | 405.3-407.2 MB |
+| of which prepared pages + transit chunks (`page_bytes_read`) | 242.2-244.0 MB |
+
+Physical ÷ logical in the routing phase is **1.014-1.017**: what the kernel reads is what `BoundedReader` asks for,
+plus 4 KiB rounding. The apparent 2x had two causes:
+
+* load-time reads in the whole-run figure (about 76 MB);
+* package reads outside `page_bytes_read`: about 163 MB, or 40 % of the routing phase's reads. These are snap
+  blocks, the tiles that the runtime path check (#116) reads through its own tile cache, and other `BoundedReader`
+  reads.
+
+The stress trips show the same 1.006. The 40 coast and island trips read 361 MB of package files, of which only
+105 MB are pages + transit.
+
+**Open item for the kernel / I/O work:** the reads outside pages + transit. They are the largest lever on G8
+bytes per trip after the pages themselves, and the report does not yet attribute them per file. The A/B run with
+`OPENNAV_FILE_CACHE=keep` reads 0.41x its logical bytes physically: repeated reads hit the page cache. That page
+cache is what pushes the peak to 493 MB, so the reads cost either memory (G6) or disk (G8). Readahead was 128 KB
+here. WSL2's default `read_ahead_kb=8192` charged about 100 MB more library cache than 128 KB did
+(wsl-host.md). Reports carry `host.disk.read_ahead_kb` (data disk) and `python_prefix_read_ahead_kb` (the disk with
+the libraries).
+
 ## What this does not do yet
 
 * smaps is read once per run, at the steady reading, not sampled.
@@ -244,9 +363,11 @@ reads are a no-op change; its schedule changed). Atlanta is 1.0 M edges and 100 
   numpy temporaries and allocator overhead are not in it: the remaining 3-5 % gap on G6.
 * Python modules and shared libraries are ordinary cached file reads (~74 MB `file` on G6, charged once per group).
 * With page-cache dropping, every repeated page read is a disk read. G6 read 688 MB of pages for 100 trips;
-  `pgmajfault` does not count `pread`. The read volume per trip at national scale is G8's question.
+  `pgmajfault` does not count `pread`. The read volume per trip at national scale is G8's question; the Atlanta
+  check (`io_within_disk_budget`) uses Atlanta's bytes per trip, which is not the national mix.
 * Worker processes are spawned (Windows) or forked from a numpy-free coordinator (Linux default), so the
   interpreter is not shared between workers (runtime line about 54 MB anon per worker on Linux, 93 MB commit on Windows).
-* No disk-throughput measurement: disk class is reported, not speed (G8 needs it). A first cold-read check of the
-  WSL2 host (contended, so not a sustained rate) is in [wsl-host.md](wsl-host.md).
+* Disk speed is measured by the separate `diskread` benchmark, not by the measured run. The physical read rate of
+  a run is in `physical_io`, but only when the `io` controller is delegated. A first cold-read check of the WSL2
+  host (contended, so not a sustained rate) is in [wsl-host.md](wsl-host.md).
 * A single 100-trip Atlanta run is not national evidence and says nothing about G7/G9.

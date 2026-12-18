@@ -220,16 +220,22 @@ class _Tiles:
         t0 = time.perf_counter()
         store = TileStore(Path(spec["package"]))
         kw = {"cache_bytes": int(spec["cache_bytes"]), "ledger": ledger}
+        if spec.get("max_states") is not None:
+            kw["max_states"] = int(spec["max_states"])
         if native:
             if spec.get("pages"):
                 kw["pages"] = spec["pages"]
             if spec.get("library"):
                 kw["library"] = spec["library"]
         self.router = R(store, **kw)
+        from .ledger import register_router
+        self.index_parts = register_router(ledger, self.router)
         self.load_s = time.perf_counter() - t0
         self.info = {"tiles": store.n_tiles, "edges": sum(t["edges"] for t in store.tiles),
                      "package_bytes": sum(t["bytes"] for t in store.tiles)}
         self.stages["loaded"] = process_memory()
+        from ..tiles import fileio
+        self.file_io_loaded = dict(fileio.STATS)  # package-file reads up to here are load-time reads
 
     def route(self, o, d, when):
         r = self.router.route(o, d, _departure(when))
@@ -237,9 +243,12 @@ class _Tiles:
 
     def stats(self) -> dict:
         r = self.router
-        out = {"stages": self.stages, "cache": dict(r.cache.stats)}
+        out = {"stages": self.stages, "cache": dict(r.cache.stats), "index": self.index_parts,
+               "max_states": getattr(r, "max_states", None)}
         from ..tiles import fileio
         out["file_io"] = {"policy": fileio.policy(), **fileio.STATS}
+        # logical package-file bytes read after load (the routing phase), for the logical-vs-physical comparison
+        out["file_io_routing"] = {k: fileio.STATS[k] - self.file_io_loaded.get(k, 0) for k in ("reads", "bytes")}
         for k in ("peak_page_bytes", "page_misses", "peak_scratch_bytes"):
             if hasattr(r, k):
                 out[k] = getattr(r, k)
@@ -310,6 +319,25 @@ def steady_handshake(spec: dict, ledger_total: int, processes: int, timeout: flo
     return rec
 
 
+def route_start_mark(spec: dict, timeout: float = 5.0) -> dict | None:
+    """Before the first route, with every engine loaded, ask the meter to read the group's physical I/O
+    counters (cgroup io.stat), so the routing phase's physical reads exclude load-time reads. Only when the
+    launcher's meter answers this handshake (`io_marks` in the spec); writes `route_start.json` into the sync
+    directory and waits for `route_start.ack`."""
+    d = spec.get("sync_dir")
+    if not (d and spec.get("io_marks")):
+        return None
+    tmp = Path(d) / "route_start.tmp"
+    tmp.write_text("{}")
+    os.replace(tmp, Path(d) / "route_start.json")
+    ack, end = Path(d) / "route_start.ack", time.monotonic() + timeout
+    while time.monotonic() < end:
+        if ack.exists():
+            return {"acked": True}
+        time.sleep(0.01)
+    return {"acked": False}
+
+
 def _worker(wid: int, spec: dict, tasks, results, quit_event=None) -> None:
     ledger = activate(Ledger(f"worker-{wid}"))
     t0 = time.perf_counter()
@@ -355,6 +383,7 @@ def run(spec: dict) -> dict:
         eng = make_engine(spec, ledger)
         loads.append(eng.load_s)
         info = eng.info
+        route_mark = route_start_mark(spec)
         t_route = time.perf_counter()
         for r in _route_trips(eng, trips, ledger):
             results[r[0]] = r
@@ -381,6 +410,7 @@ def run(spec: dict) -> dict:
             live.append(msg[1])
             loads.append(msg[2])
             info = msg[3]
+        route_mark = route_start_mark(spec)
         t_route = time.perf_counter()
         chunk = max(1, int(spec.get("chunk", 500)))
         mode = spec.get("schedule") or "origin"
@@ -424,6 +454,7 @@ def run(spec: dict) -> dict:
     # ---- output, in input order
     ok = err = missing = 0
     lat, cpu = [], []
+    lat_all, cpu_all = [], []  # every trip that has a result row: routed, failed and unparsable (0 cost)
     errors: dict[str, int] = {}
     h = hashlib.sha256()
     out_path = spec.get("output")
@@ -437,6 +468,8 @@ def run(spec: dict) -> dict:
             row = [t[1], "", "", "not routed (worker failed)"]
         elif r[3]:
             err += 1
+            lat_all.append(r[4])
+            cpu_all.append(r[5])
             kind = r[3].split(":")[0]
             errors[kind] = errors.get(kind, 0) + 1
             row = [t[1], "", "", r[3]]
@@ -444,14 +477,16 @@ def run(spec: dict) -> dict:
             ok += 1
             lat.append(r[4])
             cpu.append(r[5])
+            lat_all.append(r[4])
+            cpu_all.append(r[5])
             row = [t[1], repr(round(r[1], 3)), repr(round(r[2], 3)), ""]
         h.update(",".join(row).encode() + b"\n")
         if w:
             w.writerow(row)
     if f:
         f.close()
-    lat.sort()
-    cpu.sort()
+    for xs in (lat, cpu, lat_all, cpu_all):
+        xs.sort()
 
     def pct(xs, q):
         return round(xs[min(len(xs) - 1, int(q * len(xs)))], 3) if xs else None
@@ -466,6 +501,13 @@ def run(spec: dict) -> dict:
         "latency_ms": {"mean": round(sum(lat) / len(lat), 3) if lat else None, "p50": pct(lat, 0.5),
                        "p95": pct(lat, 0.95), "p99": pct(lat, 0.99), "max": lat[-1] if lat else None},
         "cpu_ms_per_route": {"mean": round(sum(cpu) / len(cpu), 3) if cpu else None, "p50": pct(cpu, 0.5)},
+        # over every trip, failures included (design 12: failures are never dropped from the denominator); a
+        # trip a failed worker never returned has no figure, so `trips` is then short of the run's trips
+        "cpu_ms_all_trips": {"mean": round(sum(cpu_all) / len(cpu_all), 3) if cpu_all else None,
+                             "p50": pct(cpu_all, 0.5), "p99": pct(cpu_all, 0.99), "trips": len(cpu_all)},
+        "latency_ms_all_trips": {"mean": round(sum(lat_all) / len(lat_all), 3) if lat_all else None,
+                                 "p50": pct(lat_all, 0.5), "p99": pct(lat_all, 0.99), "trips": len(lat_all)},
+        "route_start_mark": route_mark,
         "output_sha256": h.hexdigest(), "ledger": merge_reports(reports), "steady": steady, "router_stats": stats,
         "schedule": schedule, "balance": balance(stats),
         "coordinator_process_memory": process_memory(),
