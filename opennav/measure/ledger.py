@@ -172,24 +172,40 @@ def process_memory(pid: int | None = None) -> dict:
     return out
 
 
+_WIN_API = None
+
+
+def _win_api():
+    """kernel32/psapi bindings and the PROCESS_MEMORY_COUNTERS_EX struct, built once. Building them per call
+    leaked: `ctypes.POINTER(cls)` caches a pointer type for every new Structure class, so a class defined inside
+    the function stayed alive forever (8.1 KB per call measured; the Job Object meter calls this ~40 times a
+    second, and its launcher grew to 2.3 GB over a 2-hour national run)."""
+    global _WIN_API
+    if _WIN_API is None:
+        import ctypes as ct
+        from ctypes import wintypes as wt
+
+        class PMC(ct.Structure):
+            _fields_ = [("cb", wt.DWORD), ("PageFaultCount", wt.DWORD), ("PeakWorkingSetSize", ct.c_size_t),
+                        ("WorkingSetSize", ct.c_size_t), ("QuotaPeakPagedPoolUsage", ct.c_size_t),
+                        ("QuotaPagedPoolUsage", ct.c_size_t), ("QuotaPeakNonPagedPoolUsage", ct.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ct.c_size_t), ("PagefileUsage", ct.c_size_t),
+                        ("PeakPagefileUsage", ct.c_size_t), ("PrivateUsage", ct.c_size_t)]
+
+        k32 = ct.WinDLL("kernel32", use_last_error=True)
+        psapi = ct.WinDLL("psapi", use_last_error=True)
+        psapi.GetProcessMemoryInfo.argtypes = [wt.HANDLE, ct.POINTER(PMC), wt.DWORD]
+        psapi.GetProcessMemoryInfo.restype = wt.BOOL
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.GetCurrentProcess.restype = wt.HANDLE
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        _WIN_API = (ct, k32, psapi, PMC)
+    return _WIN_API
+
+
 def _win_process_memory(pid: int | None) -> dict:
-    import ctypes as ct
-    from ctypes import wintypes as wt
-
-    class PMC(ct.Structure):
-        _fields_ = [("cb", wt.DWORD), ("PageFaultCount", wt.DWORD), ("PeakWorkingSetSize", ct.c_size_t),
-                    ("WorkingSetSize", ct.c_size_t), ("QuotaPeakPagedPoolUsage", ct.c_size_t),
-                    ("QuotaPagedPoolUsage", ct.c_size_t), ("QuotaPeakNonPagedPoolUsage", ct.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ct.c_size_t), ("PagefileUsage", ct.c_size_t),
-                    ("PeakPagefileUsage", ct.c_size_t), ("PrivateUsage", ct.c_size_t)]
-
-    k32 = ct.WinDLL("kernel32", use_last_error=True)
-    psapi = ct.WinDLL("psapi", use_last_error=True)
-    psapi.GetProcessMemoryInfo.argtypes = [wt.HANDLE, ct.POINTER(PMC), wt.DWORD]
-    psapi.GetProcessMemoryInfo.restype = wt.BOOL
-    k32.OpenProcess.restype = wt.HANDLE
-    k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
-    k32.GetCurrentProcess.restype = wt.HANDLE
+    ct, k32, psapi, PMC = _win_api()
     if pid is None or pid == os.getpid():
         h, close = k32.GetCurrentProcess(), False
     else:
