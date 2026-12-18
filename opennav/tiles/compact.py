@@ -623,12 +623,17 @@ def detail_bases(store):
 
 class TransitV2Writer:
     """Appends each tile's v2 unpack blocks and core chunk (made with blocks at 0) to transit.bin in tile order,
-    moving the core's block directory to where the blocks land; keeps the index entries."""
+    moving the core's block directory to where the blocks land; keeps the index entries. `core_format=3` writes
+    each core as a v3 core (`core_v2_to_v3`) instead; the unpack blocks are the same bytes."""
 
-    def __init__(self, path):
+    def __init__(self, path, core_format=2):
+        if core_format not in (2, 3):
+            raise ValueError('core_format must be 2 or 3')
         self.out = Path(path).open('xb')
         self.entries = []
-        self.stats = dict(cores_v2=0, unpack_blocks=0, unpack_block_bytes=0, static_cores=0, transit_tiles=0)
+        self.core_format = core_format
+        self.stats = dict(cores_v2=0, cores_v3=0, unpack_blocks=0, unpack_block_bytes=0, static_cores=0,
+                          transit_tiles=0)
 
     def add(self, compacted):
         if compacted is None:
@@ -637,13 +642,16 @@ class TransitV2Writer:
         blocks, core = compacted
         base = self.out.tell()
         core = rebase_core(core, base)
+        core_header, core_layout = tile_layout(core)
+        st = self.stats
+        st['cores_v2'] += len(core)
+        if self.core_format == 3:
+            core = core_v2_to_v3(core, base)
+            st['cores_v3'] += len(core)
         self.out.write(blocks)
         core_at = self.out.tell()
         self.out.write(core)
         self.entries.append([[core_at, len(core), sha256_bytes(core)], [base, len(blocks)]])
-        core_header, core_layout = tile_layout(core)
-        st = self.stats
-        st['cores_v2'] += len(core)
         st['unpack_block_bytes'] += len(blocks)
         st['unpack_blocks'] += int(core_layout['ub_size'][3])
         st['static_cores'] += int(core_header['static'])
@@ -654,10 +662,10 @@ class TransitV2Writer:
 
 
 def convert_sidecar(store, src, dst, params=None, *, library=None, log=None, block_bytes=UNPACK_BLOCK_BYTES,
-                    workers=1):
+                    workers=1, core_format=2):
     """Write a compact (v2) sidecar `dst` from the v1 sidecar `src` of the same package and parameters. The
     bound graph, landmarks, weak components and snap blocks are shared (hard-linked where the file system allows). Returns
-    size statistics.
+    size statistics. `core_format=3` writes a v3 sidecar (`FORMAT_V3`: the same files with v3 search cores).
 
     `workers > 1` compacts pages and transit chunks in that many processes; the files are written in tile order
     and are byte-identical to `workers=1` (detail offsets are 16 bytes per edge, known in advance; each core is
@@ -696,7 +704,7 @@ def convert_sidecar(store, src, dst, params=None, *, library=None, log=None, blo
                     log(f'compact pages: {owner + 1}/{len(index["pages"])}')
         transit = None
         if index.get('transit_core_v1') is not None:
-            writer = TransitV2Writer(dst / 'transit.bin')
+            writer = TransitV2Writer(dst / 'transit.bin', core_format)
             try:
                 tasks = ((str(src), owner, pair, library if workers <= 1 else (str(library) if library else None),
                           block_bytes) for owner, pair in enumerate(index['transit_core_v1']))
@@ -710,7 +718,7 @@ def convert_sidecar(store, src, dst, params=None, *, library=None, log=None, blo
             finally:
                 writer.close()
             transit = writer.entries
-            for key in ('cores_v2', 'unpack_blocks', 'unpack_block_bytes', 'static_cores'):
+            for key in ('cores_v2', 'cores_v3', 'unpack_blocks', 'unpack_block_bytes', 'static_cores'):
                 stats[key] = writer.stats[key]
     finally:
         for key in [k for k in _CONVERT if isinstance(k, tuple)]:
@@ -719,9 +727,10 @@ def convert_sidecar(store, src, dst, params=None, *, library=None, log=None, blo
         if (src / name).exists():
             _link_or_copy(src / name, dst / name)
     out_index = {key: value for key, value in index.items() if key not in ('manifest_hash', 'transit_core_v1')}
-    out_index.update(format=FORMAT_V2, pages=pages, details=stats['details'], detail_edges=DETAIL_EDGES)
+    out_index.update(format=FORMAT_V3 if core_format == 3 else FORMAT_V2, pages=pages, details=stats['details'],
+                     detail_edges=DETAIL_EDGES)
     if transit is not None:
-        out_index['transit_core_v2'] = transit
+        out_index[TRANSIT_KEYS[core_format]] = transit
     _publish_index(dst, out_index)
     return stats
 

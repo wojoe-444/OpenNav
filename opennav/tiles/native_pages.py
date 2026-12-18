@@ -671,7 +671,13 @@ def _transit_out(blobs, owner, library, compact_pages):
 
 
 def _transit_writer(directory, compact_pages):
-    return compact.TransitV2Writer(directory / 'transit.bin') if compact_pages else _TransitWriter(directory)
+    return (compact.TransitV2Writer(directory / 'transit.bin', _core_format(compact_pages)) if compact_pages
+            else _TransitWriter(directory))
+
+
+def _core_format(compact_pages):
+    """The search core format of a compact sidecar: `compact_pages=3` writes v3 cores, True (or 2) v2."""
+    return 3 if compact_pages == 3 else 2
 
 
 def _close_transit(writer, stats):
@@ -679,7 +685,8 @@ def _close_transit(writer, stats):
         return writer.close(stats)
     writer.close()
     st = writer.stats
-    stats.update(transit_tiles=st['transit_tiles'], transit_core_bytes=st['cores_v2'],
+    stats.update(transit_tiles=st['transit_tiles'], transit_core_bytes=st['cores_v3' if writer.core_format == 3
+                                                                           else 'cores_v2'],
                  transit_unpack_bytes=st['unpack_block_bytes'], unpack_blocks=st['unpack_blocks'],
                  static_cores=st['static_cores'])
     return writer.entries
@@ -1049,7 +1056,8 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
 
     `compact_pages=True` writes the compact (v2) sidecar directly, without the v1 pages and transit chunks: the
     files are byte-identical to `prepare_pages(...)` followed by `compact.convert_sidecar` (pages and detail blocks
-    are compacted per tile; bounds and transit cores read the v2 pages back through `compact.expand_page`)."""
+    are compacted per tile; bounds and transit cores read the v2 pages back through `compact.expand_page`).
+    `compact_pages=3` writes v3 search cores (`convert_sidecar(..., core_format=3)`)."""
     params = params or Params.load()
     store.check_params(params)
     if not store.check_tiles:
@@ -1124,9 +1132,10 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
         if transit_entries is None:
             transit_entries = _build_transit_cores(store, directory, params, index['pages'], stats, library, log=log,
                                                    workers=workers, compact_pages=compact_pages)
-        index['transit_core_v2' if compact_pages else 'transit_core_v1'] = transit_entries
+        index[compact.TRANSIT_KEYS[_core_format(compact_pages)] if compact_pages else 'transit_core_v1'] = \
+            transit_entries
     if compact_pages:  # the index `convert_sidecar` writes for the v1 sidecar
-        index.update(format=compact.FORMAT_V2, details=bases[-1] + 16 * int(store.tiles[-1]['edges'])
+        index.update(format=compact.FORMAT_V3 if _core_format(compact_pages) == 3 else compact.FORMAT_V2, details=bases[-1] + 16 * int(store.tiles[-1]['edges'])
                      if store.n_tiles else 0, detail_edges=compact.DETAIL_EDGES)
     index['manifest_hash'] = manifest_hash(index)
     (directory / 'index.json').write_text(json.dumps(index, sort_keys=True))
@@ -1135,7 +1144,7 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
 
 def prepare_bounds(store, directory, params=None, *, cell_deg, limits=None, workers=1, log=None,
                    landmarks=LANDMARKS, library=None, major_cell_deg=None, traffic=True):
-    """Recompute only the lower-bound graph of an existing sidecar, v1 or compact v2 (offline; no router may have
+    """Recompute only the lower-bound graph of an existing sidecar, v1 or compact v2 / v3 (offline; no router may have
     the sidecar open). Pages, snap blocks and transit cores are untouched; the index is re-hashed and replaced
     atomically. Returns the statistics.
 

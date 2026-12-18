@@ -102,7 +102,7 @@ def prepare(args):
     else:
         stats = prepare_pages(store, args.pages, fine_bounds=args.fine_bounds, snap_index=True, transit_core=True,
                               bounds_cell_deg=args.bounds_cell, bounds_limits=limits, workers=args.workers, log=log,
-                              compact_pages=args.compact)
+                              compact_pages=(3 if args.core_format == 3 else True) if args.compact else False)
     files = {f.name: f.stat().st_size for f in Path(args.pages).iterdir()}
     info = proc.memory_info()
     return dict(wall_s=time.perf_counter() - t0, cpu_s=time.process_time() - c0, tiles=store.n_tiles,
@@ -126,7 +126,7 @@ def compact_sidecar(args):
     log(f"landmarks: {landmarks}")
     if args.components:
         log(f"components: {prepare_components(store, args.src, log=log)}")
-    stats = convert_sidecar(store, args.src, args.dst, log=log, workers=args.workers)
+    stats = convert_sidecar(store, args.src, args.dst, log=log, workers=args.workers, core_format=args.core_format)
     files = {f.name: f.stat().st_size for f in Path(args.dst).iterdir()}
     info = proc.memory_info()
     return dict(wall_s=time.perf_counter() - t0, cpu_s=time.process_time() - c0, tiles=store.n_tiles,
@@ -936,7 +936,11 @@ def main(argv=None):
             p.add_argument("--compact", action="store_true",
                            help="write the compact (v2) sidecar directly: the files prepare + compact write, "
                                 "without the v1 pages and transit chunks")
+            p.add_argument("--core-format", type=int, choices=(2, 3), default=2,
+                           help="with --compact: search core format (3: binary v3 cores, native chunk store only)")
     p = sub.add_parser("compact", help="landmarks for a v1 sidecar, then a compact (v2) copy")
+    p.add_argument("--core-format", type=int, choices=(2, 3), default=2,
+                   help="search core format (3: binary v3 cores, read by the native chunk store only)")
     p.add_argument("--workers", type=int, default=1, help="processes for the conversion (same bytes as 1)")
     p.add_argument("pkg"); p.add_argument("src"); p.add_argument("dst")
     p.add_argument("--landmarks", type=int, default=8, help="landmark count written to SRC first (0: none)")

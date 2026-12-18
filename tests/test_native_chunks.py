@@ -52,7 +52,7 @@ def grid(tmp_path_factory):
     convert_sidecar(store, v1, v2, params, block_bytes=300)
     v3 = tmp / 'v3'
     stats = upgrade_sidecar(store, v2, v3, params)
-    yield dict(tmp=tmp, store=store, params=params, v2=v2, v3=v3, stats=stats)
+    yield dict(tmp=tmp, store=store, params=params, v1=v1, v2=v2, v3=v3, stats=stats)
     mp.undo()
 
 
@@ -96,6 +96,32 @@ def test_v3_cores_hold_v2_values(grid):
         assert np.array_equal(cols3['ub_rel'], np.concatenate([[0], np.cumsum(cols['ub_size'])]))
         seen += 1
     assert seen == stats['cores']
+
+
+def _files(directory):
+    return {f.name: f.read_bytes() for f in sorted(directory.iterdir())}
+
+
+def test_every_conversion_path_writes_the_same_v3_sidecar(grid, tmp_path):
+    """v1 -> v3 (`convert_sidecar(core_format=3)`), v2 -> v3 (`upgrade_sidecar`) and the direct v3 prepare
+    (`prepare_pages(compact_pages=3)`) write the same bytes. (Workers convert cores to v3 in the writer, in this
+    process, so `workers > 1` gives the same bytes as the v2 path it extends: test_native_compact.py.)"""
+    store, params = grid['store'], grid['params']
+    converted = tmp_path / 'converted'
+    a = convert_sidecar(store, grid['v1'], converted, params, block_bytes=300, core_format=3)
+    assert a['cores_v3'] == grid['stats']['core_bytes_v3'] < a['cores_v2'] == grid['stats']['core_bytes_v2']
+    assert _files(converted) == _files(grid['v3'])
+    ref, direct = tmp_path / 'ref', tmp_path / 'direct'
+    convert_sidecar(store, grid['v1'], ref, params, core_format=3)
+    stats = prepare_pages(store, direct, params, fine_bounds=True, snap_index=True, transit_core=True,
+                          compact_pages=3)
+    assert stats['transit_core_bytes'] == a['cores_v3'] or block_bytes_differ(a, stats)
+    assert _files(ref) == _files(direct)
+
+
+def block_bytes_differ(converted, prepared):
+    """The direct prepare above uses the default unpack block size, the first conversion 300 bytes."""
+    return converted['unpack_blocks'] != prepared['unpack_blocks']
 
 
 @pytest.mark.parametrize('budget', [0, 60_000, 4_000_000])
