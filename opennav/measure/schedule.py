@@ -11,8 +11,9 @@ Two-level OD locality ("od"):
    Morton cell of the origin point. The default, `DEFAULT_SUPER_TILES` (256; `OPENNAV_SUPER_TILES` overrides
    it), is a fixed tile count, not a share of the package: a supercell should be wider than a regional trip, so
    that trips into one destination tile from all around it run together, and tiles have about the same edge
-   count everywhere. Measured on the multi-state package (docs/multistate-results.md section 14), 256 read
-   fewer bytes than 32 at every page budget tried; on a package of at most 256 tiles it is one supercell. Inside a supercell, trips are ordered by the destination's Morton code, so
+   count everywhere. Measured (docs/multistate-results.md section 17): 256 read 0.7-7 % fewer bytes than 32 on
+   the multi-state package and on Atlanta, except +0.8 % on the densest trip set at a tight budget. On a
+   package of at most 256 tiles it is one supercell. Inside a supercell, trips are ordered by the destination's Morton code, so
    consecutive trips share destination pages and the long-distance cores between the two regions, then by origin
    tile and input index. The destination sweep alternates direction from one supercell to the next
    (boustrophedon), so a supercell's last destinations are the next one's first.

@@ -1281,3 +1281,122 @@ stress pairs, and 0.01 on G7a. The parity tests (`test_native_tiles`, `test_nati
 reject `island_in` and `island_out` trips before search (section 12). A directed flag would only add an early exit
 for one-way traps. It is exact only if computed on the search graph's directed links, and was not needed for any
 measured gain here.
+
+## 17. OD schedule and eviction order for the national mix (WP-E, review round 2 priority 7)
+
+Review round 2 (`neon-review-2.md`, priority 7 and the eviction item of priority 4) proposed three changes:
+supercells scaled with the package (`max(32, n_tiles // 96)`) or long and short trips in two separately sorted
+streams; a superlinear trip weight (`1 + (km / 200) ** 1.35`); and a segmented eviction order with a protected quota
+for hot decoded pages. All three were treated as hypotheses. **Result:** supercells are now 256 tiles by default
+(0.7-7 % fewer bytes in every run but one, which read 0.8 % more: the densest trip set at a tight budget); the trip
+weight is unchanged; a `segmented` eviction order is added but stays opt-in, because it reads 14 % more on Atlanta
+G6 in process mode. Outputs are bitwise identical in every run below (SHA-256 per trip set: multi-state 2,400
+trips `67110db2...`, 12,000 trips `61c703c8...`, Atlanta G6 `46f239fd...`, Atlanta 2,000 trips `d7c5ead8...`).
+
+**Trip sets.** `g7a-trips.csv` (2,400 trips: 35 % local, 35 % regional, 30 % long, the national shares; long
+trips here average 510 km, against about 1,660 km in the national mix) and a denser set with the same mix,
+`python -m benchmarks.multistate trips ms2-pkg dense-12k.csv --n 12000 --pool 200000 --seed 52`: 7.2 trips per
+tile, close to the national 8.4 (100,000 trips on 11,848 tiles). Sidecar `wp22/pages-v2s` (section 13). Native
+library and code at `bdade40` (#131), before WP-A (#133), WP-D (#132) and WP-B (#137): the A/B differences are
+schedule and eviction effects, but the absolute figures predate those changes.
+
+### How the options were screened
+
+A recorder (`opennav-data/wpe/tools/trace.py`) logged every page-cache access of every trip (decoded page, core,
+detail and unpack block, with its size) on one router. Routes do not depend on the cache, so the access lists
+can be replayed (`sim.py`) under any order, eviction policy and budget, with two workers taking pieces from the real
+`BlockScheduler` and each other's live pages pinned. The replay leaves out query-local bytes. It matched the
+measured runs at a 300 MB cache (page MB/trip, replay vs measured: pages-first 1.064 vs 1.067, lru 0.851 vs 0.86,
+256-tile supercells 1.031 vs 1.037, segmented 0.966 vs 0.968). **It was wrong at a tight budget**: there, live
+queries take much of the budget, and segmented read 29 % *more* than pages-first in the measurement, while the
+replay predicted 4-7 % less. Everything below is measured unless it says *replay*.
+
+### Supercells (`super_tiles`)
+
+The review's formula gives 32 on both packages measured here (1,667 and 64 tiles), so it would change nothing. In
+the replay the best size was not a share of the package. On the multi-state package with pages-first, bytes fell
+steadily from 32 to 256 tiles at every budget from 30 to 250 MB (−3 to −13 %). On the 64-tile Atlanta package,
+32 tiles (two supercells) was the worst choice for G6, and one supercell was the best. A supercell should be wider
+than a regional trip, so that the trips into one destination tile from all around it run together; tiles hold
+about the same number of edges everywhere, so that is a tile count. 256 tiles is about 300 km across on the
+multi-state package. `DEFAULT_SUPER_TILES = 256`; `OPENNAV_SUPER_TILES=N` overrides it.
+
+Measured, default eviction order (pages-first); page MB/trip = page-cache reads (pages, details, transit) over all
+trips. Package-tile reads by the 1-in-1,000 path check are left out: which trips the check samples depends on the
+order (one sampled long trip reads about 100 MB of tiles).
+
+| Run | 32 tiles (before) | 256 tiles | Change |
+|---|---:|---:|---:|
+| Multi-state, 2,400 trips, threads, one 300 MB cache (2 runs each) | 1.067 / 1.067 | 1.037 / 1.035 | −3.0 % |
+| Multi-state, 2,400 trips, threads, one 75 MB cache (2 runs each) | 2.372 / 2.386 | 2.356 / 2.369 | −0.7 % |
+| Multi-state, 12,000 trips, threads, one 75 MB cache (3 pairs) | 1.910 / 1.894 / 1.902 | 1.907 / 1.926 / 1.919 | **+0.8 %** |
+| Atlanta G6, threads, Linux cgroup (4 runs vs 6) | 185.4-187.6 MB | 172.5-173.9 MB | −7.2 % |
+| Atlanta G6, processes, Linux cgroup (4 runs vs 6) | 247.4-250.1 MB | 237.9-238.6 MB | −4.2 % |
+| Atlanta, 2,000 trips, threads, Linux cgroup (4 runs vs 8) | 2,066.7-2,069.1 MB | 1,973.3-1,995.9 MB | −4.1 % |
+
+- The Atlanta rows are totals for the run (100 or 2,000 trips), from CI runs 50243508002 and 50246824884
+  (`gh workflow run measure.yml` on this branch with a temporary A/B step; that step is not merged).
+- The gain shrinks as the budget tightens. At 75 MB (a 26 MB page budget after the fixed deductions, and live
+  queries take part of that) it is within ±1 %, and on the 12,000-trip set 256 tiles read 0.8 % *more*. That set
+  at that budget is the closest to the national run here (7.2 trips per tile; a national page budget is about 2 %
+  of the sidecar). Expect no more than ±1 % nationally (*estimate*), not the review's −5 to −12 %. The national
+  run can check it with a 2,000-trip A/B: `OPENNAV_SUPER_TILES=32` against the default.
+- Splitting long and short trips into two sorted streams (fine supercells for short, coarse for long, interleaved
+  per coarse cell) read 1-5 % *more* than one stream in the replay, at every budget. It was not implemented.
+- Time: on this shared laptop, wall and CPU varied by up to ±25 % between identical runs (host load 6-100 %
+  before a run, 87-89 % on average during the last 12,000-trip pair), so no time difference is claimed. On the
+  12,000-trip set, process CPU for 256 against 32 tiles was +7.5 %, +7.7 % and −6.5 % in the three pairs. On
+  Linux CI run 50243508002, G6 thread-mode wall was 0.78-0.80 s against 0.85-0.86 s for 32 tiles, and the
+  2,000-trip runs were level. Peak memory was unchanged.
+
+### Trip weight
+
+Measured per-trip CPU, one thread, input order, 300 MB cache (`benchmarks.multistate native`):
+
+| km | 0-10 | 10-25 | 25-50 | 50-100 | 100-150 | 150-250 | 250-400 | 400-600 | 600-800 | 800-1,300 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| CPU ms, 2,400 trips | 17.1 | 20.3 | 23.4 | 26.0 | 28.1 | 30.8 | 43.4 | 56.4 | 73.3 | 92.9 |
+| CPU ms, 12,000 trips | 15.7 | 18.6 | 21.6 | 23.1 | 25.6 | 31.1 | 39.1 | 50.2 | 66.7 | 88.8 |
+
+- Least squares: 18.5 + 0.078 km and 16.7 + 0.072 km, so a weight of 1 + km / 230; the best power fit has an
+  exponent of 1.10-1.15. The current `1 + km / 200` is within 15 % of that. The review's `1 + (km / 200) ** 1.35`
+  fits worse: it weighs a 500 km trip at 4.4 local trips against 2.9 measured.
+- The national figure the review cites (Run B, old kernel and 0.05° bounds; the per-trip file is not on this
+  laptop) is a long trip about 26 times a local one by its own class means (490 vs 18.7 CPU ms), not 60 times.
+  That is steeper than the multi-state package (2.9 times), and it should change with WP-B's tighter bounds. No
+  fixed formula fits both.
+- **The weight does not matter for balance.** It only places block cuts and caps piece sizes; workers steal
+  blocks and the last pieces are small. Simulated on 100,000 trips with a national-shaped cost (top 10 % of trips
+  = 73 % of CPU; current weight, the review's weight, the true cost, or weight 1 for every trip; shuffled, sorted
+  or clustered orders): makespan/mean 1.0000-1.0003 in every case (*simulation*). Measured `cpu_max_over_mean` was
+  1.002-1.048 on this host, mostly from host contention. The weight was left as it is.
+
+### Eviction order
+
+`OPENNAV_PAGE_EVICTION=segmented` (new, opt-in): a transit entry (core, unpack or detail block) used again after
+its admission moves to a protected segment holding at most 80 % of what the cache may hold at that moment (the
+budget minus live queries' bytes); the least recently used of the unpinned decoded pages and the unprotected
+transit entries goes first, the protected entries last. Decoded pages are never protected.
+
+The review's design (protect a quota of recent decoded pages, LRU for the rest) behaved like `lru` in the replay
+under the OD schedule, and read 4-18 % more than pages-first in input order (quota 10-30 % of the budget).
+Protecting the reused transit entries instead kept most of `lru`'s gain under OD and lost little elsewhere in the
+replay, so that is the variant implemented. Measured (page MB/trip; Atlanta: MB per run):
+
+| Run | pages-first | lru | segmented |
+|---|---:|---:|---:|
+| Multi-state, 2,400 trips, 300 MB, 32 tiles | 1.067 | – | **0.888** (−17 %) |
+| Multi-state, 2,400 trips, 300 MB, 256 tiles | 1.036 | 0.933 (−10 %) | 0.964 (−7 %) |
+| Multi-state, 2,400 trips, 75 MB, 256 tiles | 2.362 | 2.449 (+4 %) | 2.369 (+0.3 %) |
+| Multi-state, 12,000 trips, 75 MB, 256 tiles | 1.917 (3 runs) | – | 1.854 (−3 %) |
+| Atlanta G6, threads, 256 tiles | 172.5-173.9 | 186.1-187.7 (+8 %) | 174.7-176.8 (+1.5 %) |
+| Atlanta G6, processes, 256 tiles | 237.9-238.6 | 313.1-314.0 (+32 %) | 270.7-272.1 (**+14 %**) |
+| Atlanta, 2,000 trips, threads, 256 tiles | 1,975-1,996 | – | 1,967-1,979 (−0.6 %) |
+
+- Not better everywhere, so it is **not the default**. It loses most where each process has a small cache of its
+  own (G6 processes, 32 MB each). Before its protected share was tied to what the cache may hold at the moment
+  (first version: 80 % of the whole budget), it read 29 % more than pages-first at the 75 MB multi-state budget
+  (3.05 against 2.36 MB/trip). The Atlanta rows include both versions (CI run 50243508002 ran the first,
+  50246824884 the second); they read within 1 % of each other there.
+- For the national run, `segmented` is worth an A/B on a 2,000-trip sample in thread mode, where it was within
+  +1.5 % or better in every measurement here. `lru` is not: it read more at the tight multi-state budget.

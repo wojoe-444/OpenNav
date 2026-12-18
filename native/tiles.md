@@ -462,7 +462,7 @@ The tiled library is loaded with `ctypes.CDLL`, so every native call releases th
   - Eviction order: `OPENNAV_PAGE_EVICTION=pages-first` (default, unchanged), `lru` (the least recently
     used entry of either kind) or `segmented` (WP-E: a transit entry used again after its admission is
     protected, up to 80 % of the budget; the least recently used of the unpinned pages and unprotected transit
-    entries goes first). None reads fewer bytes everywhere: see docs/multistate-results.md sections 13 and 14.
+    entries goes first). None reads fewer bytes everywhere: see docs/multistate-results.md sections 13 and 17.
 - **Counters:** `fileio.STATS` / `BY_FILE` and the `Ledger` are updated under locks (thread-safe since WP2.2).
   Per-`QueryPages` counters (`reads`, `hits`, `evictions`, ...) are one thread's own.
 

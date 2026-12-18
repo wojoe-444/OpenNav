@@ -59,7 +59,7 @@ and library reads on the CI runner, charged once per group).
    destination's Morton code, then origin tile and input index, so consecutive trips share destination pages and
    the cores between the two regions. The destination sweep alternates direction between supercells. Without a
    package, a 256 x 256 Morton cell groups origins. The report's `workload.schedule.super_tiles` is the size used.
-   Why 256 and not a share of the package: [multistate-results.md](multistate-results.md) section 14.
+   Why 256 and not a share of the package: [multistate-results.md](multistate-results.md) section 17.
 2. *Dispatch.* The order is cut into 2N to 32 macro-blocks of equal estimated cost (`1 + great-circle km / 200`
    per trip). Worker w owns a contiguous range of blocks. Each piece comes from the front of the worker's current
    block. It holds at most `--chunk` trips, weighs at most `--chunk` average trips, and is guided: at most half the

@@ -1204,7 +1204,7 @@ def _digests(index):
 #: 'segmented' (opt-in, WP-E): a transit entry used again after its admission moves to a protected segment of at
 #: most `SEGMENTED_PROTECTED` of the budget; the least recently used of the unpinned pages and the unprotected
 #: transit entries goes first, the protected entries last. Decoded pages are never protected.
-#: Measured (docs/multistate-results.md sections 13 and 14): no order reads fewer bytes in every setting (lru and
+#: Measured (docs/multistate-results.md sections 13 and 17): no order reads fewer bytes in every setting (lru and
 #: segmented: fewer under the OD schedule on the multi-state package, more on Atlanta G6), so the default is kept.
 EVICTION_POLICIES = ('pages-first', 'lru', 'segmented')
 SEGMENTED_PROTECTED = 0.8

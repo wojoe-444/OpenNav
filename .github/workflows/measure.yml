@@ -174,19 +174,6 @@ jobs:
               --output $W/g6-lru-$mode.csv --report $W/g6-linux-lru-$mode.json \
               --note "G6 A/B: OPENNAV_PAGE_EVICTION=lru, $mode" || echo "G6 lru $mode A/B: checks failed"
           done
-          # WP-E A/B (temporary, not merged): supercells (32 = before WP-E) x eviction order, both worker modes
-          for i in 1 2; do
-            for cfg in st32-pages-first st32-segmented st256-segmented st32-lru; do
-              st=${cfg%%-*}; st=${st#st}; ev=${cfg#*-}
-              for mode in processes threads; do
-                sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
-                env OPENNAV_SUPER_TILES=$st OPENNAV_PAGE_EVICTION=$ev MALLOC_MMAP_THRESHOLD_=131072 \
-                  python -m opennav tiles measure $G6 --worker-mode $mode --memory-max 350000000 \
-                  --output $W/g6-wpe-$cfg-$mode-$i.csv --report $W/g6-linux-wpe-$cfg-$mode-$i.json \
-                  --note "WP-E A/B: $cfg, $mode, run $i" || echo "WP-E $cfg $mode: checks failed"
-              done
-            done
-          done
           # allocator A/Bs for thread mode (not gate runs): the default glibc allocator, and one malloc arena
           for name in glibc-default arena1; do
             env=OPENNAV_NOTHING=1; [ $name = arena1 ] && env=MALLOC_ARENA_MAX=1
@@ -208,18 +195,6 @@ jobs:
                 --worker-mode $mode --memory-max 1000000000 --output $W/t2000-$cfg-$i.csv \
                 --report $W/t2000-linux-$cfg-$i.json --note "2,000 trips, $cfg, run $i" \
                 || echo "t2000 $cfg $i: checks failed"
-            done
-          done
-          # WP-E A/B (temporary, not merged): 2,000 trips, threads, mmap pinned
-          for i in 1 2; do
-            for cfg in st32-pages-first st256-pages-first st32-segmented st256-segmented; do
-              st=${cfg%%-*}; st=${st#st}; ev=${cfg#*-}
-              sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
-              env OPENNAV_SUPER_TILES=$st OPENNAV_PAGE_EVICTION=$ev MALLOC_MMAP_THRESHOLD_=131072 \
-                python -m opennav tiles measure ${G6/atl64\/trips.csv/trips-2000.csv} --chunk 50 \
-                --worker-mode threads --memory-max 1000000000 --output $W/t2000-wpe-$cfg-$i.csv \
-                --report $W/t2000-linux-wpe-$cfg-$i.json --note "WP-E 2,000 trips: $cfg, run $i" \
-                || echo "t2000 WP-E $cfg $i: checks failed"
             done
           done
           test "$(sha256sum $W/t2000-*.csv | cut -d' ' -f1 | sort -u | wc -l)" = 1 || { echo "t2000 outputs differ"; status=1; }
