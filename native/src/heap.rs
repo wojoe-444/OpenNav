@@ -64,6 +64,11 @@ impl IndexedHeap {
         self.pos.resize(n, ABSENT);
     }
 
+    /// The queued nodes, in no particular order.
+    pub fn nodes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.heap.iter().map(|&(_, node)| node)
+    }
+
     #[inline]
     pub fn peek(&self) -> Option<(f64, u32)> {
         self.heap.first().copied()

@@ -80,6 +80,13 @@ def _library(path):
         library.opennav_tiles_bounds_graph_new_v1.restype = ct.c_int32
         library.opennav_tiles_bounds_graph_free_v1.argtypes = [ct.c_void_p]
         library.opennav_tiles_bounds_graph_free_v1.restype = None
+    if hasattr(library, 'opennav_tiles_bounds_landmarks_build_v1'):
+        library.opennav_tiles_bounds_landmarks_build_v1.argtypes = [
+            ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_void_p, ct.POINTER(ct.c_size_t)]
+        library.opennav_tiles_bounds_landmarks_build_v1.restype = ct.c_int32
+        library.opennav_tiles_bounds_graph_set_landmarks_v1.argtypes = [
+            ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t]
+        library.opennav_tiles_bounds_graph_set_landmarks_v1.restype = ct.c_int32
     if hasattr(library, 'opennav_tiles_v2_begin_v1'):
         library.opennav_tiles_v2_begin_v1.argtypes = [
             ct.c_uint32, ct.c_uint32, ct.POINTER(_Endpoint), ct.c_size_t,
@@ -119,6 +126,15 @@ def _library(path):
             ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_size_t,
         ]
         library.opennav_tiles_unpack_run_v1.restype = ct.c_int64
+    if hasattr(library, 'opennav_tiles_unpack_blocks_v1'):
+        library.opennav_tiles_unpack_blocks_v1.argtypes = [
+            ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_size_t,  # blocks, lens, block_tile, n_blocks
+            ct.c_void_p, ct.c_void_p, ct.c_size_t,  # roots, which, n_roots
+            ct.c_double, ct.c_double, ct.c_int32,
+            ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p,  # outputs, out_end
+            ct.c_size_t,
+        ]
+        library.opennav_tiles_unpack_blocks_v1.restype = ct.c_int64
     if hasattr(library, 'opennav_tiles_unpack_core_v1'):
         library.opennav_tiles_unpack_core_v1.argtypes = [
             ct.c_uint32, ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_uint32,
@@ -154,7 +170,8 @@ class _TurnPage:
             self.c = dict(columns)
             self.c['edge_time'] = times
             self.c['weights'] = weights
-            self.weights_nbytes = times.nbytes + weights.nbytes
+            # query-local: the weights and, for a compact page, its widened search columns
+            self.weights_nbytes = times.nbytes + weights.nbytes + getattr(tile, 'extra_nbytes', 0)
             self.nbytes = self.weights_nbytes
         offsets, outgoing = self.c['arc_off'], self.c['arc_out']
         heads, head_slots = self.c['dst_tile'], self.c['dst_slot']
@@ -244,6 +261,26 @@ class _QueryCache:
         self.record_peak()
         return unpack
 
+    def admit(self, size):
+        """Make room for a small piece of `size` bytes: (bytes available to prepared data, pinned pages)."""
+        if size <= self.router.page_budget:
+            self._make_room(size)
+        return self.available_for_prepared(), self.pages
+
+    def detail_fetch(self, owner, columns):
+        prepared = self.router.prepared
+
+        def fetch(blocks):
+            value = prepared.details(owner, columns, blocks, self.admit)
+            self.record_peak()
+            return value
+        return fetch
+
+    def load_unpack_blocks(self, requests):
+        value = self.router.prepared.unpack_blocks(requests, self.admit)
+        self.record_peak()
+        return value
+
     def _make_room(self, needed, keep=None):
         """Evict prepared entries (never this query's pages, nor `keep`, the page being admitted) until `needed`
         more bytes fit in the page budget."""
@@ -279,6 +316,7 @@ class _QueryCache:
             tile, times, weights = prepared.reweight(
                 owner, columns, self.departure, self.traffic,
                 library=router.library if use_native_reweight else None,
+                details=self.detail_fetch(owner, columns) if prepared.compact else None,
             )
             entry = _TurnPage(tile, weights, times, copy_columns=False, validated=use_native_reweight)
             min_needed = entry.weights_nbytes + (0 if owner in prepared.decoded else page_size)
@@ -347,7 +385,7 @@ class NativeTileRouter(TileRouter):
                 self.cache.max_bytes = 0
                 self.page_budget += raw_bytes - self.snap_pages.budget
         if self.prepared and self.prepared.bound_bytes:
-            self.page_budget -= self.prepared.bound_bytes
+            self.page_budget -= self.prepared.bound_bytes + self.prepared.landmark_bytes
             self.library.opennav_tiles_bounds_v1.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t,
                                                             ct.c_void_p, ct.c_size_t]
             self.library.opennav_tiles_bounds_v1.restype = ct.c_int32
@@ -374,7 +412,8 @@ class NativeTileRouter(TileRouter):
                 # Python keeps the decoded bounds buffer (its columns are views of it); Rust keeps its own
                 # copy of the graph (`BoundsGraph`), modelled as the same size.
                 rust = prepared.bound_bytes if prepared.bounds_handle else 0
-                led.set('overlay', key, prepared.bound_bytes + rust, basis='nbytes+model(rust bounds copy)')
+                led.set('overlay', key, prepared.bound_bytes + rust + prepared.landmark_bytes,
+                        basis='nbytes+model(rust bounds copy)+rust landmark table')
 
     def _run(self, handle, report, cache):
         touched = set()
@@ -543,6 +582,11 @@ class NativeTileRouter(TileRouter):
         tiles, kinds = steps[:, 0], steps[:, 3]
         cuts = np.flatnonzero((tiles[1:] != tiles[:-1]) | (kinds[1:] != kinds[:-1])) + 1
         bounds = [0, *cuts.tolist(), n]
+        compact_runs = compact_out = None
+        if self.prepared.compact:
+            # compact sidecar: all core runs of the path expanded in one native call, from only the unpack
+            # blocks holding their core arcs (roots); {run start: (first, end) output index}
+            compact_runs, compact_out = self._unpack_compact(steps, bounds, cache, alpha, beta, has_traffic)
 
         for a, b in zip(bounds[:-1], bounds[1:]):
             owner = int(tiles[a])
@@ -559,6 +603,14 @@ class NativeTileRouter(TileRouter):
                 for j, (slot, local) in enumerate(zip(prev, locs.tolist())):
                     turns[j] = 0.0 if a + j == 0 else entry.real_turn_one(slot, local)
                 turn_chunks.append(turns)
+            elif compact_runs is not None:
+                lo, hi = compact_runs[a]
+                n_out = hi - lo
+                refs.extend(map(EdgeRef, [owner] * n_out, compact_out[0][lo:hi].tolist(),
+                                compact_out[1][lo:hi].tolist()))
+                len_chunks.append(compact_out[2][lo:hi])
+                time_chunks.append(compact_out[3][lo:hi])
+                turn_chunks.append(compact_out[4][lo:hi])
             else:
                 ucols = unpack_local_cache.get(owner)
                 if ucols is None:
@@ -642,6 +694,66 @@ class NativeTileRouter(TileRouter):
             if n < 0:
                 raise TileIntegrityError(f'invalid transit unpack data (status {n})')
             return tuple(column[:n].copy() for column in buffers)
+
+    def _unpack_compact(self, steps, bounds, cache, alpha, beta, has_traffic):
+        """Every core run of a path from a compact sidecar, in one native call: ({run start step: (first, end)
+        index into the outputs}, (local ids, keys, lengths, times, turns)). Per-edge values are those of
+        `_unpack_run`, in the same order."""
+        tiles, kinds = steps[:, 0], steps[:, 3]
+        runs, wanted = [], {}
+        for a, b in zip(bounds[:-1], bounds[1:]):
+            if kinds[a] == 0:
+                continue
+            owner = int(tiles[a])
+            entry = wanted.get(owner)
+            if entry is None:
+                entry = wanted[owner] = [cache.load_core(owner), set()]
+            core = entry[0]
+            roots = steps[a:b, 1].astype(np.uint32)
+            which = np.searchsorted(core.ub_root, roots, side='right') - 1
+            if int(which.min()) < 0 or int(which.max()) >= len(core.ub_size):
+                raise TileIntegrityError(f'transit unpack {owner}: core arc outside the block directory')
+            entry[1].update(np.unique(which).tolist())
+            runs.append((a, owner, roots, which))
+        if not runs:
+            return {}, None
+        requests = [(owner, core, sorted(blocks)) for owner, (core, blocks) in wanted.items()]
+        loaded = cache.load_unpack_blocks(requests)
+        arrays, block_tile, first_index = [], [], {}
+        for owner, _, blocks in requests:
+            first_index[owner] = (len(arrays), np.asarray(blocks, dtype=np.int64))
+            for block in blocks:
+                arrays.append(loaded[(owner, block)])
+                block_tile.append(owner)
+        roots = np.concatenate([run[2] for run in runs])
+        which = np.concatenate([first_index[owner][0] + np.searchsorted(first_index[owner][1], w)
+                                for _, owner, _, w in runs]).astype(np.uint32)
+        ptrs = np.array([array.ctypes.data for array in arrays], dtype=np.uintp)
+        lens = np.array([len(array) for array in arrays], dtype=np.uintp)
+        tile_of = np.array(block_tile, dtype=np.uint32)
+        ends = np.empty(len(roots), dtype=np.uint32)
+        while True:
+            buffers, pointers = self._run_buffers
+            capacity = len(buffers[0])
+            n = self.library.opennav_tiles_unpack_blocks_v1(
+                ptrs.ctypes.data, lens.ctypes.data, tile_of.ctypes.data, len(arrays), roots.ctypes.data,
+                which.ctypes.data, len(roots), alpha, beta, int(bool(has_traffic)), *pointers, ends.ctypes.data,
+                capacity)
+            if n == -4:
+                self._run_buffers = self._new_run_buffers(4 * capacity)
+                continue
+            if n < 0:
+                raise TileIntegrityError(f'invalid transit unpack block (status {n})')
+            break
+        out = tuple(column[:n].copy() for column in buffers)
+        spans, at, done = {}, 0, 0
+        for a, _, run_roots, _ in runs:
+            done += len(run_roots)
+            end = int(ends[done - 1])
+            spans[a] = (at, end)
+            at = end
+        del arrays, loaded
+        return spans, out
 
     @staticmethod
     def _new_run_buffers(capacity):

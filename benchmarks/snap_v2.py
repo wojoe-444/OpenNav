@@ -57,7 +57,7 @@ def sidecar(args):
     store = TileStore(args.pkg)
     src, dst = Path(args.src), Path(args.dst)
     dst.mkdir(parents=True, exist_ok=False)
-    for name in ('pages.bin', 'bounds.bin', 'transit.bin'):
+    for name in ('pages.bin', 'bounds.bin', 'landmarks.bin', 'transit.bin'):
         if (src / name).exists():
             os.link(src / name, dst / name)
     index = json.loads((src / 'index.json').read_text())

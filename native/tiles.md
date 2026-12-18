@@ -216,6 +216,66 @@ across arbitrary mixed departure minutes and `traffic=False`** without a residen
   (`opennav_tiles_unpack_run_v1`). It applies the same per-edge time formula as the per-root
   Python path.
 
+### Goal-directed bound settling (landmarks, `landmarks.bin`)
+
+The bound graph is settled from the goal. Without help it settles every group closer to the goal than the route
+is long: on a long multi-state trip, a disk of about 40,000 groups. With landmarks (ALT) it settles them in
+`dist + pot` order instead, where `pot(g)` is a lower bound on the cost from the start tile's exits to `g`. Only
+the corridor is settled: about 11,000 groups on the same trips, and 0.31 M bound arcs instead of 1.25 M.
+Every settled distance is still exact: each tile key, prune and route is the same as without landmarks.
+
+* **Data.** Preparation (or `prepare_landmarks(store, pages)` on an existing sidecar) writes `landmarks.bin`, a
+  checked table of `LANDMARKS = 8` landmarks. Each group stores its distance from and to each landmark, as u32
+  in 1/16 s on weights rounded down (`opennav_tiles_bounds_landmarks_build_v1`). The table names the SHA-256
+  of the `bounds.bin` it was computed from. A router checks that digest, the table's shape and its own SHA-256
+  before use, and fails closed on any mismatch. It costs 8 x 2 x 4 bytes per group: 4.4 MB for the 69,075
+  groups of the multi-state package. The table is charged to the page budget with the bound graph.
+* **Potential.** `pot(g) = max_l max(d(L_l, g) - max_o d(L_l, o), min_o d(o, L_l) - d(g, L_l)) / 16` over the
+  landmarks `L_l` and the origin groups `o`. The origin groups are the groups the first start tile's exits lead
+  to. The landmark distances are integers on rounded-down weights, so `pot` is consistent on the real weights.
+  So a settled distance is exact, and an unsettled group has a distance of at least `floor - pot(g)`. Every use
+  of that bound rounds down (`sub_down`). `transit.rs::landmark_astar_settles_exact_distances` checks settled
+  distances bit for bit against Dijkstra on random graphs, including tiny weights and unreachable groups.
+* **Keys.** `resolve_tile` bounds an open arrival `(c, g)` by `max(c, (floor + min(c - pot)) (1 - slack))`. A
+  tile is still chosen only on an exact key, so tiles are swept in the same order. A sweep's exit bound
+  (`exit_bound`, used only to stop sweeping a tile once nothing in it can beat the best route) does not settle
+  under landmarks. It returns the smallest settled exit or `floor - max pot`, a valid but looser bound.
+  Settling on to decide it took the bound search well past the route's cost: about 24,000 extra groups per
+  long trip. So a sweep may keep a few more labels (`states`) that cannot complete under the best route. Paths,
+  costs, ETAs and swept tiles are unchanged (tested against the sidecar without landmarks).
+* **Off.** A sidecar without `landmarks.bin`, or a router whose budget cannot hold it, settles in plain Dijkstra
+  order exactly as before.
+
+### Compact sidecar (format v2)
+
+`opennav.tiles.compact.convert_sidecar(store, v1_pages, v2_pages)` (CLI: `python -m benchmarks.multistate
+compact PKG V1 V2`, which also writes landmarks into `V1` first) writes the same search data in smaller checked
+pieces. A query then reads only the pieces it uses. Every value is kept bit for bit, so routes, costs and ETAs
+are identical to v1 (tested). The bound graph, landmarks and snap blocks are hard-linked from `V1`.
+
+* **Pages** (`pages.bin`). Integer columns are narrowed where the values fit: `arc_off` u32; `arc_out`,
+  `dst_tile` and `dst_slot` u16, with `0xFFFF` for NONE. Some tiles have no traffic: every `urban` is 0, so every
+  edge time is its free time. They drop `cls`, `urban`, `inbound` and `dist_core_km`, and are reweighted as
+  free flow, which gives the same bits (`1 + cw x 0 x f == 1`).
+* **Edge details** (`details.bin`). Edge keys and lengths move into checked blocks of 1,024 edges. Only
+  endpoints and path edges in endpoint tiles need them. A page's block directory (offsets, SHA-256 per block)
+  is part of the page and is covered by the page's own digest. `DetailColumn` loads blocks on first index.
+* **Search cores.** Cores of tiles without traffic drop `ca` and `cb`. Both are all zero, so the kernel sweeps
+  `c0` alone (null pointers in `CorePage`), the same bits as `c0 + a x 0 + b x 0`. The unused `orig_local`
+  goes too.
+* **Unpack blocks** (`transit.bin`). Each core arc (root) is flattened into its transit edges in path order.
+  Consecutive roots are cut into blocks of about 8 KB, and each block carries its own edge and ETA-turn tables.
+  A path reads only the blocks of the arcs it uses. The block directory (first root, offset, size, SHA-256 per
+  block) is part of the core chunk, which is checked against the index. A path's blocks are read in coalesced
+  runs and checked block by block. Then one `opennav_tiles_unpack_blocks_v1` call parses and bounds-checks
+  every block (including its tile id) and expands all the path's roots. It uses the same time formula as
+  `opennav_tiles_unpack_run_v1`.
+* **Budget.** Detail and unpack blocks share the transit LRU and are charged their size. A compact page's
+  widened copies (u32/i64 columns for the kernel) are query-local and charged with its weights.
+* **Needs** the native library with `opennav_tiles_unpack_blocks_v1`. A v1 reader refuses a v2 sidecar
+  (format mismatch), and a v2 sidecar without that library raises `TileMismatchError`. `prepare_bounds` needs
+  a v1 sidecar (it reads the traffic columns). Re-prepare or re-convert after changing bounds.
+
 ## Offline Atlanta smoke measurement
 
 Use a new scratch directory and an existing local Atlanta `graph.pkl`. Run each line in
