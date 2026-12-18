@@ -183,6 +183,28 @@ across arbitrary mixed departure minutes and `traffic=False`** without a residen
   4. Contract low-fill interior transit nodes into exact affine shortcuts
      $w(\alpha, \beta) = c_0 + c_\alpha \alpha + c_\beta \beta$ (pruning only strictly dominated
      parallel arcs over $H$) while recording a compact binary contraction tree for exact unpacking.
+* **Build cost (WP4.1).**
+  * **Static tiles.** On a tile without traffic (`w_min == w_max` for every arc), step 2's $d_{\max}(g, x)$ and
+    $d_{\min}(g, e)$ searches use the same weights from the same ghost. So one search
+    (`dijkstra_targets_then_limit`) settles the exits, then carries on to the limit that the second search would
+    use. Settled Dijkstra distances do not depend on where a search stops, so the tables, and the core, are bit
+    for bit the same.
+    * `cargo test merged_static_search_matches_the_two_searches_bit_for_bit` checks this on 300 random graphs,
+      with ties.
+    * On a sample of real tiles (`ms2`, every 5th tile, 334 tiles), the cores are identical to the old build,
+      byte for byte.
+    * Transit-build CPU is **−10.3 %** overall: −14.2 % on the 264 static tiles, unchanged on the others. The
+      review estimated −33 %. The rest of the build (the reverse exit searches, the usefulness test, contraction)
+      is not touched.
+    * Urban Atlanta (`atl2`) has few static tiles, so it shows no gain (A/B ratio 1.015 / 1.037).
+  * **One pass with bounds.** With bounds, `prepare_pages(..., transit_core=True)` builds the bound graph and the
+    transit cores in **one pass over `pages.bin`** (`_overlay_and_transit`). Each page is read and checked once
+    instead of twice.
+    * The files are byte-identical to two passes (`tests/test_prepare_onepass.py`: 1 and 2 workers, and with the
+      bound graph dropped part-way at `max_arcs`; `atl2`: every file has the same SHA-256).
+    * Pages read on `atl2` fell from 154 to 77 MB.
+    * Nationally this saves one full read of `pages.bin` (about 12 GB in v1). That is an I/O and checksum saving
+      of minutes, not hours, because the build is dominated by transit-core CPU.
 * Each contracted tile writes two individually SHA-256-checked chunks to `transit.bin`: a small
   search-only core chunk (`arc_off`, `arc_out`, `c0/ca/cb`, exits) and a compact `uint16`-indexed
   unpack chunk (`root_tree`, `tree_left/right`, leaf edge/ETA ids, transit edge metadata). Both
