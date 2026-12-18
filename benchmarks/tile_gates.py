@@ -522,7 +522,8 @@ def p1(args):
 
 
 def p6(args):
-    """G5: identical bits for 1 vs 2 workers, raw cache 0 vs large, od vs tile vs input vs random order (64 tiles)."""
+    """G5: identical bits for 1 vs 2 workers (processes and threads), raw cache 0 vs large, od vs tile vs input vs
+    random order (64 tiles)."""
     from opennav.tiles.batch import digest, route_trips
     out = _gates(args.root)
     doc = json.loads((out / "corpus.json").read_text())
@@ -537,7 +538,11 @@ def p6(args):
                ("1 worker, 2 GB cache (unbounded)", dict(workers=1, cache_bytes=2_000_000_000)),
                ("1 worker, 64 MB, random order", dict(workers=1, cache_bytes=64_000_000, order="random", seed=5)),
                ("2 workers, 64 MB, input order, chunk 97", dict(workers=2, cache_bytes=64_000_000, order="input",
-                                                                 chunk=97))]
+                                                                 chunk=97)),
+               ("2 threads, 2 x 64 MB shared, od order", dict(workers=2, cache_bytes=64_000_000,
+                                                              worker_mode="threads")),
+               ("2 threads, 2 x 2 MB shared (evicting), input order, chunk 7",
+                dict(workers=2, cache_bytes=2_000_000, worker_mode="threads", order="input", chunk=7))]
     runs = []
     base = None
     for name, kw in configs:

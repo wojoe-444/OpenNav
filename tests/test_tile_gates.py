@@ -267,10 +267,14 @@ def test_native_one_vs_two_workers_are_bitwise_identical(grid, tmp_path):
     params = grid["params"]
     base = route_trips(grid["root"], trips, pages=pages, params=params, workers=1, cache_bytes=4_000_000, chunk=9)
     assert sum(r["status"] == "ok" for r in base) >= 35
-    for kw in (dict(workers=2), dict(workers=1, cache_bytes=0), dict(workers=1, order="random", seed=3)):
+    for kw in (dict(workers=2), dict(workers=1, cache_bytes=0), dict(workers=1, order="random", seed=3),
+               dict(workers=2, worker_mode="threads"), dict(workers=3, worker_mode="threads", order="input"),
+               dict(workers=2, worker_mode="threads", cache_bytes=300_000, chunk=2)):   # evicting shared cache
         run = route_trips(grid["root"], trips, pages=pages, params=params,
                           **{"cache_bytes": 4_000_000, "chunk": 9, **kw})
-        assert digest(run) == digest(base)
+        assert digest(run) == digest(base), kw
+    with pytest.raises(ValueError):
+        route_trips(grid["root"], trips, native=False, workers=2, worker_mode="threads")
 
 
 # --------------------------------------------------------------------------- P8: a second metro

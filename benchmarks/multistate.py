@@ -23,7 +23,9 @@ Results and commands are in docs/multistate-results.md. Every phase is offline a
                                                        Linux: O_DIRECT, macOS: F_NOCACHE)
     workers   PKG PAGES TRIPS.csv OUT.json --workers 2   G6 proxy: two worker processes, tree working set
     threads   PKG PAGES TRIPS.csv OUT.json --threads 1 2 thread routers in one process (shared bound graph, GIL
-                                                       released): wall, CPU, memory; outcomes vs the first run
+              [--shared-cache]                         released): wall, CPU, memory; outcomes vs the first run;
+                                                       --shared-cache: one page cache of N x --cache-bytes
+    gil       PKG PAGES TRIPS.csv OUT.json              share of one thread's routing wall time that holds the GIL
 
 Nothing here is a cgroup measurement: memory figures are Windows working sets (docs/national-tiles.md 8.2).
 """
@@ -800,8 +802,9 @@ def threads(args):
     out = {}
     reference = None
     for run, n in enumerate(args.threads, 1):
-        base = NativeTileRouter(store, cache_bytes=args.cache_bytes, pages=args.pages)
-        routers = [base] + [base.thread_router() for _ in range(n - 1)]
+        # --shared-cache: one page cache of n x --cache-bytes for all threads (WP2.2), else one per thread
+        base = NativeTileRouter(store, cache_bytes=args.cache_bytes * (n if args.shared_cache else 1), pages=args.pages)
+        routers = [base] + [base.thread_router(shared_cache=args.shared_cache) for _ in range(n - 1)]
         rss_loaded = proc.memory_info().rss
         got = [None] * len(items)
         errors = []
@@ -822,13 +825,82 @@ def threads(args):
         wall, cpu = time.perf_counter() - w0, time.process_time() - c0
         if reference is None:
             reference = got
+        prepared = [r.prepared for r in routers]
         out[f"run{run}_threads_{n}"] = dict(wall_s=round(wall, 2), cpu_s=round(cpu, 2), trips=len(items),
+                                   shared_cache=bool(args.shared_cache),
+                                   page_bytes_read=sum(p.bytes_read + p.transit_bytes_read for p in prepared),
                                    trips_per_s=round(len(items) / wall, 2), rss_loaded_mb=round(rss_loaded / 1e6, 1),
                                    peak_wset_mb=round(getattr(proc.memory_info(), "peak_wset", 0) / 1e6, 1),
                                    errors=errors, identical_to_first=got == reference)
         del base, routers
     Path(args.out).write_text(json.dumps(out, indent=1))
     return out
+
+
+# ---------------------------------------------------------------------------------------------- gil
+def gil(args):
+    """What of a trip runs under the GIL (WP2.2): one router in one thread, every native entry point (tile and
+    snap libraries) timed, package-file reads timed, and the Python side profiled. `native_s`: wall time inside
+    native calls (ctypes CDLL: the GIL is released); `file_read_s`: inside `BoundedReader.read_at` (os.read
+    releases it too); the rest of the routing wall time holds the GIL. `top`: Python functions by own time
+    (cProfile; its overhead inflates the Python side, so the shares come from the unprofiled pass)."""
+    import cProfile
+    import pstats
+    from opennav.tiles import SearchLimitError, SnapError, TileStore, fileio
+    from opennav.tiles.native import NativeTileRouter
+
+    items = read_trips(args.trips, args.limit)
+    store = TileStore(args.pkg)
+    router = NativeTileRouter(store, cache_bytes=args.cache_bytes, pages=args.pages)
+    spent = {"native": 0.0, "read": 0.0, "native_calls": 0}
+
+    def timed(fn, key):
+        def call(*a):
+            t = time.perf_counter()
+            try:
+                return fn(*a)
+            finally:
+                spent[key] += time.perf_counter() - t
+                if key == "native":
+                    spent["native_calls"] += 1
+        return call
+    libs = [router.library] + [getattr(router.snap_pages, "_lib", None)] if router.snap_pages else [router.library]
+    for lib in {id(x): x for x in libs if x is not None}.values():
+        for name, fn in list(vars(lib).items()):
+            if name.startswith("opennav_"):
+                setattr(lib, name, timed(fn, "native"))
+    fileio.BoundedReader.read_at = timed(fileio.BoundedReader.read_at, "read")
+
+    def route_all(subset):
+        for t in subset:
+            try:
+                router.route(t["o"], t["d"], t["when"])
+            except (SnapError, SearchLimitError):
+                pass
+    warm = items[:args.warm]
+    route_all(warm)
+    for k in spent:
+        spent[k] = 0
+    rest = items[args.warm:]
+    w0, c0 = time.perf_counter(), time.thread_time()
+    route_all(rest)
+    wall, cpu = time.perf_counter() - w0, time.thread_time() - c0
+    held = wall - spent["native"] - spent["read"]
+    prof = cProfile.Profile()
+    prof.enable()
+    route_all(rest[:args.profile])
+    prof.disable()
+    st = pstats.Stats(prof)
+    rows = sorted(((v[2], f"{Path(k[0]).name}:{k[1]}:{k[2]}", v[1]) for k, v in st.stats.items()), reverse=True)
+    out = dict(trips=len(rest), warm=len(warm), wall_s=round(wall, 3), thread_cpu_s=round(cpu, 3),
+               native_s=round(spent["native"], 3), native_calls=spent["native_calls"],
+               file_read_s=round(spent["read"], 3), gil_held_s=round(held, 3),
+               gil_held_share=round(held / wall, 4), gil_held_ms_per_trip=round(held * 1e3 / len(rest), 3),
+               amdahl_2_threads=round(1 / (held / wall + (1 - held / wall) / 2), 3),
+               top=[dict(fn=name, own_s=round(own, 4), calls=calls) for own, name, calls in rows[:args.top]],
+               basis="wall time of one thread on an otherwise idle router; GIL held = wall - native - file reads")
+    Path(args.out).write_text(json.dumps(out, indent=1))
+    return {k: v for k, v in out.items() if k != "top"}
 
 
 def main(argv=None):
@@ -898,13 +970,19 @@ def main(argv=None):
     p.add_argument("pkg"); p.add_argument("pages"); p.add_argument("trips"); p.add_argument("out")
     p.add_argument("--threads", type=int, nargs="+", default=[1, 2]); p.add_argument("--limit", type=int)
     p.add_argument("--cache-bytes", type=int, default=150_000_000)
+    p.add_argument("--shared-cache", action="store_true", help="one page cache of N x --cache-bytes (WP2.2)")
+    p = sub.add_parser("gil", help="share of one thread's routing time that holds the GIL (WP2.2)")
+    p.add_argument("pkg"); p.add_argument("pages"); p.add_argument("trips"); p.add_argument("out")
+    p.add_argument("--limit", type=int, default=600); p.add_argument("--warm", type=int, default=100)
+    p.add_argument("--profile", type=int, default=200); p.add_argument("--top", type=int, default=25)
+    p.add_argument("--cache-bytes", type=int, default=150_000_000)
     p = sub.add_parser("workers")
     p.add_argument("pkg"); p.add_argument("pages"); p.add_argument("trips"); p.add_argument("out")
     p.add_argument("--workers", type=int, default=2); p.add_argument("--cache-bytes", type=int, default=150_000_000)
     p.add_argument("--limit", type=int)
     a = ap.parse_args(argv)
     fn = {"clip": clip, "prepare": prepare, "bounds": prepare, "compact": compact_sidecar, "components": components_sidecar, "trips": trips, "stress": stress, "native": native, "oracle": oracle,
-          "compare": compare, "columns": columns, "diskread": diskread, "workers": workers, "threads": threads}[a.phase]
+          "compare": compare, "columns": columns, "diskread": diskread, "workers": workers, "threads": threads, "gil": gil}[a.phase]
     res = fn(a)
     print(json.dumps(res, indent=1, default=str))
 
