@@ -133,23 +133,36 @@ cores) over N spawned processes. Results are written in tile order, so the sidec
 ### Optional spatial snap blocks
 
 Use `prepare_pages(store, directory, fine_bounds=True, snap_index=True)` for repeated
-coordinate queries. Preparation adds `snap.bin` in the same checked pass over source
-tiles. It packs up to 128 edges by geographic proximity, with bounding boxes covering
-the full lines, original geometry for projection, and full-precision densified
-vertices. Each tile has a checked directory of block bounds, locations and SHA-256
-digests. Directories and blocks are verified on demand and share a byte-bounded LRU
-in place of the raw tile cache. An oversized block is used but not retained. Active
-buffers and copies of geometries still in contention are query scratch. Older page
-sets and explicit radius snapping continue to use raw tiles.
+coordinate queries. Preparation adds `snap.bin` (format v2 since WP3, index key `snap_blocks_v2`) in the
+same checked pass over source tiles. It packs about 128 directed edges per block by geographic proximity.
+A block stores each piece's polyline once, with the directed edges that use it (one of them may run it
+backwards, checked bit for bit). Nothing densified is stored. Each tile has a binary directory of block
+bounds, locations and SHA-256 digests, and the index holds each directory's digest.
+
+Snapping over v2 runs entirely in Rust (`native/src/snap.rs`), one call per snap through `ctypes.CDLL`, so
+the GIL is released. It rebuilds the oracle's densified vertices on the fly and repeats the Python
+reference's arithmetic operation for operation: `np.hypot`, sequential `np.cumsum`, `np.linspace`,
+`np.interp` (with numpy's NaN fallback), numpy's pairwise sums, CPython's float floor division, and no
+fused multiply-add. When a library is first loaded, a self-check compares its densify, projection and box
+distances with numpy bit for bit. It also detects whether numpy's `interp` was compiled with FMA
+contraction, as on some arm64 builds. If a single bit differs, it refuses to snap (`TileMismatchError`).
+Directories and blocks are SHA-256 checked on every read (SHA-NI when the CPU has it). They are kept in a
+byte-bounded LRU of at most 8 MB (`SNAP_CACHE_MAX_BYTES`); the rest of the raw-tile share of the budget goes
+to the page LRU. On Linux, read pages are dropped from the page cache, as `fileio.BoundedReader` does.
 
 The index changes how vertices are fetched, not how a snap is selected. The cutoff
 is global across tiles, with equal-distance vertices retained for tie handling.
 Highway/link filtering comes **after** selecting the 64 nearest vertices, not before.
-The same rank reader, 5 cm hysteresis, piece selection and fractional projections
-serve both paths. The optional `snap-order.json` and rank files must still be written
-from the original graph with `write_snap_order(graph, root)`; the rank LRU is a
-separate 4 MB maximum. Without ranks, ties use deterministic edge-key order. The
-existing radius limit and potential ambiguity at a tied 64th vertex still apply.
+Pruning by box lower bounds is conservative: tiles, blocks and pieces are skipped only when clearly
+beyond the current 64th distance. The same 5 cm hysteresis, piece selection, tie flag and
+fractional projections apply. The optional `snap-order.json` and rank files must still be written
+from the original graph with `write_snap_order(graph, root)`; ranks are looked up only for the
+candidate owners, through the existing 4 MB rank LRU. Without ranks, ties use deterministic edge-key
+order. The existing radius limit and potential ambiguity at a tied 64th vertex still apply.
+
+Sidecars with v1 blocks (`snap_blocks_v1`, densified vertices stored) are still read, by the Python
+reader. A reader older than v2 finds no v1 key in a v2 index and snaps from raw tiles instead, which is
+correct but slower. Measurements: [docs/snap-v2.md](../docs/snap-v2.md).
 
 ### Optional exact affine transit cores (`transit.bin`)
 

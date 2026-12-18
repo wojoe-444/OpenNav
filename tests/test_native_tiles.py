@@ -156,7 +156,7 @@ def test_spatial_blocks_eviction_and_order(tmp_path):
     oracle = Router(graph, CostModel(graph, Params()))
     raw = TileRouter(store, Params(), snap_order=True)
     routers = [NativeTileRouter(store, Params(), pages=pages, cache_bytes=budget, snap_order=True)
-               for budget in (0, 360_000, 4_000_000)]
+               for budget in (0, 60_000, 4_000_000)]
     for point in points(random.Random(1), graph, 60):
         expected = raw.snap(*point)
         if not expected.tie:
@@ -164,9 +164,9 @@ def test_spatial_blocks_eviction_and_order(tmp_path):
         for router in routers:
             assert router.snap(*point) == expected
             blocks = router.snap_pages
-            assert blocks.resident == sum(size for size, _ in blocks.cache.values()) <= blocks.budget
+            assert blocks.native and blocks.resident <= blocks.budget
             assert not router.cache.stats['misses']
-    assert not routers[0].snap_pages.cache
+    assert not routers[0].snap_pages.cached and not routers[0].snap_pages.resident
     assert routers[1].snap_pages.evictions
     assert routers[2].snap_pages.hits and routers[2].snap_pages.reads < routers[1].snap_pages.reads
 
