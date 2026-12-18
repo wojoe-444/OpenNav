@@ -189,6 +189,41 @@ def test_lru_order_evicts_the_least_recently_used_of_either_kind():
         assert (('ublock', (5, 0)) in cache.transit_cache) != page_kept
 
 
+def test_segmented_order_protects_reused_transit_entries_only():
+    class User:
+        pages = [(0, 100, ''), (0, 100, '')]
+        evictions = transit_evictions = 0
+
+        def adopt_core(self, *_):
+            pass
+
+        def drop_core(self, *_, now):
+            pass
+    a, b, c = ('ublock', (5, 0)), ('ublock', (5, 1)), ('detail', (6, 0))
+    cache, by = PageCache(10_000, policy='segmented'), User()
+    cache.users.add(by)
+    cache.put_transit(a, 100, 'a', by)          # oldest, then used again: protected
+    cache.touch_transit(a)
+    cache.put_page(0, 'cols', 100)
+    cache.put_transit(b, 100, 'b', by)          # newest, used once
+    cache.trim(200, by)                         # the least recent unprotected entry: the page
+    assert 0 not in cache.decoded and a in cache.transit_cache and b in cache.transit_cache
+    cache.put_page(1, 'cols', 100)              # a page used after b: b goes first
+    cache.trim(200, by)
+    assert 1 in cache.decoded and b not in cache.transit_cache and a in cache.transit_cache
+    cache.trim(100, by)                         # protected entries go last
+    assert 1 not in cache.decoded and list(cache.transit_cache) == [a]
+    # the protected segment holds at most SEGMENTED_PROTECTED of the budget: its oldest entry is demoted
+    cache, by = PageCache(250, policy='segmented'), User()
+    cache.users.add(by)
+    for key in (a, b, c):
+        cache.put_transit(key, 100, key, by)
+        cache.touch_transit(key)
+    assert list(cache._protected) == [b, c] and list(cache._probation) == [a] and cache._protected_bytes == 200
+    cache.trim(200, by)
+    assert a not in cache.transit_cache and cache.transit_resident == 200
+
+
 def test_file_counters_are_exact_under_threads(tmp_path):
     from opennav.tiles import fileio
     path = tmp_path / 'f.bin'

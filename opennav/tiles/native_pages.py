@@ -1201,9 +1201,13 @@ def _digests(index):
 #: Eviction orders of `PageCache` (`OPENNAV_PAGE_EVICTION`). 'pages-first' (the default, the order before WP2.2):
 #: every unpinned decoded page goes before any transit entry, so a hot origin page goes before a cold search core
 #: or unpack block (review round 1, WP1.4). 'lru': the least recently used entry of either kind goes first.
-#: Measured (docs/multistate-results.md section 13): neither order reads fewer bytes in every setting (lru: fewer
-#: under the OD schedule on the multi-state package, more on Atlanta G6 and in input order), so the default is kept.
-EVICTION_POLICIES = ('pages-first', 'lru')
+#: 'segmented' (opt-in, WP-E): a transit entry used again after its admission moves to a protected segment of at
+#: most `SEGMENTED_PROTECTED` of the budget; the least recently used of the unpinned pages and the unprotected
+#: transit entries goes first, the protected entries last. Decoded pages are never protected.
+#: Measured (docs/multistate-results.md sections 13 and 17): no order reads fewer bytes in every setting (lru and
+#: segmented: fewer under the OD schedule on the multi-state package, more on Atlanta G6), so the default is kept.
+EVICTION_POLICIES = ('pages-first', 'lru', 'segmented')
+SEGMENTED_PROTECTED = 0.8
 
 
 def _eviction_policy(policy=None):
@@ -1239,7 +1243,10 @@ class PageCache:
         self.resident = 0                   # bytes of `decoded`
         self.transit_resident = 0           # bytes of `transit_cache`
         self._clock = 0
-        self._used = {}                     # 'lru': ('page', owner) or a transit key -> last use
+        self._used = {}                     # lru/segmented: ('page', owner) or a transit key -> last use
+        self._probation = OrderedDict()     # segmented: transit keys not used since admission, oldest first
+        self._protected = OrderedDict()     # segmented: transit keys used again, oldest first
+        self._protected_bytes = 0
         self.users = weakref.WeakSet()      # QueryPages on this cache (each with its own core table)
         self.queries = []                   # live `_QueryCache`s of every user
         self.duplicate_reads = 0
@@ -1253,22 +1260,45 @@ class PageCache:
     def shared(self):
         return len(self.users) > 1
 
+    def _stamp(self, key):
+        if self.policy != 'pages-first':
+            self._clock += 1
+            self._used[key] = self._clock
+
     def touch_page(self, owner):
         """Mark decoded page `owner` used now (caller holds `lock`)."""
         self.decoded.move_to_end(owner)
-        if self.policy == 'lru':
-            self._clock += 1
-            self._used[('page', owner)] = self._clock
+        self._stamp(('page', owner))
 
     def touch_transit(self, key):
         """Mark transit entry `key` used now (caller holds `lock`); False if it is no longer cached."""
         if key not in self.transit_cache:
             return False
         self.transit_cache.move_to_end(key)
-        if self.policy == 'lru':
-            self._clock += 1
-            self._used[key] = self._clock
+        self._stamp(key)
+        if self.policy == 'segmented':
+            self._reused(key)
         return True
+
+    def _reused(self, key):
+        """'segmented': transit entry `key` was used again: protect it, demoting the oldest protected entries to
+        the newest end of probation while the protected bytes exceed their share of the budget."""
+        if key in self._protected:
+            self._protected.move_to_end(key)
+            return
+        self._probation.pop(key, None)
+        self._protected[key] = None
+        self._protected_bytes += self.transit_cache[key][0]
+        self._demote(SEGMENTED_PROTECTED * self.budget, keep=1)
+
+    def _demote(self, cap, keep=0):
+        """Move the oldest protected entries to the newest end of probation until at most `cap` bytes (and at
+        least `keep` entries) stay protected."""
+        while self._protected_bytes > cap and len(self._protected) > keep:
+            old, _ = self._protected.popitem(last=False)
+            self._protected_bytes -= self.transit_cache[old][0]
+            self._probation[old] = None
+            self._stamp(old)
 
     def put_page(self, owner, columns, size):
         self.decoded[owner] = columns
@@ -1278,7 +1308,9 @@ class PageCache:
     def put_transit(self, key, size, value, by):
         self.transit_cache[key] = (size, value)
         self.transit_resident += size
-        self.touch_transit(key)
+        self._stamp(key)
+        if self.policy == 'segmented':
+            self._probation[key] = None
         if key[0] == 'core':
             by.adopt_core(key[1], value)
 
@@ -1300,21 +1332,38 @@ class PageCache:
         if self.total <= available:
             return
         pins = self.pinned(pinned) if self.decoded else ()
-        lru = self.policy == 'lru'
+        policy = self.policy
+        if policy == 'segmented':  # protect at most a share of what the cache may hold now (live queries' bytes
+            self._demote(SEGMENTED_PROTECTED * available)   # come out of the same budget)
         while self.total > available:
             victim = next((o for o in self.decoded if o not in pins), None) if self.decoded else None
-            if victim is not None and lru and self.transit_cache:
-                oldest = next(iter(self.transit_cache))
-                if self._used.get(oldest, 0) < self._used.get(('page', victim), 0):
+            if policy == 'segmented':
+                key = next(iter(self._probation), None)
+                if key is None:
+                    key = next(iter(self._protected), None) if victim is None else None
+                elif victim is not None and self._used.get(key, 0) >= self._used.get(('page', victim), 0):
+                    key = None  # the page was used longer ago than any unprotected transit entry
+                if key is not None:
+                    victim = None
+            elif victim is not None and policy == 'lru' and self.transit_cache:
+                key = next(iter(self.transit_cache))
+                if self._used.get(key, 0) < self._used.get(('page', victim), 0):
                     victim = None   # the transit entry was used longer ago than any unpinned page
+            else:
+                key = next(iter(self.transit_cache), None) if victim is None else None
             if victim is not None:
                 self.decoded.pop(victim)
                 self._used.pop(('page', victim), None)
                 self.resident -= by.pages[victim][1]
                 by.evictions += 1
-            elif self.transit_cache:
-                key, (size, value) = self.transit_cache.popitem(last=False)
+            elif key is not None:
+                size, value = self.transit_cache.pop(key)
                 self._used.pop(key, None)
+                if key in self._probation:
+                    del self._probation[key]
+                elif key in self._protected:
+                    del self._protected[key]
+                    self._protected_bytes -= size
                 if key[0] == 'core':
                     for user in list(self.users):
                         user.drop_core(key[1], value, now=user is by)
@@ -1731,16 +1780,20 @@ class QueryPages:
         """Recency of cores the kernel just swept from the table: the same as one `load_core` hit each."""
         cache = self.cache
         with cache.lock:
-            lru, used = cache.transit_cache, (cache._used if cache.policy == 'lru' else None)
-            clock = cache._clock
-            for owner in owners:
-                key = ('core', owner)
-                if key in lru:  # another thread may have evicted it (this table still held it)
-                    lru.move_to_end(key)
-                    if used is not None:
-                        clock += 1
-                        used[key] = clock
-            cache._clock = clock
+            if cache.policy == 'segmented':
+                for owner in owners:  # (another thread may have evicted one: this table still held it)
+                    cache.touch_transit(('core', owner))
+            else:
+                lru, used = cache.transit_cache, (cache._used if cache.policy == 'lru' else None)
+                clock = cache._clock
+                for owner in owners:
+                    key = ('core', owner)
+                    if key in lru:  # another thread may have evicted it (this table still held it)
+                        lru.move_to_end(key)
+                        if used is not None:
+                            clock += 1
+                            used[key] = clock
+                cache._clock = clock
         self.transit_hits += len(owners)
 
     def has_transit(self, owner):
