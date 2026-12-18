@@ -510,3 +510,17 @@ def test_measure_passes_the_state_limit_to_the_router(grid, tmp_path):
     w = rep["workload"]
     assert w["routed"] == 0 and w["error_kinds"].get("SearchLimitError", 0) >= 1
     assert w["errors"] + w["not_routed"] == w["trips"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process memory API")
+def test_process_memory_does_not_leak_per_call():
+    """The Job Object meter calls process_memory ~40 times a second; a per-call ctypes Structure leaked 8 KB per
+    call (the launcher reached 2.3 GB over a 2-hour national run)."""
+    from opennav.measure.ledger import process_memory
+    other = os.getppid()
+    for _ in range(200):
+        process_memory(other)
+    before = process_memory()["PrivateUsage"]
+    for _ in range(5000):
+        assert process_memory(other)
+    assert process_memory()["PrivateUsage"] - before < 4_000_000          # was ~40 MB for 5,000 calls
