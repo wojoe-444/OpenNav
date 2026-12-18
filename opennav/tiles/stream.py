@@ -16,6 +16,14 @@ bounded slice and spills to a work directory.
     4 index    (parallel, per tile group) per tile: owned edge keys and ghost keys (for cross-tile slots)
     5 tiles    (parallel, per tile group) arcs, ghosts, node context, traffic columns, vehicle data -> .otile
 
+Spills and open files (review WP4.1). The main process never holds more than one spill open at a time: the
+duplicate-key check, the median and the Morton plan read each file's columns with `_read_col` (a ranged
+`np.fromfile`) one file after another, so open descriptors do not grow with the number of row batches (the
+Lower 48 has thousands; Linux's default `ulimit -n` is 1024). Stage 3 writes each batch's edges into one of
+up to `parts` partitions by tile group (`edges/pNNN/bBBBBBB.sp`); stage 5 runs groups in order and deletes a
+partition as soon as its last group is written, so the edge spills shrink while the tiles grow. The map spill
+and the node-route spill are deleted once stage 3 has read them. Tile ids in spills are uint32.
+
 Peak memory is set by `memory_mb` (batch rows, bucket counts and tile-group sizes are derived from it), not by
 the input size. What still grows with the input is small and listed in docs/tile-usage.md (the urban cell
 table grows with the area that has major roads; the manifest with the number of tiles).
@@ -43,6 +51,7 @@ import mmap
 import os
 import platform
 import shutil
+import struct
 import time
 from bisect import bisect_left, bisect_right
 from collections import deque
@@ -57,7 +66,7 @@ from ..engine import access as A
 from ..engine import graph as G
 from ..engine.profile import Params
 from .build import MANIFEST, TRAFFIC_GEO_FIELDS, _profile_text, manifest_hash, profile_fields
-from .format import SCHEMA_VERSION, decode_tile, encode_tile
+from .format import MAGIC, SCHEMA_VERSION, decode_tile, encode_tile
 from .keys import NONE32, edge_key, h64, morton, node_key_from_end, piece_key, sha256_bytes
 
 BUILDER = "stream@1"
@@ -70,6 +79,7 @@ MAJOR_MAX_CLS = G.TERTIARY          # profile.MAJOR == {motorway .. tertiary}
 CELL_OFF = 1 << 23                  # packed urban cell key: domain << 48 | (gx + off) << 24 | (gy + off)
 MAX_ANCHORS = 62                    # anchor-mask bits 1..62 of a uint64 (bit 0 = domain 0, everything)
 U64 = np.uint64
+TILE_DT = np.uint32                 # tile ids in spill files (read back as int64, so all arithmetic is unchanged)
 
 
 # --------------------------------------------------------------------------------------------- small helpers
@@ -111,6 +121,34 @@ class _Spill:
 
     def __exit__(self, *exc):
         self.close()
+
+
+def _col_info(path: Path, names) -> dict[str, tuple[np.dtype, int, int]]:
+    """(dtype, byte offset, length) of 1-D columns of a spill file, from its header alone. With `_read_col`,
+    stages that merge one column over many spill files hold no file open between reads (O(1) descriptors:
+    a national build has thousands of row batches, more than Linux's default `ulimit -n` of 1024)."""
+    with open(path, "rb") as f:
+        head = f.read(12)
+        if head[:8] != MAGIC:
+            raise RuntimeError(f"internal: {path} is not a spill file")
+        (hlen,) = struct.unpack("<I", head[8:12])
+        meta = json.loads(f.read(hlen))["columns"]
+    out = {}
+    for n in names:
+        m = meta[n]
+        if len(m["shape"]) != 1:
+            raise RuntimeError(f"internal: spill column {n} is not 1-D")
+        out[n] = (np.dtype(m["dtype"]), int(m["offset"]), int(m["shape"][0]))
+    return out
+
+
+def _read_col(path: Path, col: tuple[np.dtype, int, int], lo: int = 0, hi: int | None = None) -> np.ndarray:
+    """Rows [lo, hi) of a column located by `_col_info`: one open, one read, closed again."""
+    dt, off, n = col
+    hi = n if hi is None else hi
+    if hi <= lo:
+        return np.zeros(0, dtype=dt)
+    return np.fromfile(path, dtype=dt, count=hi - lo, offset=off + lo * dt.itemsize)
 
 
 def _concat(parts: list[dict], names, empty: dict) -> dict:
@@ -179,6 +217,17 @@ def _peak_mb() -> float | None:
         return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e3, 1)   # Linux: KiB
     except Exception:
         return None
+
+
+def _main_mb() -> dict:
+    """This process's current and lifetime-peak resident memory in MB (build statistics only)."""
+    out = {"peak": _peak_mb()}
+    try:
+        import psutil
+        out["now"] = round(psutil.Process().memory_info().rss / 1e6, 1)
+    except Exception:
+        pass
+    return out
 
 
 def _dir_bytes(p: Path) -> int:
@@ -298,15 +347,50 @@ def _split_line(coords: np.ndarray, cum: np.ndarray, fracs: list[float]) -> list
     return pieces
 
 
+def _pair_haversine(lines: list[np.ndarray]) -> np.ndarray:
+    """`G.haversine` over consecutive points of the (n, 2) lon/lat arrays laid end to end: line k's step
+    lengths are `out[s:s + len(line) - 1]` with s the sum of the earlier lines' lengths. Called on the same kind
+    of strided column views as the oracle's per-line call, so every value is bit-identical to it."""
+    if not lines:
+        return np.zeros(0)
+    xy = np.concatenate(lines)
+    return G.haversine(xy[:-1, 1], xy[:-1, 0], xy[1:, 1], xy[1:, 0])
+
+
 def _batch_columns(batch) -> dict:
     """Column-wise Python values: only `names.primary` and flat connector arrays are extracted, which is several
     times cheaper than `to_pylist()` of whole rows; every value is the same Python object type the oracle sees."""
+    import pyarrow as pa
     import pyarrow.compute as pc
     n = batch.num_rows
     have = set(batch.schema.names)
 
     def col(c):
-        return batch.column(c).to_pylist() if c in have else [None] * n
+        if c not in have:
+            return [None] * n
+        a = batch.column(c)
+        nulls = a.null_count
+        if not pa.types.is_nested(a.type):
+            return a.to_pylist()
+        if nulls == n:
+            return [None] * n
+        if pa.types.is_struct(a.type) and not nulls and all(pa.types.is_floating(f.type) for f in a.type):
+            # e.g. bbox: one flat list per field (struct_field applies the batch's offset), zipped into the same
+            # dicts (field order, Python floats) to_pylist builds; a null field value falls back below
+            names_ = [f.name for f in a.type]
+            fields = [pc.struct_field(a, f) for f in names_]
+            if not any(f.null_count for f in fields):
+                return [dict(zip(names_, v)) for v in zip(*(f.to_pylist() for f in fields))]
+            return a.to_pylist()
+        if not nulls:
+            return a.to_pylist()
+        # mostly-null nested columns (access, speed limits, bans, routes, flags): to_pylist spends most of its
+        # time on the null rows, so convert only the valid ones; the values are the same Python objects
+        valid = np.flatnonzero(a.is_valid().to_numpy(zero_copy_only=False))
+        out = [None] * n
+        for i, v in zip(valid.tolist(), a.take(pa.array(valid)).to_pylist()):
+            out[i] = v
+        return out
     out = {c: col(c) for c in ("id", "class", "subclass", "road_flags", "access_restrictions", "speed_limits",
                                "prohibited_transitions", "routes", "geometry", "bbox")}
     if "names" in have:
@@ -352,27 +436,46 @@ def _map_batch(job) -> dict:
 
     ids, at_all, cstart = cb_["conn_ids"], cb_["conn_at"], cb_["conn_start"]
     am_rows = _anchor_masks(cb_["bbox"], o.anchors)
+    # rows that make pieces (the oracle's filters, in its order) and their coordinates
+    rows_ok: list[tuple[int, np.ndarray]] = []
     for i in range(cb_["n"]):
-        row = row_base + i
-        bans_r = cb_["prohibited_transitions"][i]
-        for pt in bans_r or []:
+        for pt in cb_["prohibited_transitions"][i] or []:
             if (pt.get("when") or {}).get("vehicle"):
                 n_bans_vehicle += 1
-        c = cb_["class"][i]
-        if c not in G.CLASS_CODE:
+        if cb_["class"][i] not in G.CLASS_CODE:
             continue
         lo, hi = cstart[i], cstart[i + 1]
         if cb_["conn_null"][i] or hi - lo < 2:
             continue
-        geometry = cb_["geometry"][i]
         try:
-            coords = G._wkb_linestring(geometry)
+            coords = G._wkb_linestring(cb_["geometry"][i])
         except ValueError:
             continue
         if len(coords) < 2:
             continue
         if hi - lo > (1 << PIECE_BITS) - 1:
             raise ValueError(f"segment {cb_['id'][i]} has too many connectors")
+        rows_ok.append((i, coords))
+    # segment lengths of every row in one haversine call (elementwise, so each value is bit-identical to the
+    # oracle's per-row call; pairs that straddle two rows are computed and never read), then each row's
+    # cumulative length and pieces exactly as before
+    seg_hv = _pair_haversine([c for _, c in rows_ok])
+    split: list[tuple[list, list, list]] = []
+    s0 = 0
+    for i, coords in rows_ok:
+        lo, hi = cstart[i], cstart[i + 1]
+        cum = np.concatenate([[0.0], np.cumsum(seg_hv[s0:s0 + len(coords) - 1])])
+        s0 += len(coords)
+        cix = sorted(range(lo, hi), key=at_all.__getitem__)     # == sorted(conns, key=at): stable
+        fracs = [float(at_all[j]) for j in cix]
+        split.append(([ids[j] for j in cix], fracs, _split_line(coords, cum, fracs)))
+    # piece lengths, likewise: one haversine call, then each piece's own .sum() (same values, same reduction)
+    piece_hv = _pair_haversine([p for _, _, ps in split for p in ps])
+    p0 = 0
+    for (i, coords), (conn_ids, fracs, pieces) in zip(rows_ok, split):
+        row = row_base + i
+        bans_r = cb_["prohibited_transitions"][i]
+        geometry = cb_["geometry"][i]
         sid = cb_["id"][i]
         am = am_rows[i]
         if am is None:
@@ -384,12 +487,11 @@ def _map_batch(job) -> dict:
             base_flags |= G.F_LINK
         if sub in ("parking_aisle", "driveway", "drive_through"):
             base_flags |= G.F_PARKING
-        seglen = G.haversine(coords[:-1, 1], coords[:-1, 0], coords[1:, 1], coords[1:, 0])
-        cum = np.concatenate([[0.0], np.cumsum(seglen)])
-        cix = sorted(range(lo, hi), key=at_all.__getitem__)     # == sorted(conns, key=at): stable
-        conn_ids = [ids[j] for j in cix]
-        fracs = [float(at_all[j]) for j in cix]
-        pieces = _split_line(coords, cum, fracs)
+        plens = []
+        for piece in pieces:
+            plens.append(float(piece_hv[p0:p0 + len(piece) - 1].sum()))
+            p0 += len(piece)
+        c = cb_["class"][i]
         name = cb_["name"][i]
         rr = []
         for rt in cb_["routes"][i] or []:
@@ -420,7 +522,7 @@ def _map_batch(job) -> dict:
                         flags |= G.F_TUNNEL
                     if "is_bridge" in v:
                         flags |= G.F_BRIDGE
-            plen = float(G.haversine(piece[:-1, 1], piece[:-1, 0], piece[1:, 1], piece[1:, 0]).sum())
+            plen = plens[pi]
             if plen <= 0.01:
                 continue
             ok_dir = []
@@ -617,36 +719,53 @@ def _node_reduce(job) -> dict:
     return {"peak_mb": _peak_mb(), "h": h, "nodes": n, "ends": len(oe)}
 
 
+def _u2f_vec(u: np.ndarray) -> np.ndarray:
+    """`_u2f` of a uint64 array."""
+    return np.where((u >> U64(63)) == 1, u & U64((1 << 63) - 1), ~u).view(np.float64)
+
+
+_KTH_LEVELS = 16
+
+
 def _kth(files: list[Path], name: str, k: int) -> float:
     """Exact k-th smallest (0-based) of the union of sorted float columns, by bisection on the order-preserving
-    integer image of float64 (64 rounds of searchsorted per file; nothing is loaded whole)."""
-    spills = [_Spill(f) for f in files]
-    try:
-        arrs = [s._cols[name] for s in spills]
-        lo, hi = 0, (1 << 64) - 1
-        while lo < hi:
+    integer image of float64 (up to 64 rounds). A pass counts, in every file read one at a time, at all the
+    points the next `_KTH_LEVELS` rounds can visit, then replays those rounds: the same rounds and result as
+    one searchsorted per file per round, in 4 passes over the files and with no file held open."""
+    cols = [_col_info(f, (name,))[name] for f in files]
+    lo, hi = 0, (1 << 64) - 1
+    while lo < hi:
+        mids, frontier = [], [(lo, hi)]
+        for _ in range(_KTH_LEVELS):
+            nxt = []
+            for a, b in frontier:
+                if a < b:
+                    m = (a + b) // 2
+                    mids.append(m)
+                    nxt.append((a, m))
+                    nxt.append((m + 1, b))
+            frontier = nxt
+        x = _u2f_vec(np.array(mids, dtype=U64))
+        nan = np.isnan(x)
+        q = np.where(nan, 0.0, x)
+        cnt = np.zeros(len(mids), dtype=np.int64)
+        for f, c in zip(files, cols):
+            if c[2]:
+                cnt += np.searchsorted(_read_col(f, c), q, side="right")
+        ok = dict(zip(mids, (nan | (cnt >= k + 1)).tolist()))      # a NaN probe moves hi down, as before
+        for _ in range(_KTH_LEVELS):
+            if lo >= hi:
+                break
             mid = (lo + hi) // 2
-            x = _u2f(mid)
-            if math.isnan(x):
-                hi = mid
-                continue
-            cnt = sum(int(np.searchsorted(a, x, side="right")) for a in arrs)
-            if cnt >= k + 1:
+            if ok[mid]:
                 hi = mid
             else:
                 lo = mid + 1
-        del arrs
-        return _u2f(lo)
-    finally:
-        for s in spills:
-            s.close()
+    return _u2f(lo)
 
 
 def _median(files: list[Path], name: str) -> tuple[float | None, int]:
-    n = 0
-    for f in files:
-        with _Spill(f) as s:
-            n += s.size(name)
+    n = sum(_col_info(f, (name,))[name][2] for f in files)
     if n == 0:
         return None, 0
     if n % 2:
@@ -658,60 +777,62 @@ def _median(files: list[Path], name: str) -> tuple[float | None, int]:
 
 def _plan(files: list[Path], target: int, chunk: int) -> np.ndarray:
     """`build.plan_boundaries` over the union of the per-bucket code-sorted (code, out-degree) columns, merged in
-    code-range chunks (same greedy rule, same result, bounded memory)."""
-    spills = [_Spill(f) for f in files]
-    try:
-        total = sum(s.size("pc") for s in spills)
-        if total == 0:
-            return np.zeros(0, dtype=U64)
-        n_chunks = max(1, -(-total // chunk))
-        sample = np.sort(np.concatenate([s._cols["pc"][:: max(1, s.size("pc") * n_chunks // max(chunk, 1) + 1)]
-                                         for s in spills if s.size("pc")]))
-        splitters = np.unique(sample[np.linspace(0, len(sample) - 1, n_chunks + 1).astype(np.int64)[1:-1]])
-        edges = [None] + [int(x) for x in splitters] + [None]
-        cuts: list[int] = []
-        acc = 0
-        pending = False
-        for lo_v, hi_v in zip(edges[:-1], edges[1:]):
-            cs, ws = [], []
-            for s in spills:
-                a = s._cols["pc"]
-                lo = 0 if lo_v is None else int(np.searchsorted(a, U64(lo_v), side="left"))
-                hi = len(a) if hi_v is None else int(np.searchsorted(a, U64(hi_v), side="left"))
-                if hi > lo:
-                    cs.append(np.array(a[lo:hi]))
-                    ws.append(s.get("pw", lo, hi))
-                del a
-            if not cs:
-                continue
-            c = np.concatenate(cs)
-            w = np.concatenate(ws)
-            o = np.argsort(c, kind="stable")
-            c, w = c[o], w[o]
-            new = np.r_[True, c[1:] != c[:-1]]
-            st = np.flatnonzero(new)
-            uc, uw = c[st], np.add.reduceat(w, st)
-            if pending:
-                cuts.append(int(uc[0]))
-                pending = False
-            csum = np.cumsum(uw)
-            p = 0
-            while p < len(uc):
-                base = int(csum[p - 1]) if p else 0
-                i = int(np.searchsorted(csum, target - acc + base, side="left"))
-                if i >= len(uc):
-                    acc += int(csum[-1]) - base
-                    break
-                acc = 0
-                if i + 1 < len(uc):
-                    cuts.append(int(uc[i + 1]))
-                else:
-                    pending = True
-                p = i + 1
-        return np.array(cuts, dtype=U64)
-    finally:
-        for s in spills:
-            s.close()
+    code-range chunks (same greedy rule, same result, bounded memory). Files are read one at a time: two passes
+    over the small per-file code columns (sample, then chunk cuts), then one slice per file per chunk."""
+    cols = [_col_info(f, ("pc", "pw")) for f in files]
+    sizes = [c["pc"][2] for c in cols]
+    total = sum(sizes)
+    if total == 0:
+        return np.zeros(0, dtype=U64)
+    n_chunks = max(1, -(-total // chunk))
+    sample = np.sort(np.concatenate([_read_col(f, c["pc"])[:: max(1, n * n_chunks // max(chunk, 1) + 1)]
+                                     for f, c, n in zip(files, cols, sizes) if n]))
+    splitters = np.unique(sample[np.linspace(0, len(sample) - 1, n_chunks + 1).astype(np.int64)[1:-1]])
+    edges = [None] + [int(x) for x in splitters] + [None]
+    # cut[i, j]: first row of file i in chunk j (== searchsorted(pc, edges[j], "left"); 0 and len at the ends)
+    cut = np.zeros((len(files), len(edges)), dtype=np.int64)
+    q = np.array(edges[1:-1], dtype=U64)
+    for i, (f, c, n) in enumerate(zip(files, cols, sizes)):
+        if n and len(q):
+            cut[i, 1:-1] = np.searchsorted(_read_col(f, c["pc"]), q, side="left")
+        cut[i, -1] = n
+    cuts: list[int] = []
+    acc = 0
+    pending = False
+    for j in range(len(edges) - 1):
+        cs, ws = [], []
+        for i, (f, c) in enumerate(zip(files, cols)):
+            lo, hi = int(cut[i, j]), int(cut[i, j + 1])
+            if hi > lo:
+                cs.append(_read_col(f, c["pc"], lo, hi))
+                ws.append(_read_col(f, c["pw"], lo, hi))
+        if not cs:
+            continue
+        c = np.concatenate(cs)
+        w = np.concatenate(ws)
+        o = np.argsort(c, kind="stable")
+        c, w = c[o], w[o]
+        new = np.r_[True, c[1:] != c[:-1]]
+        st = np.flatnonzero(new)
+        uc, uw = c[st], np.add.reduceat(w, st)
+        if pending:
+            cuts.append(int(uc[0]))
+            pending = False
+        csum = np.cumsum(uw)
+        p = 0
+        while p < len(uc):
+            base = int(csum[p - 1]) if p else 0
+            i = int(np.searchsorted(csum, target - acc + base, side="left"))
+            if i >= len(uc):
+                acc += int(csum[-1]) - base
+                break
+            acc = 0
+            if i + 1 < len(uc):
+                cuts.append(int(uc[i + 1]))
+            else:
+                pending = True
+            p = i + 1
+    return np.array(cuts, dtype=U64)
 
 
 def _node_route(job) -> dict:
@@ -724,17 +845,18 @@ def _node_route(job) -> dict:
     n_groups = int(tile_group.max()) + 1 if len(tile_group) else 1
     cols = {}
     order, off = _bucket_sort(grp, n_groups)
-    cols.update({"nd_tile": tile[order], "nd_nkey": nd["nkey"][order], "nd_lat": nd["lat"][order],
+    cols.update({"nd_tile": tile[order].astype(TILE_DT), "nd_nkey": nd["nkey"][order], "nd_lat": nd["lat"][order],
                  "nd_lon": nd["lon"][order], "nd_off": off})
-    # piece ends -> (tile, node key), grouped by row batch
+    # piece ends -> (tile, node key), grouped by row batch: read only by stage 3, so a separate file that is
+    # deleted after it (the node and ban records above stay until the tiles are written)
     e_oe = nd["end_oe"]
     rows = (e_oe >> U64(ROW_SHIFT)).astype(np.int64)
     b_of = np.searchsorted(batch_starts, rows, side="right") - 1
     o2 = np.lexsort((e_oe, b_of))
-    cols["r_oe"] = e_oe[o2]
-    cols["r_tile"] = tile[nd["end_node"][o2]]
-    cols["r_nkey"] = nd["nkey"][nd["end_node"][o2]]
-    cols["r_off"] = np.searchsorted(b_of[o2], np.arange(n_batches + 1), side="left").astype(np.int64)
+    _write(work / "route" / f"h{h:04d}.sp",
+           {"r_oe": e_oe[o2], "r_tile": tile[nd["end_node"][o2]].astype(TILE_DT),
+            "r_nkey": nd["nkey"][nd["end_node"][o2]],
+            "r_off": np.searchsorted(b_of[o2], np.arange(n_batches + 1), side="left").astype(np.int64)})
     # turn bans at this bucket's connectors -> tile group of the connector's node
     parts = []
     for bi in range(n_batches):
@@ -752,10 +874,10 @@ def _node_route(job) -> dict:
     bt = tile[ix]
     bg = tile_group[bt] if len(bt) else np.zeros(0, np.int64)
     o3, off3 = _bucket_sort(bg, n_groups)
-    cols.update({"bn_tile": bt[o3], "bn_nkey": nd["nkey"][ix][o3], "bn_from": b["from_s"][keep][o3],
+    cols.update({"bn_tile": bt[o3].astype(TILE_DT), "bn_nkey": nd["nkey"][ix][o3], "bn_from": b["from_s"][keep][o3],
                  "bn_head": b["head"][keep][o3], "bn_to": b["to_s"][keep][o3], "bn_fin": b["fin"][keep][o3],
                  "bn_off": off3})
-    _write(work / "route" / f"h{h:04d}.sp", cols)
+    _write(work / "group" / f"h{h:04d}.sp", cols)
     return {"peak_mb": _peak_mb(), "h": h, "bans": int(keep.sum())}
 
 
@@ -780,7 +902,8 @@ _LIGHT_O = ["tile", "ekey", "pkey", "segh", "fwd", "ident", "named", "cls", "fla
 
 
 def _edge_route(job) -> dict:
-    bi, H, bnd, tile_group, n_groups, domains, C, o = job
+    bi, H, bnd, tile_group, part_lo, domains, C, o = job
+    n_groups = int(part_lo[-1])
     work = Path(o.work)
     with _Spill(work / "map" / f"b{bi:06d}.sp") as s:
         e = {k: s.get("e_" + k) for k in _E_NAMES + ["bs", "be", "goff", "geom"] if k not in ("bs", "be")}
@@ -796,7 +919,7 @@ def _edge_route(job) -> dict:
             lo, hi = int(off[bi]), int(off[bi + 1])
             if hi > lo:
                 oes.append(s.get("r_oe", lo, hi))
-                tiles.append(s.get("r_tile", lo, hi))
+                tiles.append(s.get("r_tile", lo, hi).astype(np.int64))
                 nkeys.append(s.get("r_nkey", lo, hi))
     if oes:
         r_oe, r_tile, r_nkey = np.concatenate(oes), np.concatenate(tiles), np.concatenate(nkeys)
@@ -814,22 +937,15 @@ def _edge_route(job) -> dict:
     e["src_nkey"], e["dst_nkey"], e["dst_tile"] = r_nkey[src_i], r_nkey[dst_i], dst_tile
     e["tile"] = src_tile
     e["fwd"] = ((e["eord"] & U64(1)) == 0).astype(np.uint8)
-    cols = {}
     # owned records (full), grouped by the owner's tile group, tile-sorted inside
     g_src = tile_group[src_tile] if n else np.zeros(0, np.int64)
     order = np.lexsort((src_tile, g_src)) if n else np.zeros(0, np.int64)
     off = np.searchsorted(g_src[order], np.arange(n_groups + 1), side="left").astype(np.int64)
-    for k in _O_NAMES:
-        cols["o_" + k] = e[k][order]
-    cols["o_goff"], cols["o_geom"] = _ragged_take(e["goff"], e["geom"], order)
-    cols["o_off"] = off
     # light copies for the head's tile when the head is in another tile
     m = np.flatnonzero(dst_tile != src_tile)
     g_dst = tile_group[dst_tile[m]] if len(m) else np.zeros(0, np.int64)
     o2 = m[np.lexsort((dst_tile[m], g_dst))] if len(m) else m
-    for k in _I_NAMES:
-        cols["i_" + k] = (dst_tile if k == "tile" else e[k])[o2]
-    cols["i_off"] = np.searchsorted(np.sort(g_dst), np.arange(n_groups + 1), side="left").astype(np.int64)
+    i_off = np.searchsorted(np.sort(g_dst), np.arange(n_groups + 1), side="left").astype(np.int64)
     # x-edges (non-routable) by the tile of their start point
     xg = []
     for xe in x_edges:
@@ -838,10 +954,27 @@ def _edge_route(job) -> dict:
         xg.append(int(tile_group[t]))
     xg = np.array(xg, dtype=np.int64)
     xo = np.argsort(xg, kind="stable")
-    cols["x_blob"], cols["x_off"] = _pack_strs([json.dumps(x_edges[i]) for i in xo.tolist()])
-    cols["x_goff"] = np.searchsorted(xg[xo], np.arange(n_groups + 1), side="left").astype(np.int64)
-    cols["r_blob"], cols["r_off"] = r_blob, r_off
-    _write(work / "edges" / f"b{bi:06d}.sp", cols)
+    x_goff = np.searchsorted(xg[xo], np.arange(n_groups + 1), side="left").astype(np.int64)
+    # one file per partition (a range of tile groups), so stage 5 deletes each partition once its groups are
+    # written; a partition with no records for this batch gets no file
+    e["tile"], e["dst_tile"] = src_tile.astype(TILE_DT), dst_tile.astype(TILE_DT)
+    for k in range(len(part_lo) - 1):
+        ga, gb = int(part_lo[k]), int(part_lo[k + 1])
+        if off[gb] == off[ga] and i_off[gb] == i_off[ga] and x_goff[gb] == x_goff[ga]:
+            continue
+        ok_ = order[off[ga]:off[gb]]
+        cols = {"o_" + c: e[c][ok_] for c in _O_NAMES}
+        cols["o_goff"], cols["o_geom"] = _ragged_take(e["goff"], e["geom"], ok_)
+        cols["o_off"] = off[ga:gb + 1] - off[ga]
+        ik = o2[i_off[ga]:i_off[gb]]
+        cols.update({"i_" + c: e["dst_tile" if c == "tile" else c][ik] for c in _I_NAMES})
+        cols["i_off"] = i_off[ga:gb + 1] - i_off[ga]
+        cols["x_blob"], cols["x_off"] = _pack_strs([json.dumps(x_edges[i])
+                                                    for i in xo[x_goff[ga]:x_goff[gb]].tolist()])
+        cols["x_goff"] = x_goff[ga:gb + 1] - x_goff[ga]
+        cols["r_blob"], cols["r_off"] = r_blob, r_off
+        _write(work / "edges" / f"p{k:03d}" / f"b{bi:06d}.sp", cols)
+    touched = np.flatnonzero(np.diff(off) + np.diff(i_off) + np.diff(x_goff)).astype(np.int32)
     # urban density contributions (major roads), per urban domain, grouped by cell bucket
     ucols = {"dom": [], "gx": [], "gy": [], "key": [], "len": []}
     major = np.flatnonzero(e["cls"] <= MAJOR_MAX_CLS)
@@ -872,7 +1005,7 @@ def _edge_route(job) -> dict:
     o3, off3 = _bucket_sort(ub, C)
     _write(work / "urb" / f"b{bi:06d}.sp", {**{"u_" + k: v[o3] for k, v in u.items()}, "u_off": off3})
     (work / "map" / f"b{bi:06d}.sp").unlink()       # nothing reads the batch after this: free its disk now
-    return {"peak_mb": _peak_mb(), "bi": bi, "owned": n, "incoming": len(m)}
+    return {"peak_mb": _peak_mb(), "bi": bi, "owned": n, "incoming": len(m), "groups": touched}
 
 
 def _seq_group_sums(starts: np.ndarray, n: int, values: np.ndarray) -> np.ndarray:
@@ -964,27 +1097,34 @@ def _urban_table(work: Path, C: int, domains: list[tuple[int, float]], o: _Opts,
 
 
 # --------------------------------------------------------------------------------------------- stages 4-5: tiles
-def _load_group(g: int, n_batches: int, H: int, work: Path, heavy: bool) -> dict:
+def _load_group(g: int, src: tuple, H: int, work: Path, heavy: bool) -> dict:
+    """All records of tile group `g`. `src` = (partition, its first group, the row batches that have records for
+    `g`): only those batches' spill files are opened, one at a time."""
+    part, g0, batches = src
     nodes, bans, own, inc = [], [], [], []
     rules_all: list[str] = []
     x_all: list[dict] = []
     for h in range(H):
-        with _Spill(work / "route" / f"h{h:04d}.sp") as s:
+        with _Spill(work / "group" / f"h{h:04d}.sp") as s:
             off = s.get("nd_off")
             lo, hi = int(off[g]), int(off[g + 1])
             if hi > lo:
                 nodes.append({k: s.get("nd_" + k, lo, hi) for k in ("tile", "nkey", "lat", "lon")})
+                nodes[-1]["tile"] = nodes[-1]["tile"].astype(np.int64)
             off = s.get("bn_off")
             lo, hi = int(off[g]), int(off[g + 1])
             if hi > lo:
                 bans.append({k: s.get("bn_" + k, lo, hi) for k in ("tile", "nkey", "from", "head", "to", "fin")})
+                bans[-1]["tile"] = bans[-1]["tile"].astype(np.int64)
     o_names = _O_NAMES if heavy else _LIGHT_O
-    for bi in range(n_batches):
-        with _Spill(work / "edges" / f"b{bi:06d}.sp") as s:
+    j = g - g0
+    for bi in batches:
+        with _Spill(work / "edges" / f"p{part:03d}" / f"b{int(bi):06d}.sp") as s:
             off = s.get("o_off")
-            lo, hi = int(off[g]), int(off[g + 1])
+            lo, hi = int(off[j]), int(off[j + 1])
             if hi > lo:
                 p = {k: s.get("o_" + k, lo, hi) for k in o_names}
+                p["tile"], p["dst_tile"] = p["tile"].astype(np.int64), p["dst_tile"].astype(np.int64)
                 if heavy:
                     goff = s.get("o_goff", lo, hi + 1)
                     p["geom"] = s.get("o_geom", int(goff[0]), int(goff[-1]))
@@ -1001,13 +1141,14 @@ def _load_group(g: int, n_batches: int, H: int, work: Path, heavy: bool) -> dict
                         p["vr"] = np.where(vr >= 0, remap[np.maximum(vr, 0)], -1).astype(np.int32)
                 own.append(p)
             off = s.get("i_off")
-            lo, hi = int(off[g]), int(off[g + 1])
+            lo, hi = int(off[j]), int(off[j + 1])
             if hi > lo:
                 inc.append({k: s.get("i_" + k, lo, hi) for k in _I_NAMES})
+                inc[-1]["tile"] = inc[-1]["tile"].astype(np.int64)
             if heavy:
                 xgo = s.get("x_goff")
-                if xgo[g + 1] > xgo[g]:
-                    x_off = s.get("x_off", int(xgo[g]), int(xgo[g + 1]) + 1)
+                if xgo[j + 1] > xgo[j]:
+                    x_off = s.get("x_off", int(xgo[j]), int(xgo[j + 1]) + 1)
                     blob = s.get("x_blob", int(x_off[0]), int(x_off[-1])).tobytes()
                     x_all.extend(json.loads(blob[x_off[i] - x_off[0]:x_off[i + 1] - x_off[0]])
                                  for i in range(len(x_off) - 1))
@@ -1176,8 +1317,8 @@ def _empty_inc() -> dict:
             "length": np.zeros(0), "be": np.zeros(0), "dst_nkey": np.zeros(0, U64)}
 
 
-def _group_records(g, tile_group, n_batches, H, work, heavy):
-    d = _load_group(g, n_batches, H, work, heavy)
+def _group_records(g, tile_group, src, H, work, heavy):
+    d = _load_group(g, src, H, work, heavy)
     tiles = _group_tiles(g, tile_group)
     per = {"nodes": _slice_by_tile(d["nodes"], tiles), "own": _slice_by_tile(d["own"], tiles),
            "inc": _slice_by_tile(d["inc"], tiles), "bans": _slice_by_tile(d["bans"], tiles)}
@@ -1185,9 +1326,9 @@ def _group_records(g, tile_group, n_batches, H, work, heavy):
 
 
 def _tile_index(job) -> dict:
-    g, tile_group, n_batches, H, o = job
+    g, tile_group, src, H, o = job
     work = Path(o.work)
-    d, tiles, per = _group_records(g, tile_group, n_batches, H, work, heavy=False)
+    d, tiles, per = _group_records(g, tile_group, src, H, work, heavy=False)
     keys, offs, gkeys, goffs, n_edges = [], [0], [], [0], []
     for t in tiles:
         c = _tile_core(t, _take(d["nodes"], per["nodes"][t], ("nkey",)) or {"nkey": np.zeros(0, U64)},
@@ -1274,10 +1415,10 @@ def _traffic(geom, goff, am, ctx, urban_ck, urban_sm):
 
 
 def _tile_write(job) -> dict:
-    g, tile_group, n_batches, H, o, ctx = job
+    g, tile_group, src, H, o, ctx = job
     work = Path(o.work)
     out_dir = Path(ctx["out_dir"])
-    d, tiles, per = _group_records(g, tile_group, n_batches, H, work, heavy=True)
+    d, tiles, per = _group_records(g, tile_group, src, H, work, heavy=True)
     index = _Index(work, tile_group)
     with _Spill(work / "urban.sp") as s:
         urban_ck, urban_sm = s.get("ck"), s.get("sm")
@@ -1414,29 +1555,26 @@ def _inputs(src) -> list[Path]:
 
 
 def _dup_check(files: list[Path], name: str, chunk: int, what: str) -> int:
-    """Global uniqueness of a 64-bit key column (sorted per file), in value-range parts."""
-    spills = [_Spill(f) for f in files]
-    try:
-        total = sum(s.size(name) for s in spills)
-        parts = max(1, -(-total // max(chunk, 1)))
-        bounds = [0] + [int((i * (1 << 64)) // parts) for i in range(1, parts)] + [None]
-        for lo_v, hi_v in zip(bounds[:-1], bounds[1:]):
-            got = []
-            for s in spills:
-                a = s._cols[name]
-                lo = int(np.searchsorted(a, U64(lo_v), side="left"))
-                hi = len(a) if hi_v is None else int(np.searchsorted(a, U64(hi_v), side="left"))
-                if hi > lo:
-                    got.append(np.array(a[lo:hi]))
-                del a
-            if got:
-                k = np.sort(np.concatenate(got))
-                if len(k) > 1 and (k[1:] == k[:-1]).any():
-                    raise ValueError(what)
-        return total
-    finally:
-        for s in spills:
-            s.close()
+    """Global uniqueness of a 64-bit key column (sorted per file), in value-range parts. Files are read one at a
+    time (O(1) open descriptors whatever the number of files): one pass finds each file's part boundaries,
+    then each part reads one slice per file."""
+    cols = [_col_info(f, (name,))[name] for f in files]
+    total = sum(c[2] for c in cols)
+    parts = max(1, -(-total // max(chunk, 1)))
+    q = np.array([int((i * (1 << 64)) // parts) for i in range(1, parts)], dtype=U64)
+    cut = np.zeros((len(files), parts + 1), dtype=np.int64)      # cut[i, p]: first row of file i in part p
+    for i, (f, c) in enumerate(zip(files, cols)):
+        if c[2] and len(q):
+            cut[i, 1:-1] = np.searchsorted(_read_col(f, c), q, side="left")
+        cut[i, -1] = c[2]
+    for p in range(parts):
+        got = [_read_col(f, c, int(cut[i, p]), int(cut[i, p + 1])) for i, (f, c) in enumerate(zip(files, cols))
+               if cut[i, p + 1] > cut[i, p]]
+        if got:
+            k = np.sort(np.concatenate(got))
+            if len(k) > 1 and (k[1:] == k[:-1]).any():
+                raise ValueError(what)
+    return total
 
 
 def _sizes(memory_mb: int, workers: int, n_rows: int) -> dict:
@@ -1450,7 +1588,8 @@ def _sizes(memory_mb: int, workers: int, n_rows: int) -> dict:
     C = int(max(workers, -(-n_rows * 200 // per)))
     group_edges = int(max(2_000, per // 2_500))
     chunk = int(max(100_000, per // 64))
-    return {"per_worker": per, "batch_rows": batch_rows, "H": H, "C": C, "group_edges": group_edges, "chunk": chunk}
+    return {"per_worker": per, "batch_rows": batch_rows, "H": H, "C": C, "group_edges": group_edges, "chunk": chunk,
+            "parts": 8}
 
 
 def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = None,
@@ -1493,7 +1632,7 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
     work = Path(work_dir) if work_dir else out_dir.with_name(out_dir.name + ".work")
     if work.exists():
         shutil.rmtree(work)
-    for sub in ("map", "nodes", "route", "edges", "urb", "cells", "index"):
+    for sub in ("map", "nodes", "route", "group", "edges", "urb", "cells", "index"):
         (work / sub).mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "tiles").mkdir(exist_ok=True)
@@ -1539,6 +1678,7 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
         if n_edges == 0:
             raise ValueError("no drivable edges in the input")
         peaks, disk = {"map": map_stats}, {}
+        main_mb = {"map": _main_mb()}
         disk["after_map"] = _dir_bytes(work)
         mapf = [work / "map" / f"b{i:06d}.sp" for i in range(n_batches)]
         _dup_check(mapf, "e_ksorted", sz["chunk"], "edge_key collision or duplicate (segment, piece, direction)")
@@ -1547,6 +1687,7 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
         node_stats = list(pool.map(_node_reduce, [(h, n_batches, o) for h in range(sz["H"])]))
         peaks["nodes"] = node_stats
         nodef = [work / "nodes" / f"h{h:04d}.sp" for h in range(sz["H"])]
+        main_mb["edge_key_check"] = _main_mb()
         n_nodes = _dup_check(nodef, "nk_sorted", sz["chunk"], "node_key collision")
         lat0, _ = _median(nodef, "lat_d0")
         domains = [(0, lat0)] if traffic == "global" else []
@@ -1577,6 +1718,13 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
             tile_group[t] = gcur
             acc += int(tile_w[t])
         n_groups = gcur + 1
+        # edge spills are split into partitions (ranges of tile groups) so stage 5 frees each one early
+        n_parts = max(1, min(int(sz["parts"]), n_groups))
+        part_of = (np.arange(n_groups) * n_parts) // n_groups
+        part_lo = np.searchsorted(part_of, np.arange(n_parts + 1), side="left")
+        for k in range(n_parts):
+            (work / "edges" / f"p{k:03d}").mkdir(exist_ok=True)
+        main_mb["plan"] = _main_mb()
         timings["nodes"] = time.perf_counter() - t0
         log(f"stream: {n_nodes} nodes, {n_t} tiles in {n_groups} groups, proj_lat0 {lat0} "
             f"({timings['nodes']:.1f} s)")
@@ -1588,26 +1736,59 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
         timings["route"] = time.perf_counter() - t0
         # ---- 3 edges + urban
         t0 = time.perf_counter()
-        peaks["edges"] = list(pool.map(_edge_route, [(b, sz["H"], bnd, tile_group, n_groups, domains, sz["C"], o)
+        peaks["edges"] = list(pool.map(_edge_route, [(b, sz["H"], bnd, tile_group, part_lo, domains, sz["C"], o)
                                                      for b in range(n_batches)]))
         disk["after_edges"] = _dir_bytes(work)
         shutil.rmtree(work / "map", ignore_errors=True)
+        shutil.rmtree(work / "route", ignore_errors=True)
+        # per tile group, the row batches that have records for it (only those spill files are opened)
+        touched = [(r["bi"], r.pop("groups")) for r in peaks["edges"]]
+        pb = np.concatenate([np.full(len(gs), b, np.int64) for b, gs in touched] + [np.zeros(0, np.int64)])
+        pg = np.concatenate([gs.astype(np.int64) for _, gs in touched] + [np.zeros(0, np.int64)])
+        del touched
+        ob = np.lexsort((pb, pg))
+        pb, pg = pb[ob], pg[ob]
+        g_at = np.searchsorted(pg, np.arange(n_groups + 1), side="left")
+
+        def src(g):
+            k = int(part_of[g])
+            return k, int(part_lo[k]), pb[g_at[g]:g_at[g + 1]]
         peaks["urban"] = list(pool.map(_urban_reduce, [(c, n_batches, o) for c in range(sz["C"])]))
         urban = _urban_table(work, sz["C"], domains, o, log)
         shutil.rmtree(work / "urb", ignore_errors=True)
         timings["edges"] = time.perf_counter() - t0
+        main_mb["edges"] = _main_mb()
         # ---- 4 index, 5 tiles
         t0 = time.perf_counter()
-        peaks["index"] = list(pool.map(_tile_index, [(g, tile_group, n_batches, sz["H"], o) for g in range(n_groups)]))
+        peaks["index"] = list(pool.map(_tile_index, [(g, tile_group, src(g), sz["H"], o) for g in range(n_groups)]))
         timings["index"] = time.perf_counter() - t0
         t0 = time.perf_counter()
         data_version = data_version or f"opennav-tiles+s{SCHEMA_VERSION}"
         ctx = {"out_dir": str(out_dir), "data_version": data_version, "bnd": [int(b) for b in bnd],
                "traffic": traffic, "n_domains": o.n_domains, "urban": urban, "urban_radius_m": o.urban_radius_m,
                "urban_gamma": o.urban_gamma, "tile_lat0": national}
-        res = list(pool.map(_tile_write, [(g, tile_group, n_batches, sz["H"], o, ctx) for g in range(n_groups)]))
+        # in group order, a few jobs ahead of the workers; once the last group of a partition is written,
+        # nothing reads that partition again: delete it (peak disk is then about max(spills, package), not the sum)
+        res, futs = [], deque()
+        disk["peak_in_tiles"] = 0
+
+        def collect():
+            r = futs.popleft().result()
+            res.append(r)
+            g = r["g"]
+            k = int(part_of[g])
+            if g == int(part_lo[k + 1]) - 1:
+                disk["peak_in_tiles"] = max(disk["peak_in_tiles"], _dir_bytes(work) + _dir_bytes(out_dir / "tiles"))
+                shutil.rmtree(work / "edges" / f"p{k:03d}", ignore_errors=True)
+        for g in range(n_groups):
+            futs.append(pool.submit(_tile_write, (g, tile_group, src(g), sz["H"], o, ctx)))
+            while len(futs) >= 2 * workers + 2:
+                collect()
+        while futs:
+            collect()
         peaks["tiles"] = res
         disk["work_at_end"] = _dir_bytes(work)
+        main_mb["tiles"] = _main_mb()
         timings["tiles"] = time.perf_counter() - t0
     finally:
         pool.shutdown()
@@ -1653,5 +1834,6 @@ def build_tiles_streaming(segments_parquet, out_dir, *, params: Params | None = 
     result["build_stats"] = {"timings_s": {k: round(v, 2) for k, v in timings.items()}, "sizes": sz,
                              "workers": workers, "batches": n_batches, "groups": n_groups,
                              "worker_peak_mb_after_stage": worker_peak, "main_peak_mb": _peak_mb(),
+                             "main_mb_after_stage": main_mb,
                              "work_dir_bytes": disk, "package_bytes": sum(m["bytes"] for m in tiles_meta)}
     return result

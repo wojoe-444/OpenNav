@@ -139,6 +139,25 @@ the last run also sampled disk). Disk: spills plus package peaked at 476.5 MB (s
 is 229.7 MB). Single-process stage times: map 131.0 s, nodes and plan 13.8, route 2.0, edges and urban 16.2,
 index 6.1, tiles 15.3 (185.8 s). The per-row parse is 70 % of the CPU time.
 
+**Spills, open files and map speed (review WP4.1, measured on Atlanta).** The main process holds at most one
+spill open at a time, whatever the number of row batches (the duplicate-key check, median and plan read column
+ranges file by file); before, the duplicate-key check opened every batch spill at once, which fails under
+Linux's default `ulimit -n` of 1024 once a build has ~500 batches (the Lower 48 has thousands; reproduced on CI
+by `test_many_batches_build_under_a_low_descriptor_limit`). Edge spills are partitioned by tile group
+(`edges/pNNN/`) and each partition is deleted as soon as its last group's tiles are written; the map and route
+spills are deleted after stage 3. The map stage computes haversine once per batch instead of once per line, and
+converts only the non-null rows of nested columns to Python objects: same arithmetic, so every tile is
+byte-identical. Same host, back to back, `--workers 2 --memory-mb 800`, before (`c92a0f2`) -> after:
+
+| Mode | Wall | CPU (process tree) | Map stage | Peak disk (spills + package) | Manifest |
+|---|---|---|---|---|---|
+| default (canonical) | 209.5 -> 126.0 s | 171.8 -> 103.0 s | 154.8 -> 81.8 s | 480.6 -> 305.3 MB | `118e9086...`, identical |
+| `--order file` | 183.2 -> 107.2 s | 163.1 -> 102.6 s | 131.6 -> 68.9 s | 480.6 -> 333.2 MB | `a5cd14e6...`, identical |
+| `--national` | 179.2 -> 110.8 s | 179.2 -> 106.7 s | 134.2 -> 69.2 s | 480.6 -> 307.6 MB | `509218d2...`, identical |
+
+The process-tree RSS peak did not change beyond run-to-run noise (574-707 MB before, 674-727 MB after); on
+Atlanta it is set by the map workers, not by the main process.
+
 Row order, measured by building Atlanta from the same rows shuffled (seed 7):
 
 * `--order file`, which is also the old builder: **0 of 64 tiles identical**. 86,585 node coordinates move, by
@@ -167,7 +186,7 @@ results.
 | Quantity | Atlanta (measured) | 10^8 edges (estimate) |
 |---|---|---|
 | CPU time, one process | 185.8 s | ~18,400 s (~5.1 CPU-hours on this laptop's cores) |
-| Wall time, 16 workers | - | ~20-35 min, plus minutes of file-open overhead (each tile group opens every batch spill) |
+| Wall time, 16 workers | - | ~20-35 min (estimate made before the map speed-up above) |
 | Tiles at `--tile-edges 15000` | 64 at 16,000 | ~6,700 |
 | Package | 229.7 MB (227 B/edge) | ~23 GB |
 | Peak disk (spills + package) | 476.5 MB | ~47 GB; reserve 60 GB |
