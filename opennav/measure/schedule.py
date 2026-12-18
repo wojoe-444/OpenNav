@@ -8,12 +8,18 @@ Two-level OD locality ("od"):
 
 1. Order. Origins are grouped into *supercells* of `super_tiles` consecutive package tiles (tiles are contiguous
    Morton ranges, so a supercell is a compact region of roughly constant edge count); without a package, a
-   Morton cell of the origin point. Inside a supercell, trips are ordered by the destination's Morton code, so
+   Morton cell of the origin point. The default, `DEFAULT_SUPER_TILES` (256; `OPENNAV_SUPER_TILES` overrides
+   it), is a fixed tile count, not a share of the package: a supercell should be wider than a regional trip, so
+   that trips into one destination tile from all around it run together, and tiles have about the same edge
+   count everywhere. Measured on the multi-state package (docs/multistate-results.md section 14), 256 read
+   fewer bytes than 32 at every page budget tried; on a package of at most 256 tiles it is one supercell. Inside a supercell, trips are ordered by the destination's Morton code, so
    consecutive trips share destination pages and the long-distance cores between the two regions, then by origin
    tile and input index. The destination sweep alternates direction from one supercell to the next
    (boustrophedon), so a supercell's last destinations are the next one's first.
 2. Macro-blocks. The ordered list is cut into `blocks` contiguous runs of about equal *estimated cost*
-   (`trip_weight`: 1 + great-circle km / 200, since a long trip pages in far more than a short one). Worker w
+   (`trip_weight`: 1 + great-circle km / 200, since a long trip pages in far more than a short one; measured
+   per-trip CPU on the multi-state package fits 1 + km / 230, and pieces are cut so finely that the weight's
+   accuracy does not show in the load balance). Worker w
    initially owns a contiguous range of blocks. Pieces are cut from the front of the worker's current block,
    capped at `chunk` trips and at a weight of `chunk` average trips, and guided: at most half of the weight the
    worker still owns, so its run ends in small pieces. A worker that runs out takes the last unstarted block of
@@ -24,10 +30,27 @@ from __future__ import annotations
 
 import bisect
 import math
+import os
 from collections import deque
 
 SCHEDULES = ("od", "origin", "input")
 EARTH_R_KM = 6371.0088
+#: Package tiles per origin supercell in `od_order` (module docstring); `OPENNAV_SUPER_TILES` overrides it.
+DEFAULT_SUPER_TILES = 256
+
+
+def default_super_tiles() -> int:
+    """`OPENNAV_SUPER_TILES` if set (a positive integer), else `DEFAULT_SUPER_TILES`."""
+    value = os.environ.get("OPENNAV_SUPER_TILES", "").strip()
+    if not value:
+        return DEFAULT_SUPER_TILES
+    try:
+        n = int(value)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise ValueError(f"OPENNAV_SUPER_TILES must be a positive integer, not {value!r}")
+    return n
 
 
 # ---------------------------------------------------------------------------- keys
@@ -67,16 +90,17 @@ def trip_weight(o, d) -> float:
     return 1.0 + great_circle_km(o, d) / 200.0
 
 
-def od_order(points, boundaries=None, super_tiles: int = 32, cell_bits: int = 8) -> list[int]:
+def od_order(points, boundaries=None, super_tiles: int | None = None, cell_bits: int = 8) -> list[int]:
     """Positions 0..n-1 in two-level OD order. `points[i]` is `(origin, destination)` as (lat, lon) pairs, or
     `(None, None)` for a row that cannot be routed (those go last, in input order). `boundaries`: the package's
     tile start codes (sorted Morton codes), or None to group origins by a Morton cell of `cell_bits` bits per
-    axis (8: a 256 x 256 grid, cells of 1.4 x 0.7 degrees)."""
+    axis (8: a 256 x 256 grid, cells of 1.4 x 0.7 degrees). `super_tiles`: package tiles per supercell (None:
+    `default_super_tiles()`)."""
     # one packed int per trip (cell, destination code, origin tile, index; 64 bits each, compared in that
     # order): ~60 B a trip while sorting, instead of a 4-tuple of ints (~200 B)
     keys, bad = [], []
     shift = 64 - 2 * int(cell_bits)
-    per = max(1, int(super_tiles))
+    per = max(1, int(super_tiles if super_tiles is not None else default_super_tiles()))
     m64 = (1 << 64) - 1
     for i in range(len(points)):
         o, d = points[i]

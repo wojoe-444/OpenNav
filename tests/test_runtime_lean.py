@@ -227,6 +227,19 @@ def test_od_order_groups_origins_then_sweeps_destinations():
     assert od_order(pts) == od_order(pts)                   # deterministic without a package too
 
 
+def test_od_order_default_supercell_and_override(monkeypatch):
+    from opennav.measure import schedule
+    pts = _points(400)
+    bounds = sorted(schedule.morton_code(33.0 + k * 0.01, -84.0) for k in range(600))
+    assert schedule.default_super_tiles() == schedule.DEFAULT_SUPER_TILES == 256
+    assert schedule.od_order(pts, bounds) == schedule.od_order(pts, bounds, super_tiles=256)
+    monkeypatch.setenv("OPENNAV_SUPER_TILES", "32")
+    assert schedule.od_order(pts, bounds) == schedule.od_order(pts, bounds, super_tiles=32)
+    monkeypatch.setenv("OPENNAV_SUPER_TILES", "0")
+    with pytest.raises(ValueError):
+        schedule.od_order(pts, bounds)
+
+
 @pytest.mark.parametrize("workers", [1, 2, 3])
 def test_block_scheduler_hands_out_every_trip_once(workers):
     from opennav.measure.schedule import BlockScheduler, od_order, trip_weight

@@ -37,7 +37,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .ledger import AllocatorTrim, Ledger, activate, arrays_nbytes, merge_reports, process_memory
-from .schedule import SCHEDULES, BlockScheduler, morton_code, od_order, trip_weight  # noqa: F401  (morton_code re-exported)
+from .schedule import SCHEDULES, BlockScheduler, default_super_tiles, morton_code, od_order, trip_weight  # noqa: F401  (morton_code re-exported)
 
 ENGINES = ("monolith", "tiles", "native-tiles")
 WORKER_MODES = ("processes", "threads")
@@ -642,9 +642,10 @@ class _Points:
 
 
 def make_schedule(trips: TripTable, mode: str, workers: int, chunk: int, package: str | None = None,
-                  super_tiles: int = 32, blocks: int | None = None):
+                  super_tiles: int | None = None, blocks: int | None = None):
     """(scheduler, info). Every scheduler's `next(w)` returns a list of trip indices or None."""
     if mode == "od":
+        super_tiles = int(super_tiles or default_super_tiles())
         bounds = package_boundaries(package)
         points = _Points(trips)
         weights = array("d", (trip_weight(*points[i]) for i in range(len(trips))))
@@ -692,7 +693,7 @@ def run(spec: dict) -> dict:
         sched_mode = spec.get("schedule") or "od"
         t_plan = time.perf_counter()
         sched, sched_info = make_schedule(trips, sched_mode, workers, chunk, spec.get("package"),
-                                          int(spec.get("super_tiles") or 32), spec.get("blocks"))
+                                          spec.get("super_tiles"), spec.get("blocks"))
         sched_info["plan_s"] = round(time.perf_counter() - t_plan, 3)
         route_mark = route_start_mark(spec)
         t_route = time.perf_counter()
@@ -748,7 +749,7 @@ def run(spec: dict) -> dict:
         chunk = max(1, int(spec.get("chunk", 500)))
         sched_mode = spec.get("schedule") or "od"
         sched, sched_info = make_schedule(trips, sched_mode, workers, chunk, spec.get("package"),
-                                          int(spec.get("super_tiles") or 32), spec.get("blocks"))
+                                          spec.get("super_tiles"), spec.get("blocks"))
         sched_info["plan_s"] = round(time.perf_counter() - t_plan, 3)
         ready, live = 0, []
         waiting = set(range(workers))
