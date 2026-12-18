@@ -1400,3 +1400,17 @@ replay, so that is the variant implemented. Measured (page MB/trip; Atlanta: MB 
   50246824884 the second); they read within 1 % of each other there.
 - For the national run, `segmented` is worth an A/B on a 2,000-trip sample in thread mode, where it was within
   +1.5 % or better in every measurement here. `lru` is not: it read more at the tight multi-state budget.
+
+### Atlanta again, on the current code (v2 sidecars in CI, WP-A, WP-B and WP-D merged)
+
+CI run 50254629097 (branch `perf/wp-e-ab`: this PR rebased on `28e06c4` plus the temporary A/B step). Page-cache
+MB per run; outputs identical within each trip set (`575e8e8d...` for G6, `066dc389...` for 2,000 trips).
+
+| Run | 32 tiles, pages-first | 256 tiles, pages-first | 256 tiles, segmented | 256 tiles, lru |
+|---|---:|---:|---:|---:|
+| G6, threads | 121.1 / 121.1 | 109.9 (3 runs) (−9.2 %) | 106.6 / 105.2 (−3.6 %) | 105.4 (−4.1 %) |
+| G6, processes | 156.8 / 156.9 | 149.6-149.8 (−4.5 %) | 152.3 / 152.5 (**+1.8 %**) | 155.9 (+4.1 %) |
+| 2,000 trips, threads | 1,571.7 / 1,567.3 | 1,511.9 / 1,524.2 (−3.3 %) | 1,360.1 / 1,350.2 (−10.7 %) | – |
+
+With v2 sidecars and the tighter bounds, `segmented` reads less than pages-first in thread mode on Atlanta too,
+but still more in process mode (+1.8 %), so it stays opt-in. The 256-tile default holds on the current code.
