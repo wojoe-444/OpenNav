@@ -44,9 +44,14 @@ BY_FILE: dict = {}
 
 
 def file_kind(path) -> str:
-    """`pages.bin`, `snap.bin`, ... for sidecar files; `tile` for package tiles (`*.otile`); else the name."""
+    """`pages.bin`, `snap.bin`, ... for sidecar files; `tile` for package tiles (`*.otile`); `snap_order` for the
+    per-tile snap-order files (`snap_order/NNNNN.u32`); another per-tile file `NNNNN.ext` as `*.ext`."""
     path = Path(path)
-    return "tile" if path.suffix == ".otile" else path.name
+    if path.suffix == ".otile":
+        return "tile"
+    if path.suffix == ".u32":
+        return "snap_order"
+    return f"*{path.suffix}" if path.stem.isdigit() else path.name
 
 
 def by_file_since(before: dict) -> dict:

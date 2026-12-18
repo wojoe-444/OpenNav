@@ -737,3 +737,30 @@ Same package and v2 sidecar as section 11 (`ms2-pkg`, `ms2-pages-v2`, read-only)
     forced check per worker.
 - **Disk.** `components.bin` is about 333 KB here and about 2 MB nationally. It takes 28 s to prepare here and
   about 3 min nationally.
+
+### Linux CI: Atlanta G6 (`measure-atlanta` label on #127)
+
+The G6 runs were 2 workers, 32 MB cache, 350 MB cap, `--require-bounds`, and the v1 sidecar that CI prepares
+(with `components.bin`).
+
+| | #122 (run 50204447327) | #127 (run 50212859268) |
+|---|---|---|
+| `memory.peak`, 3 runs | 136.7 / 133.7 / 134.2 MB | **132.2 / 130.4 / 130.7 MB** |
+| logical routing bytes, run total (`file_io_routing`) | 418.7 MB | **253.6 MB** (`pages.bin` 193.5, `transit.bin` 53.9, snap order 6.0) |
+| ledger peak lines: `overlay` / `path_check` / `pages` / `snap_index` | 7.9 / 18.0 / 33.8 / 7.3 MB | 3.3 / 0 / 43.4 / 13.4 MB |
+| physical reads per trip (`io.stat`) | 4.30 MB | 5.35 MB |
+| CPU-ms per trip | 16.2 | 8.3 |
+| runner CPU, uncached disk rate | Xeon Platinum 8573C, 255 MB/s | Xeon 6975P-C, 1,730 MB/s |
+
+- **Peak.** G6 passes in both. The peak is 3.8 MB lower in the new run.
+- **Ledger lines.**
+  - The `path_check` line is gone: no route is checked in 100 trips at `sample:1000`.
+  - `overlay` is the single f32 bound-graph copy.
+  - `pages` and `snap_index` grew. The likely cause is that, with no path check, the page and snap LRUs keep more
+    of their budget filled at the peak sample. This is not verified.
+- **Different runners.** The two runs ran on different runner hardware, so **CPU and physical reads are not
+  comparable**:
+  - CPU halved with the faster CPU.
+  - Physical reads include block-layer readahead, which depends on the device. The logical reads, which the code
+    controls, fell by 39 %.
+  - A same-runner A/B was not available. The job does not run the previous commit.
