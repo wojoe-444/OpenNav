@@ -685,10 +685,11 @@ All gates are measured, reported with the commit, host, kernel, disk class, and 
 9. Batch CLI, package verify/diff tools, then #52's national run.
    *Status:* the Lower 48 package (177.7 M directed edges, 11,848 tiles, 42.9 GB) builds in 54 min, and #52's
    100,000-trip run is measured in [national-results.md](national-results.md). On this machine's WSL2 VM with the
-   cgroup v2 meter (`de32cda`, tighter bounds and v3 cores), all 100,000 trips ran within every G9 limit: 98,901
-   routed, 1,841 s cold and 1,720 s warm, `memory.peak` 779.6 / 730.8 MB. That run deviates from wsl-host.md in
-   four stated ways, so the G9 ruling is the owner's. G8 passes there (*estimate*, VM device counter). The Windows
-   Job Object runs are proxies only.
+   cgroup v2 meter (`de32cda`, tighter bounds and v3 cores), the run follows the exact wsl-host.md recipe:
+   delegated cgroup with `io`, cpuset pin, `read_ahead_kb=128`, and `drop_caches` before the cold run. **G9
+   passes** cold and warm: 98,901 routed, 0 state-limit errors, 1,654 s cold and 1,622 s warm, `memory.peak`
+   724.4 / 678.9 MB, 0 OOM kills. **G8 passes**, measured from `io.stat` at 0.24 of the budget. The host was
+   shared during the run, and that is stated there. The Windows Job Object runs are proxies only.
 
 ---
 
