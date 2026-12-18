@@ -764,3 +764,133 @@ The G6 runs were 2 workers, 32 MB cache, 350 MB cap, `--require-bounds`, and the
   - Physical reads include block-layer readahead, which depends on the device. The logical reads, which the code
     controls, fell by 39 %.
   - A same-runner A/B was not available. The job does not run the previous commit.
+
+## 13. Worker threads and one shared page cache (WP2.2)
+
+`--worker-mode threads` (`opennav tiles measure`, `opennav.measure`, `opennav.tiles.batch`) loads the engine
+once. Each worker thread routes with its own `thread_router()`, and by default all threads share one page cache of
+`workers x --cache-bytes` (`thread_router(shared_cache=True)`; design in [native/tiles.md](../native/tiles.md),
+"Threads"). Every run below gave the same output SHA-256 in both modes.
+
+**Sidecar for the Windows runs.** `ms2-pages-v2` (read-only) has v1 snap blocks: snapping in Python, under the
+GIL. The national run will use native snapping (snap v2, #124), so these runs use a scratch copy,
+`wp22/pages-v2s`. It hard-links `ms2-pages-v2`'s files and adds a v2 `snap.bin` (`python -m benchmarks.snap_v2
+sidecar ...`, 34 s, 1.94 GB against 7.10 GB for v1) and `components.bin` (`python -m benchmarks.multistate
+components ...`). The index is rewritten, and nothing in `ms2-pages-v2` changes.
+
+### Windows: Job Object, 2 CPUs, 1 GB, 2,400 G7a trips (three interleaved runs each)
+
+Command: `opennav tiles measure --meter job --cpus 2 --memory-max 1000000000 --engine native-tiles --package
+ms2-pkg --pages wp22/pages-v2s --trips g7a-trips.csv --workers 2 --chunk 100 --require-bounds --cache-bytes B
+--worker-mode M`. The host is shared, so wall times vary by about ±5 % from run to run. All 9 outputs are identical.
+
+| | route wall (3 runs) | CPU ms/trip (all trips) | page bytes read/trip | peak job commit |
+|---|---|---:|---:|---:|
+| processes, 150 MB each | 38.5 / 36.9 / 36.8 s | 29.3-30.0 | 1.231 MB | 532-544 MB |
+| **threads, one 300 MB cache** | 37.5 / 39.3 / 38.2 s | 27.0-28.8 | **1.066 MB** (−13 %) | **465-467 MB** (−70 MB) |
+| threads, one 150 MB cache | 43.8 / 41.9 / 40.8 s | 29.0-30.3 | 1.303 MB (+6 %) | **287 MB** (−252 MB) |
+
+- **Wall time.** Mean 37.4 s for processes against 38.3 s for threads (+2.5 %, within the host's noise).
+  Ledger steady difference: −0.10 to −0.11 for processes, −0.08 to −0.09 for threads (Windows commit, no glibc).
+- **Bytes and memory.** Threads read 13 % fewer page bytes than processes at the same total budget, because the
+  two threads share their cache. Memory is 70 MB lower: one interpreter and one bound graph instead of two.
+- **Smaller budget.** Halving the shared budget saves another 180 MB of peak. It costs about 6 % more bytes and
+  about 13 % more wall time.
+- Per-trip CPU in thread mode is thread CPU (`time.thread_time`). Time a thread spends waiting for the GIL is
+  not in it, which is why the wall times stay level while thread CPU per trip is lower.
+
+### Linux CI: Atlanta, qualifying cgroup (`measure-atlanta` on #131)
+
+Run 50229941594 (the final configuration; Linux thread mode runs with `MALLOC_MMAP_THRESHOLD_=131072`, see below).
+G6 is 64 tiles, 100 trips, 2 workers, 32 MB cache per worker, a 350 MB cap and `--require-bounds`.
+
+| | route wall | CPU ms/trip | logical routing bytes | physical bytes/trip | `memory.peak` | ledger steady |
+|---|---|---:|---:|---:|---:|---:|
+| G6 processes (3 runs) | 0.89-0.90 s | 14.2 | 256.2 MB | 2.70 MB | 129.0-133.2 MB | −0.08 to −0.09 |
+| **G6 threads, mmap pinned (3 runs)** | 0.90-0.91 s | 14.5 | **191-195 MB** | **2.04-2.08 MB** | **99.1-100.1 MB** | −0.06 to −0.07 |
+| G6 threads, glibc default | 0.83 s | 13.1 | 193.7 MB | 2.07 MB | 113.5 MB | −0.22 (fails) |
+| G6 threads, `MALLOC_ARENA_MAX=1` | 0.83 s | 13.1 | 193.7 MB | 2.07 MB | 107.3 MB | −0.16 (fails) |
+| G6 threads, own 32 MB cache each | 0.91 s | 14.1 | 251.1 MB | 2.65 MB | 107.5 MB | −0.16 (fails) |
+| 2,000 trips, processes (2 runs) | 13.21 / 13.23 s | 11.4 | 2,871 MB | 1.51 MB | 176 MB | −0.13 |
+| 2,000 trips, threads, glibc default | 12.81 / 12.73 s | 10.7 | 2,105-2,135 MB | 1.12-1.14 MB | 175-181 MB | −0.36 (fails) |
+| **2,000 trips, threads, mmap pinned** | 13.67 / 13.75 s | 11.7 | 2,116-2,127 MB | **1.13 MB** | **136-138 MB** | −0.08 to −0.09 |
+
+- **Bytes.** The shared cache cuts logical and physical reads by 24-26 %. With a cache per thread there is no
+  such cut (−2 %), so the gain is the shared LRU's.
+- **Memory.** Thread-mode G6 peaks 30 MB lower (−23 %); at 2,000 trips, 39 MB lower (−22 %).
+- **Wall time.** With the mmap threshold pinned, G6 wall is the same and 2,000 trips take 3.7 % longer. Without
+  it, threads are 3-8 % faster than processes, but they hold more memory and fail the ledger rule.
+- **Why the mmap threshold.** glibc gives each thread a malloc arena. The arenas keep freed large blocks (page
+  reads, numpy buffers) as anon memory, which no ledger line sees: thread-mode G6 then fails the ledger rule
+  (steady −0.22, against −0.08 for processes), and its peak is 14 MB higher. `MALLOC_MMAP_THRESHOLD_=131072`
+  returns blocks of 128 KiB and more to the OS. Then the rule passes and the peak falls, but CPU per trip rises
+  9-10 % (G6 13.1 → 14.5 ms, 2,000 trips 10.7 → 11.7 ms): more `mmap`/`munmap` calls and page faults.
+  `MALLOC_ARENA_MAX=1` helps only part of the way.
+- An earlier run (50228464118, glibc default in thread mode, on a faster runner) showed the same pattern.
+  - G6: 0.59-0.61 s against 0.64-0.65 s, and 113-115 MB against 130-133 MB.
+  - 2,000 trips: 8.53 / 8.62 s against 8.95 / 9.09 s.
+  - Its 2,000-trip *process* runs failed the ledger rule too (−0.18), so unaccounted anon grows with trips in
+    either mode.
+
+### Eviction order (review WP1.4: "hot origin pages are evicted before cold transit entries")
+
+The review describes `trim` correctly: every unpinned decoded page went before any transit entry. A single LRU
+across both kinds (`OPENNAV_PAGE_EVICTION=lru`) is implemented. It is **not the default**, because it is not
+better everywhere:
+
+| Setting | pages-first (default) | lru |
+|---|---:|---:|
+| multi-state, 2 processes, OD schedule (page bytes read/trip) | 1.23 MB | **1.13 MB** |
+| multi-state, 2 threads, one 300 MB cache, OD | 1.07 MB | **0.86 MB** |
+| multi-state, 1 thread, input order, 1,200 trips (total) | **1.91 GB** | 2.21 GB |
+| Atlanta G6, processes (logical routing bytes) | **256.2 MB** | 301.8 MB |
+| Atlanta G6, threads | **191-195 MB** | 212.9 MB |
+
+The review's expected gain ("+15-25 % higher hit rate") holds on the multi-state package under the OD schedule.
+It does not hold on Atlanta or in input order. Routes are identical under either order (tested). A national A/B
+on a trip sample is the way to choose (hand-off).
+
+### What still holds the GIL
+
+`python -m benchmarks.multistate gil ms2-pkg wp22/pages-v2s g7a-trips.csv OUT --limit 1200 --warm 200` times one
+thread (1,000 trips after 200 warm-up trips) with every native entry point, file read and SHA-256 wrapped:
+
+| Wall per trip | Native calls (GIL released) | File reads | SHA-256 | **Rest (holds the GIL)** |
+|---:|---:|---:|---:|---:|
+| 31.6 ms | 16.5 ms | 2.1 ms | 1.8 ms | **11.1 ms (35 %)** |
+
+- **An upper bound.** Some numpy calls also release the GIL, so 35 % overstates the share. Amdahl's law with
+  35 % predicts 1.48x for 2 threads. Measured unconstrained on this 8-core host (`threads --threads 1 2 4
+  --shared-cache`, 1,200 trips, two runs each): **1.80x / 1.71x at 2 threads, 2.43x at 4**. Outcomes were
+  identical to the 1-thread run.
+- **Where the held time goes.** cProfile shows no single hot spot: the unpack glue (`_unpack_compact`,
+  `_unpack_v2`, `EdgeRef` lists), detail and unpack block fetches, JSON chunk headers (`tile_layout`), cache
+  bookkeeping, and small numpy calls.
+- **Nothing was moved native.** At 2 vCPUs, threads already match processes on wall time, and the GIL is not
+  what limits G9. The next step is WP1.4's native chunk I/O and one-call unpack (binary headers, Rust cache);
+  it is still open.
+
+### Recommendation for the national run (#52, G9: 100,000 trips, ≤ 3,600 s, 2 vCPUs, ≤ 1 GB)
+
+Use **threads with one shared cache**:
+
+```sh
+MALLOC_MMAP_THRESHOLD_=131072 python -m opennav tiles measure --meter cgroup --engine native-tiles \
+  --package us-pkg --pages us-pages-v2 --trips us-trips.csv --workers 2 --worker-mode threads \
+  --thread-cache shared --chunk 500 --cache-bytes 150000000 --memory-max 1000000000 --require-bounds \
+  --disk-read-mb-s <measured rate> --report us-g9.json
+```
+
+The sidecar should have v2 snap blocks and `components.bin`.
+
+- **Time.** Measured within −8 % to +4 % of processes (Windows +2.5 %; Linux 0 to +3.7 % with the mmap pin, −3 to
+  −8 % without).
+  On the national projection of 2,200-3,300 s (*estimate*), the worst case is about 3,430 s.
+- **Memory.** The national bound graph and landmarks are about 150 MB per copy (*estimate*, section 12). Process
+  mode holds two copies, thread mode one, and one interpreter instead of three. On the multi-state package, where
+  a copy is 24 MB, threads saved 70 MB (measured). Nationally the saving should be about 70 + 126 ≈ 200 MB
+  (*estimate*).
+- **Reads.** 13-25 % fewer bytes per trip (measured), which is margin for G8.
+- **If G9's time is the binding constraint and memory is not:** run threads without the mmap pin (3-8 % faster
+  than processes, 7-10 % faster than with the pin). The ledger rule then fails: the arenas' retained blocks are
+  real RSS that no ledger line owns.

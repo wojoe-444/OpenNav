@@ -75,6 +75,24 @@ coordinator and listed in `workload.fatal` ("exited with code N without reportin
 waited on the result queue forever (seen on the Lower-48 package at a 1 GB limit). `--max-states N` sets the
 router's per-query search state limit (default 5,000,000); a query over it is a counted `SearchLimitError`.
 
+**Worker threads (`--worker-mode threads`, WP2.2; native-tiles only).** One process loads the store, the prepared
+pages and the bound graph once, and each of the `--workers` threads routes with its own `thread_router()` (native
+calls release the GIL). By default (`--thread-cache shared`) the threads share one page cache whose budget is
+`--workers x --cache-bytes`: the same total as N processes, and the bound graph is charged once instead of N
+times. `--thread-cache own` gives each thread its own cache of `--cache-bytes`. Results are written by trip index,
+so the output is bitwise identical to process mode (tested; CI checks the SHA-256). In the report:
+`workload.worker_mode`, `workload.threads` (cache budget, eviction order, `duplicate_reads`), one ledger (one
+process), per-trip CPU from `time.thread_time()`, and `file_io_routing` reported once under worker 0 (the counters
+are per process). A thread that fails outside a trip (a `MemoryError`) is listed in `workload.fatal`; its
+unfinished trips are `not routed` rows and the other threads take the rest of the schedule. A native abort ends the
+whole process: the run then has no workload result, as for any crashed workload.
+
+On Linux, run thread mode with `MALLOC_MMAP_THRESHOLD_=131072`. glibc gives each thread its own malloc arena,
+which keeps freed large blocks (page reads) as anon memory that no ledger line can see. Without it, G6 in thread
+mode peaks about 14 MB higher and fails the ledger rule (steady −0.21 to −0.22). With it, G6 passes the rule, at
+9-10 % more CPU per trip. Measurements:
+[multistate-results.md](multistate-results.md) section 13.
+
 **Denominators.** See the all-trips check below. `cpu_ms_all_trips` and `latency_ms_all_trips` cover every trip
 with a result row, and `latency_ms` and `cpu_ms_per_route` cover routed trips. Each figure gives `trips` (its
 denominator), mean, p50/p95/p99, max and `total_s`.
@@ -445,7 +463,12 @@ the libraries).
   `pgmajfault` does not count `pread`. The read volume per trip at national scale is G8's question; the Atlanta
   check (`io_within_disk_budget`) uses Atlanta's bytes per trip, which is not the national mix.
 * Worker processes are spawned (Windows) or forked from a numpy-free coordinator (Linux default), so the
-  interpreter is not shared between workers (runtime line about 54 MB anon per worker on Linux, 93 MB commit on Windows).
+  interpreter is not shared between workers (runtime line about 54 MB anon per worker on Linux, 93 MB commit on
+  Windows). `--worker-mode threads` shares it (and the bound graph and page cache) instead.
+* Unaccounted anon grows with trips. On 2,000 Atlanta trips the steady difference was −0.18 and −0.13 with
+  processes (two CI runs on different runners; −0.18 fails the 15 % rule), −0.36 with threads on glibc's default allocator and
+  −0.08 to −0.09 with threads and `MALLOC_MMAP_THRESHOLD_=131072`. A 100,000-trip run may fail the rule in either
+  mode; not measured.
 * Disk speed is measured by the separate `diskread` benchmark, not by the measured run. The physical read rate of
   a run is in `physical_io`, but only when the `io` controller is delegated. A first cold-read check of the WSL2
   host (contended, so not a sustained rate) is in [wsl-host.md](wsl-host.md).
