@@ -52,7 +52,7 @@ path_check=)`, else the environment variable `OPENNAV_PATH_CHECK`, else `sample:
 | Mode | Checks | On a violation |
 |---|---|---|
 | `all` (debug; the test suite sets it in `tests/conftest.py`) | every route | raises `PathViolationError` (a `TileIntegrityError`) |
-| `sample:N` (production default N = 1000) | every Nth route, counted from the first | raises `PathViolationError` |
+| `sample:N` (production default N = 1000) | one route in N, uniformly: routes N, 2N, ... (the first route is not special, so a short run pays the production rate) | raises `PathViolationError` |
 | `off` | none | - |
 
 `router.path_guard.stats()` gives the production counter: mode, routes, checked, violations and the

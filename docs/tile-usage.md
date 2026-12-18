@@ -242,11 +242,12 @@ consecutive pair must be a stored turn arc. A violation raises `PathViolationErr
 so the route is never returned, and it is counted. Modes: `TileRouter(..., path_check=...)`, or the
 environment variable `OPENNAV_PATH_CHECK`:
 
-* `sample:N` (default `sample:1000`): the first route and then every N-th;
+* `sample:N` (default `sample:1000`): one route in N, uniformly (routes N, 2N, ...; before WP1 the first route
+  was always checked too, which made short benchmark runs pay a long-trip check per worker);
 * `all`: every route (the test suite and gate runs use this);
 * `off`: counting only.
 
-A check reads each tile on the route once or twice, through its own 16 MB cache, reported on the ledger line
+A check reads each tile on the route once per visit (one pass in route order), through its own 16 MB cache, reported on the ledger line
 `path_check`. Counters are in `router.path_guard.stats()` (`routes`, `checked`, `violations`, `seconds` spent checking).
 
 ## Vehicle restrictions: what is preserved

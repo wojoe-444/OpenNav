@@ -246,6 +246,73 @@ Every settled distance is still exact: each tile key, prune and route is the sam
 * **Off.** A sidecar without `landmarks.bin`, or a router whose budget cannot hold it, settles in plain Dijkstra
   order exactly as before.
 
+### Weak components: unreachable trips fail before they search (`components.bin`, WP1.2)
+
+A trip from or to a small road island has no route, but without help the search only learns that by running
+out: an `island_out` trip settles the bound graph until it is exhausted, and an `island_in` trip sweeps the
+main component until no tile is left below infinity (on the multi-state package, up to 1.3 s and 36 MB of reads
+for one trip). Coarse bound groups (one per 0.02 degree cell) merge ghosts from different road components, so
+a component id per bound group (the review's proposal) cannot catch `island_in`.
+
+* **Data.** `components.bin` holds the weak components of the search graph itself. Its nodes are edges and ghost
+  slots; its links are exactly the moves the search makes: a turn (`arc_off`/`arc_out`, slot to local edge)
+  and an edge's arrival at its head slot (`dst_tile`/`dst_slot`, in its own tile or as a ghost of the next).
+  The largest component is 0. Per tile the file stores the component of the tile's largest local part and a
+  sorted list of the other edges whose component differs. On the multi-state package (25 M edges): 7,680
+  components, 39,113 listed edges, 333 KB, held in memory.
+* **Exact.** Every route is a chain of those links, so it never leaves its component. If no start edge
+  shares a component with a target edge, `NativeTileRouter.search` raises the same `SnapError('no route
+  found ...')` the search would, before it reads a page. Links with infinite cost are kept, which only merges
+  components. A trip that used to hit the state limit while searching for an unreachable target now reports
+  `no_route`, which is what it is.
+* **Writing it.** `prepare_pages` writes it by default (`components=False` to skip); for an existing sidecar,
+  `prepare_components(store, pages)` (CLI: `python -m benchmarks.multistate components PKG PAGES`) reads every
+  package tile once (28 s with 3 workers on the multi-state package). `compact` writes it into `V1` first and
+  hard-links it. It is optional and additive: an older reader ignores the index key, and a sidecar without it
+  searches as before. The index lists it with its SHA-256; a listed but missing or altered file fails closed.
+
+### Search state reused between queries (`opennav_tiles_v2_reset_v1`, WP1.3)
+
+`QueryV2` is also a workspace. `opennav_tiles_v2_reset_v1(handle, ...)` starts the next query on an existing
+handle: it is the same state as a freshly created one, but it undoes only what the last query touched. Tiles,
+bound groups and landmark potentials that a query changes are listed as they change, and only those are reset.
+So a query no longer allocates and zeroes a work entry per tile and four arrays per bound group (`17 + 8` bytes
+per group: about 1.7 MB per trip here, about 11 MB nationally). Storage beyond a keep limit (4 MB of labels)
+is released at the next reset, so one huge query does not pin its peak.
+
+* One handle per thread (`NativeTileRouter` keeps one per thread in a `threading.local`). The bound graph is
+  shared read-only by any number of handles.
+* A handle is reused after success, `no_route` and `SearchLimitError`. After any other error it is freed.
+* Labels are 32 bytes (48 before): the parent's kind and the ghost flag share one byte, and a start-exit parent
+  is an index into a side table. `resolve_tile` uses the per-group epoch marks instead of a hash map.
+* **Exact to the label.** With f64 bound weights, all 2,395 routable multi-state trips give the same paths,
+  costs, ETAs, label counts (`states`) and expansions as before. `tests/test_native_wp1.py` checks a reused
+  handle against a fresh one per query, with limit and no-route failures in between.
+
+### One bound-graph copy, rounded-down f32 weights (WP1.1)
+
+The router used to keep `bounds.bin` twice: Python's decoded buffer (and a SciPy matrix over it), plus the Rust
+`BoundsGraph` copy. Now the Rust graph is the only copy when the library has the v2 kernel. The Python arrays
+are kept only for the legacy solver of a library without it.
+
+* **f32 weights.** The Rust graph stores each weight as the largest `f32` not above it
+  (`opennav_tiles_bounds_graph_new_v2`, flag 1). A smaller weight is still a lower bound, so every bound stays
+  valid and every route stays optimal. The landmark table was built on `floor(16 w) / 16`; the graph keeps f64
+  if some weight's f32 floor would fall below that (only possible above 2^20 s), so the potential stays
+  consistent. Landmarks are always built on the stored f64 weights. `OPENNAV_BOUND_WEIGHTS=f64` turns it off.
+  - Weaker bounds can only change which labels are kept, not the cost of the route found. Which of two
+    *exactly* equal-cost routes is found can in principle depend on tile order. That is why identity is measured,
+    not assumed: 2,395 of 2,395 multi-state routes identical (path, cost, distance, ETA). 3 long trips keep 1-23
+    more labels.
+  - Memory: 23.7 MB for the multi-state graph and its landmarks, against about 61 MB before (Python 28.4 + Rust
+    28.1 + landmarks 4.4).
+* **No silent drop.** A `bounds.bin` (or `landmarks.bin`) larger than the page budget is still skipped, but
+  with a `RuntimeWarning` and the reason in `QueryPages.bounds_skipped` / `landmarks_skipped`. With
+  `OPENNAV_REQUIRE_BOUNDS=1` it raises `TileError`. Routes are unchanged without bounds, but long trips cost
+  several times more CPU.
+* `QueryPages.bound_memory_bytes` is the graph's real size (`opennav_tiles_bounds_graph_bytes_v1`), and the
+  ledger's `overlay` line uses it. The page budget is still charged the file sizes, an upper bound.
+
 ### Compact sidecar (format v2)
 
 `opennav.tiles.compact.convert_sidecar(store, v1_pages, v2_pages)` (CLI: `python -m benchmarks.multistate

@@ -110,7 +110,7 @@ def compact_sidecar(args):
     import psutil
     from opennav.tiles import TileStore
     from opennav.tiles.compact import convert_sidecar
-    from opennav.tiles.native_pages import prepare_landmarks
+    from opennav.tiles.native_pages import prepare_components, prepare_landmarks
 
     proc = psutil.Process()
     t0, c0 = time.perf_counter(), time.process_time()
@@ -118,11 +118,29 @@ def compact_sidecar(args):
     log = (lambda m: print(f"[{time.perf_counter() - t0:8.1f}s] {m}", flush=True))
     landmarks = prepare_landmarks(store, args.src, count=args.landmarks) if args.landmarks is not None else {}
     log(f"landmarks: {landmarks}")
+    if args.components:
+        log(f"components: {prepare_components(store, args.src, log=log)}")
     stats = convert_sidecar(store, args.src, args.dst, log=log)
     files = {f.name: f.stat().st_size for f in Path(args.dst).iterdir()}
     info = proc.memory_info()
     return dict(wall_s=time.perf_counter() - t0, cpu_s=time.process_time() - c0, tiles=store.n_tiles,
                 sidecar_files=files, sidecar_bytes=sum(files.values()), landmarks=landmarks,
+                peak_wset_mb=getattr(info, "peak_wset", info.rss) / 1e6, **stats)
+
+
+def components_sidecar(args):
+    """Write `components.bin` (weak components of the search graph) into an existing sidecar, in place."""
+    import psutil
+    from opennav.tiles import TileStore
+    from opennav.tiles.native_pages import prepare_components
+
+    proc = psutil.Process()
+    t0, c0 = time.perf_counter(), time.process_time()
+    store = TileStore(args.pkg)
+    log = (lambda m: print(f"[{time.perf_counter() - t0:8.1f}s] {m}", file=sys.stderr, flush=True))
+    stats = prepare_components(store, args.pages, workers=args.workers, log=log)
+    info = proc.memory_info()
+    return dict(wall_s=time.perf_counter() - t0, cpu_s=time.process_time() - c0, tiles=store.n_tiles,
                 peak_wset_mb=getattr(info, "peak_wset", info.rss) / 1e6, **stats)
 
 
@@ -394,6 +412,9 @@ def native(args):
         except Exception as e:                          # counted, never dropped
             rec.update(status="error", error=f"{type(e).__name__}: {str(e)[:200]}")
         k1 = counters()
+        if getattr(router, "last_kernel_stats", None):
+            rec["kernel"] = dict(router.last_kernel_stats)
+            router.last_kernel_stats = {}
         rec["cpu_s"] = time.process_time() - c0
         rec["wall_s"] = time.perf_counter() - w0
         rec["raw_bytes"], rec["page_bytes"], rec["transit_bytes"], rec["snap_bytes"], rec["os_read_bytes"], \
@@ -412,6 +433,11 @@ def native(args):
                    loaded_rss_mb=loaded_rss / 1e6, peak_wset_mb=getattr(info, "peak_wset", info.rss) / 1e6,
                    wall_s=wall, cpu_s=cpu, cache_bytes=args.cache_bytes, quantise=args.quantise,
                    bounds_loaded=bool(prepared and prepared.bound_bytes), bound_bytes=prepared.bound_bytes if prepared else 0,
+                   bound_memory_bytes=getattr(prepared, "bound_memory_bytes", None),
+                   bounds_f32=getattr(prepared, "bounds_f32", None),
+                   components=bool(getattr(prepared, "components", None) is not None),
+                   unreachable_pruned=getattr(router, "unreachable_pruned", None),
+                   path_check=router.path_guard.stats() if getattr(router, "path_guard", None) else None,
                    transit_loaded=bool(prepared and prepared.transit_entries is not None),
                    peak_page_bytes=router.peak_page_bytes, tiles=store.n_tiles,
                    edges=store.manifest["totals"]["edges"])
@@ -768,6 +794,10 @@ def main(argv=None):
     p = sub.add_parser("compact", help="landmarks for a v1 sidecar, then a compact (v2) copy")
     p.add_argument("pkg"); p.add_argument("src"); p.add_argument("dst")
     p.add_argument("--landmarks", type=int, default=8, help="landmark count written to SRC first (0: none)")
+    p.add_argument("--no-components", dest="components", action="store_false",
+                   help="do not write the weak component table (components.bin) to SRC first")
+    p = sub.add_parser("components", help="(re)write the weak component table (components.bin) of a sidecar")
+    p.add_argument("pkg"); p.add_argument("pages"); p.add_argument("--workers", type=int, default=1)
     p = sub.add_parser("trips")
     p.add_argument("pkg"); p.add_argument("out")
     p.add_argument("--n", type=int, default=2000)
@@ -812,7 +842,7 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=2); p.add_argument("--cache-bytes", type=int, default=150_000_000)
     p.add_argument("--limit", type=int)
     a = ap.parse_args(argv)
-    fn = {"clip": clip, "prepare": prepare, "bounds": prepare, "compact": compact_sidecar, "trips": trips, "stress": stress, "native": native, "oracle": oracle,
+    fn = {"clip": clip, "prepare": prepare, "bounds": prepare, "compact": compact_sidecar, "components": components_sidecar, "trips": trips, "stress": stress, "native": native, "oracle": oracle,
           "compare": compare, "columns": columns, "diskread": diskread, "workers": workers}[a.phase]
     res = fn(a)
     print(json.dumps(res, indent=1, default=str))

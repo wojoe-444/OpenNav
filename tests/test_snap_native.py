@@ -194,7 +194,7 @@ def as_v1(store, pages, out):
     """A v1 sidecar of the same package: v1 snap blocks, the index re-keyed and re-hashed."""
     import shutil
     out.mkdir()
-    for name in ('pages.bin', 'bounds.bin', 'landmarks.bin', 'transit.bin'):
+    for name in ('pages.bin', 'bounds.bin', 'landmarks.bin', 'components.bin', 'transit.bin'):
         if (pages / name).exists():
             shutil.copy(pages / name, out / name)
     index = json.loads((pages / 'index.json').read_text())
