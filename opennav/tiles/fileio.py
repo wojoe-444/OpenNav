@@ -26,6 +26,7 @@ nothing to bound there.
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 
 HAVE_FADVISE = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
@@ -36,8 +37,10 @@ except (AttributeError, ValueError, OSError):
     pass
 _HAVE_PREAD = hasattr(os, "pread")
 
-#: process-wide counters, reported by the measurement workload
+#: process-wide counters, reported by the measurement workload. Updated under `_COUNT_LOCK`: readers in several
+#: threads (thread routers, WP2.2) would otherwise lose increments (`+=` on a dict item is not atomic).
 STATS = {"reads": 0, "bytes": 0, "drops": 0, "drop_errors": 0}
+_COUNT_LOCK = threading.Lock()
 #: the same reads by file kind (`file_kind`): {kind: [reads, bytes]}. Which files a run reads (pages, transit,
 #: snap blocks, package tiles for the path check, ...), so G8's bytes per trip can be attributed.
 BY_FILE: dict = {}
@@ -54,10 +57,18 @@ def file_kind(path) -> str:
     return f"*{path.suffix}" if path.stem.isdigit() else path.name
 
 
+def snapshot() -> tuple[dict, dict]:
+    """Consistent copies of (`STATS`, `BY_FILE`), taken under the counter lock."""
+    with _COUNT_LOCK:
+        return dict(STATS), {k: list(v) for k, v in BY_FILE.items()}
+
+
 def by_file_since(before: dict) -> dict:
     """`BY_FILE` minus an earlier copy of it (`{k: list(v) for k, v in BY_FILE.items()}`): {kind: {reads, bytes}}."""
     out = {}
-    for kind, (reads, size) in BY_FILE.items():
+    with _COUNT_LOCK:
+        now = [(kind, list(v)) for kind, v in BY_FILE.items()]
+    for kind, (reads, size) in now:
         r0, b0 = before.get(kind, (0, 0))
         if reads - r0:
             out[kind] = {"reads": reads - r0, "bytes": size - b0}
@@ -86,9 +97,11 @@ def drop_range(fd: int, offset: int, size: int) -> None:
     end += (-end) % _PAGE
     try:
         os.posix_fadvise(fd, start, end - start, os.POSIX_FADV_DONTNEED)
-        STATS["drops"] += 1
+        key = "drops"
     except OSError:
-        STATS["drop_errors"] += 1
+        key = "drop_errors"
+    with _COUNT_LOCK:
+        STATS[key] += 1
 
 
 def drop_file(path) -> None:
@@ -113,7 +126,8 @@ class BoundedReader:
     def __init__(self, path, drop: bool | None = None):
         self.path = Path(path)
         self.drop = drop_enabled() if drop is None else (bool(drop) and HAVE_FADVISE)
-        self._count = BY_FILE.setdefault(file_kind(self.path), [0, 0])
+        with _COUNT_LOCK:
+            self._count = BY_FILE.setdefault(file_kind(self.path), [0, 0])
         self._fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0))
         self._pos = 0
         if self.drop:
@@ -167,11 +181,12 @@ class BoundedReader:
             parts.append(b)
             got += len(b)
         data = parts[0] if len(parts) == 1 else b"".join(parts)
-        STATS["reads"] += 1
-        STATS["bytes"] += len(data)
-        count = self._count
-        count[0] += 1
-        count[1] += len(data)
+        with _COUNT_LOCK:
+            STATS["reads"] += 1
+            STATS["bytes"] += len(data)
+            count = self._count
+            count[0] += 1
+            count[1] += len(data)
         if self.drop:
             drop_range(self._fd, offset, size)
         return data

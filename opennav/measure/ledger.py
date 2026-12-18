@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 from typing import Callable
 
@@ -75,11 +76,19 @@ class Ledger:
         self.peak_at = None
         self._t0 = time.monotonic()
         self.updates = 0
+        # Thread routers (WP2.2) record into one ledger from several threads. The lock is held only inside
+        # `set` (and the bookkeeping of `gauge`/`release`/`report`), never while a gauge function runs, so a
+        # component may call `set` while holding its own lock without any lock-order cycle.
+        self._lock = threading.RLock()
 
     # ---------------------------------------------------------------- recording
     def set(self, line: str, key, nbytes: int, basis: str = "nbytes") -> None:
         """Set the bytes held by (line, key). 0 releases it."""
         nbytes = int(nbytes)
+        with self._lock:
+            self._set(line, key, nbytes, basis)
+
+    def _set(self, line: str, key, nbytes: int, basis: str) -> None:
         old = self._entries.get((line, key), 0)
         if nbytes == old:
             return
@@ -100,20 +109,25 @@ class Ledger:
             self.peak_at = round(time.monotonic() - self._t0, 3)
 
     def add(self, line: str, key, delta: int, basis: str = "nbytes") -> None:
-        self.set(line, key, self._entries.get((line, key), 0) + int(delta), basis)
+        with self._lock:
+            self._set(line, key, self._entries.get((line, key), 0) + int(delta), basis)
 
     def release(self, line: str, key) -> None:
-        self.set(line, key, 0)
-        self._gauges.pop((line, key), None)
+        with self._lock:
+            self._set(line, key, 0, "nbytes")
+            self._gauges.pop((line, key), None)
 
     def gauge(self, line: str, key, fn: Callable[[], int], basis: str = "nbytes") -> None:
         """Register a callable polled by `sample()` (for components that keep their own byte count)."""
-        self._gauges[(line, key)] = fn
-        self._basis.setdefault(line, basis)
+        with self._lock:
+            self._gauges[(line, key)] = fn
+            self._basis.setdefault(line, basis)
         self.set(line, key, fn(), basis)
 
     def sample(self) -> None:
-        for (line, key), fn in list(self._gauges.items()):
+        with self._lock:
+            gauges = list(self._gauges.items())
+        for (line, key), fn in gauges:   # outside the lock: a gauge may take its component's lock
             self.set(line, key, fn())
 
     def mark_runtime(self) -> int:
@@ -129,6 +143,10 @@ class Ledger:
 
     def report(self) -> dict:
         self.sample()
+        with self._lock:
+            return self._report()
+
+    def _report(self) -> dict:
         lines = {}
         for name in sorted(set(self._line) | set(self._line_peak)):
             lines[name] = {"current": self._line.get(name, 0), "peak": self._line_peak.get(name, 0),

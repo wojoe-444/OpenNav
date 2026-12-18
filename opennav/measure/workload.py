@@ -2,8 +2,16 @@
 
 Run by `opennav tiles measure` inside the meter as ``python -m opennav.measure.workload SPEC.json``. The
 coordinator imports only the standard library (no numpy) and, with ``workers > 1``, hands chunks of trips to
-worker processes dynamically (design 9.2); results are written back by trip index so output order and values
-do not depend on scheduling. Each process keeps its own `Ledger`; the coordinator merges them.
+workers dynamically (design 9.2); results are written back by trip index so output order and values do not
+depend on scheduling.
+
+``worker_mode`` (WP2.2): "processes" (default) runs each worker in its own process, with its own `Ledger`
+(the coordinator merges them). "threads" (native tiles only) loads the engine once and runs each worker in a
+thread of this process with its own `NativeTileRouter.thread_router`: one interpreter, one bound graph and, by
+default (``thread_cache`` "shared"), one page cache whose budget is ``workers x cache_bytes`` (the same total
+as N processes, minus nothing: the bound graph is charged once instead of N times). Per-trip CPU is then the
+thread's CPU (`time.thread_time`), and package-file read counters, which are per process, are reported once,
+under worker 0.
 
 Trip CSV: the `opennav batch` input format (``id,origin_lat,origin_lon,destination_lat,destination_lon,
 departure``). Output CSV: ``id,distance_m,duration_s,error``. A failed trip is an error row, never a route.
@@ -32,6 +40,7 @@ from .ledger import Ledger, activate, arrays_nbytes, merge_reports, process_memo
 from .schedule import SCHEDULES, BlockScheduler, morton_code, od_order, trip_weight  # noqa: F401  (morton_code re-exported)
 
 ENGINES = ("monolith", "tiles", "native-tiles")
+WORKER_MODES = ("processes", "threads")
 
 
 # ---------------------------------------------------------------------------- trips
@@ -363,6 +372,96 @@ class _Tiles:
         return out
 
 
+class _TileThread(_Tiles):
+    """A worker thread's engine (thread mode): its own `thread_router` of the loaded engine's router, sharing
+    the store, the bound graph and (with a shared cache) the page cache."""
+
+    def __init__(self, owner: _Tiles, router, load_s: float):
+        self.router = router
+        self.stages = {"runtime": owner.stages["runtime"], "loaded": process_memory()}
+        self.index_parts = owner.index_parts
+        self.load_s = load_s
+        self.info = owner.info
+        self.file_io_loaded, self.file_io_loaded_by_file = {}, {}  # per-process counters: reported by worker 0
+
+
+def thread_engines(spec: dict, ledger: Ledger, workers: int) -> tuple[list, dict]:
+    """Thread mode: the engine loaded once, plus one `_TileThread` per further worker. Returns (engines, info)."""
+    if spec["engine"] != "native-tiles":
+        raise ValueError("worker_mode 'threads' needs the native-tiles engine (the Python engines hold the GIL)")
+    cache = spec.get("thread_cache") or "shared"
+    if cache not in ("shared", "own"):
+        raise ValueError("thread_cache must be 'shared' or 'own'")
+    shared = cache == "shared"
+    # one budget for every thread: the same total as `workers` processes of `cache_bytes` each
+    owner = make_engine(dict(spec, cache_bytes=int(spec["cache_bytes"]) * workers) if shared else spec, ledger)
+    engines = [owner]
+    for _ in range(1, workers):
+        t0 = time.perf_counter()
+        r = owner.router.thread_router(shared_cache=True) if shared else owner.router.thread_router()
+        engines.append(_TileThread(owner, r, time.perf_counter() - t0))
+    from ..tiles import fileio
+    # reads made while the thread routers opened (snap block directories) are load-time reads too
+    owner.file_io_loaded, owner.file_io_loaded_by_file = fileio.snapshot()
+    prepared = owner.router.prepared
+    info = {"thread_cache": cache, "page_budget": owner.router.page_budget,
+            "cache_bytes_total": int(spec["cache_bytes"]) * workers if shared else None}
+    if prepared is not None:
+        info["eviction_policy"] = prepared.cache.policy
+    return engines, info
+
+
+def run_threads(engines: list, trips: "TripTable", results: "ResultTable", sched, ledger: Ledger) -> dict:
+    """Route the schedule's pieces with one thread per engine (`engines[w]` is worker w's). Results are written
+    by trip index as each trip finishes, so order and values do not depend on the threads. A thread that fails
+    outside a trip (a `MemoryError`, or a bug) stops and is reported in `fatal`; the trips of its piece it had
+    not finished stay "not routed", and the other threads take the rest of the schedule. A native abort ends
+    the whole process: the meter then reports a run without a result, as for any crashed workload.
+    Returns {route_cpu_s, given, fatal, wall_s}."""
+    import threading
+    workers = len(engines)
+    lock = threading.Lock()
+    given: dict[int, array] = {w: array("I") for w in range(workers)}
+    route_cpu = [0.0] * workers
+    fatal: list[str] = []
+    bad = trips.bad
+
+    def body(w: int) -> None:
+        eng, c0 = engines[w], time.thread_time()
+        try:
+            while True:
+                with lock:
+                    piece = sched.next(w)
+                    if piece is not None:
+                        given[w].extend(piece)
+                if piece is None:
+                    break
+                chunk = [trips.task(i) for i in piece]
+                ledger.set("io_buffers", ("chunk", w), sum(_deep_size(t) for t in chunk),
+                           basis="model(getsizeof, nested)")
+                cpu = 0.0
+                for r in _iter_routes(eng, chunk, ledger, clock=time.thread_time):
+                    with lock:
+                        results.put(r, r[0] in bad)
+                    cpu += r[5]
+                with lock:
+                    sched.log[w]["cpu_ms"] += cpu
+                ledger.set("io_buffers", ("chunk", w), 0)
+        except BaseException as e:  # noqa: BLE001 - a failed thread is counted, never waited for
+            with lock:
+                fatal.append(f"thread {w}: {type(e).__name__}: {e}"[:300])
+        finally:
+            route_cpu[w] = time.thread_time() - c0
+
+    t0 = time.perf_counter()
+    threads = [threading.Thread(target=body, args=(w,), name=f"route-{w}", daemon=True) for w in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return {"route_cpu_s": route_cpu, "given": given, "fatal": fatal, "wall_s": time.perf_counter() - t0}
+
+
 def _end_stage(eng) -> dict:
     eng.stages["end"] = process_memory()
     return eng.stats()
@@ -377,9 +476,10 @@ def make_engine(spec: dict, ledger: Ledger):
     raise ValueError(f"engine must be one of {ENGINES}")
 
 
-def _iter_routes(eng, trips, ledger: Ledger):
+def _iter_routes(eng, trips, ledger: Ledger, clock=time.process_time):
     """Route each `(index, id, origin, destination, departure)`; yield `(index, distance_m, duration_s, error,
-    latency_ms, cpu_ms)`. An unparsable row yields its error with zero (untimed) latency and CPU."""
+    latency_ms, cpu_ms)`. An unparsable row yields its error with zero (untimed) latency and CPU. `clock`: the
+    CPU clock (`time.thread_time` for worker threads: process CPU would count every thread)."""
     first = True
     for i, _tid, o, d, when in trips:
         if not first and "first_route" not in eng.stages:
@@ -388,7 +488,7 @@ def _iter_routes(eng, trips, ledger: Ledger):
         if o is None:
             yield (i, None, None, when, 0.0, 0.0)
             continue
-        t0, c0 = time.perf_counter(), time.process_time()
+        t0, c0 = time.perf_counter(), clock()
         try:
             dist, dur = eng.route(o, d, when)
             err = ""
@@ -397,7 +497,7 @@ def _iter_routes(eng, trips, ledger: Ledger):
         except Exception as e:  # noqa: BLE001 - every failure becomes a counted error row
             dist = dur = None
             err = f"{type(e).__name__}: {e}"[:300]
-        yield (i, dist, dur, err, (time.perf_counter() - t0) * 1e3, (time.process_time() - c0) * 1e3)
+        yield (i, dist, dur, err, (time.perf_counter() - t0) * 1e3, (clock() - c0) * 1e3)
         ledger.sample()
 
 
@@ -558,10 +658,52 @@ def run(spec: dict) -> dict:
     ledger.set("io_buffers", "trips", trips.nbytes, basis="nbytes(arrays)+model(strings)")
     ledger.set("io_buffers", "results", results.nbytes, basis="nbytes(arrays)+model(strings)")
     workers = int(spec.get("workers", 1))
+    mode = spec.get("worker_mode") or "processes"
+    if mode not in WORKER_MODES:
+        raise ValueError(f"worker_mode must be one of {WORKER_MODES}")
     worker_reports, stats, loads, fatal = [], [], [], []
     info = {}
-    steady = schedule = None
-    if workers <= 1:
+    steady = schedule = threads_info = None
+    given = None
+    if workers > 1 and mode == "threads":
+        ledger.owner = f"{workers} worker threads (in coordinator)"
+        t_load = time.perf_counter()
+        engines, threads_info = thread_engines(spec, ledger, workers)
+        threads_info["load_s"] = round(time.perf_counter() - t_load, 3)
+        loads = [e.load_s for e in engines]
+        info = engines[0].info
+        chunk = max(1, int(spec.get("chunk", 500)))
+        sched_mode = spec.get("schedule") or "od"
+        t_plan = time.perf_counter()
+        sched, sched_info = make_schedule(trips, sched_mode, workers, chunk, spec.get("package"),
+                                          int(spec.get("super_tiles") or 32), spec.get("blocks"))
+        sched_info["plan_s"] = round(time.perf_counter() - t_plan, 3)
+        route_mark = route_start_mark(spec)
+        t_route = time.perf_counter()
+        out = run_threads(engines, trips, results, sched, ledger)
+        route_wall = time.perf_counter() - t_route
+        fatal, given = out["fatal"], out["given"]
+        from ..tiles import fileio
+        for w, eng in enumerate(engines):
+            s = {"worker": w, "thread": True, **_end_stage(eng), "route_cpu_s": round(out["route_cpu_s"][w], 3)}
+            if w:  # package-file counters are per process: reported once, under worker 0
+                s["file_io_routing"] = {"reads": 0, "bytes": 0, "by_file": {},
+                                        "scope": "counted under worker 0 (one process)"}
+                s.pop("file_io", None)
+            else:
+                s["file_io_routing"]["scope"] = "the whole process (all threads)"
+            stats.append(s)
+        cache = getattr(getattr(engines[0].router, "prepared", None), "cache", None)
+        if cache is not None:
+            threads_info.update(page_cache_resident=cache.total, duplicate_reads=cache.duplicate_reads,
+                                routers_on_cache=len(cache.users))
+        threads_info["file_io_policy"] = fileio.policy()
+        ledger.set("io_buffers", "results", results.nbytes, basis="nbytes(arrays)+model(strings)")
+        ledger.sample()
+        if not fatal:
+            steady = steady_handshake(spec, ledger.total, 1)
+        schedule = _schedule_report(trips, sched, sched_mode, chunk, sched_info, given, spec, workers)
+    elif workers <= 1:
         ledger.owner = "worker-0 (in coordinator)"
         eng = make_engine(spec, ledger)
         loads.append(eng.load_s)
@@ -586,8 +728,8 @@ def run(spec: dict) -> dict:
         # plan while the workers load their engines (seconds), so the plan costs no route wall time
         t_plan = time.perf_counter()
         chunk = max(1, int(spec.get("chunk", 500)))
-        mode = spec.get("schedule") or "od"
-        sched, sched_info = make_schedule(trips, mode, workers, chunk, spec.get("package"),
+        sched_mode = spec.get("schedule") or "od"
+        sched, sched_info = make_schedule(trips, sched_mode, workers, chunk, spec.get("package"),
                                           int(spec.get("super_tiles") or 32), spec.get("blocks"))
         sched_info["plan_s"] = round(time.perf_counter() - t_plan, 3)
         ready, live = 0, []
@@ -635,25 +777,7 @@ def run(spec: dict) -> dict:
                 fatal.append(msg[2])
         route_wall = time.perf_counter() - t_route
         ledger.set("io_buffers", "results", results.nbytes, basis="nbytes(arrays)+model(strings)")
-        bounds = package_boundaries(spec.get("package"))
-
-        def tiles_of(idx, end):
-            out = set()
-            for i in idx:
-                p = trips.points(i)[end]
-                if p is not None and bounds is not None:
-                    out.add(bisect.bisect_right(bounds, morton_code(*p)))
-            return out
-        otiles = {w: tiles_of(idx, 0) for w, idx in given.items()}
-        dtiles = {w: tiles_of(idx, 1) for w, idx in given.items()}
-        schedule = {"mode": mode, "chunk": chunk, **sched_info,
-                    "workers": {str(w): {**sched.log[w], "cpu_ms": round(sched.log[w]["cpu_ms"], 1),
-                                         **({"est_weight": round(sched.log[w]["est_weight"], 1)}
-                                            if "est_weight" in sched.log[w] else {}),
-                                         "origin_tiles": len(otiles[w]), "destination_tiles": len(dtiles[w])}
-                                for w in range(workers)},
-                    "origin_tiles_shared": len(set.intersection(*otiles.values())) if bounds and workers else None,
-                    "destination_tiles_shared": len(set.intersection(*dtiles.values())) if bounds and workers else None}
+        schedule = _schedule_report(trips, sched, sched_mode, chunk, sched_info, given, spec, workers)
         if not fatal:
             steady = steady_handshake(spec, ledger.total + sum(r["total"] for r in worker_reports), workers + 1)
         quit_event.set()
@@ -702,7 +826,9 @@ def run(spec: dict) -> dict:
     coord = ledger.report()
     reports = [coord] + worker_reports
     return {
-        "engine": spec["engine"], "workers": workers, "trips": n, "routed": ok, "errors": err,
+        "engine": spec["engine"], "workers": workers,
+        "worker_mode": mode if workers > 1 else "single process", "threads": threads_info,
+        "trips": n, "routed": ok, "errors": err,
         "not_routed": missing, "error_kinds": errors, "fatal": fatal, "info": info,
         "load_s": [round(x, 3) for x in loads], "route_wall_s": round(route_wall, 3),
         "total_wall_s": round(time.perf_counter() - t_start, 3),
@@ -713,6 +839,28 @@ def run(spec: dict) -> dict:
         "schedule": schedule, "balance": balance(stats),
         "coordinator_process_memory": process_memory(),
     }
+
+
+def _schedule_report(trips, sched, mode, chunk, sched_info, given, spec, workers) -> dict:
+    bounds = package_boundaries(spec.get("package"))
+
+    def tiles_of(idx, end):
+        out = set()
+        for i in idx:
+            p = trips.points(i)[end]
+            if p is not None and bounds is not None:
+                out.add(bisect.bisect_right(bounds, morton_code(*p)))
+        return out
+    otiles = {w: tiles_of(idx, 0) for w, idx in given.items()}
+    dtiles = {w: tiles_of(idx, 1) for w, idx in given.items()}
+    return {"mode": mode, "chunk": chunk, **sched_info,
+            "workers": {str(w): {**sched.log[w], "cpu_ms": round(sched.log[w]["cpu_ms"], 1),
+                                 **({"est_weight": round(sched.log[w]["est_weight"], 1)}
+                                    if "est_weight" in sched.log[w] else {}),
+                                 "origin_tiles": len(otiles[w]), "destination_tiles": len(dtiles[w])}
+                        for w in range(workers)},
+            "origin_tiles_shared": len(set.intersection(*otiles.values())) if bounds and workers else None,
+            "destination_tiles_shared": len(set.intersection(*dtiles.values())) if bounds and workers else None}
 
 
 def balance(stats: list[dict]) -> dict | None:

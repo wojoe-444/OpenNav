@@ -108,7 +108,13 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--departure", default="2026-11-18T08:15:00-05:00",
                     help="--make-trips: first departure; each trip is one minute later (wraps daily)")
     ap.add_argument("--limit", type=int, help="route only the first N trips")
-    ap.add_argument("--workers", type=int, default=1, help="worker processes (batch mode when > 1)")
+    ap.add_argument("--workers", type=int, default=1, help="workers (batch mode when > 1)")
+    ap.add_argument("--worker-mode", choices=("processes", "threads"), default="processes",
+                    help="workers as processes (each loads the engine) or as threads of one process that loads "
+                         "it once (native-tiles only; each thread has its own thread router; WP2.2)")
+    ap.add_argument("--thread-cache", choices=("shared", "own"), default="shared",
+                    help="threads: one page cache shared by every thread with a budget of workers x "
+                         "--cache-bytes (default), or one cache of --cache-bytes per thread")
     ap.add_argument("--chunk", type=int, default=500, help="trips per work unit handed to a worker")
     ap.add_argument("--schedule", choices=("od", "origin", "input"), default="od",
                     help="batch mode: 'od' (two-level OD locality: origin supercells, destinations swept inside, "
@@ -116,7 +122,8 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
                          "by origin point and gives each worker a contiguous run, with stealing (design 9.2); "
                          "'input' hands out chunks in input order from one shared list")
     ap.add_argument("--start-method", choices=("spawn", "fork", "forkserver"), help="multiprocessing start method")
-    ap.add_argument("--cache-bytes", type=int, default=32_000_000, help="tiles: per-worker cache budget")
+    ap.add_argument("--cache-bytes", type=int, default=32_000_000,
+                    help="tiles: cache budget per worker (threads with a shared cache: workers x this, in one cache)")
     ap.add_argument("--max-states", type=int,
                     help="tiles: search state limit per query (router default 5,000,000); a trip over it is a "
                          "SearchLimitError row, and any such row fails the check `state_limit_not_hit`")
@@ -404,6 +411,8 @@ def run(args) -> int:
         raise SystemExit("--package is for tile engines")
     if args.engine != "monolith" and not args.package:
         raise SystemExit("--package is required for tile engines")
+    if args.worker_mode == "threads" and args.workers > 1 and args.engine != "native-tiles":
+        raise SystemExit("--worker-mode threads needs --engine native-tiles (the Python engines hold the GIL)")
     if not args.trips:
         raise SystemExit("--trips is required")
     if args.make_trips:
@@ -416,6 +425,7 @@ def run(args) -> int:
             "pages": str(args.pages) if args.pages else None,
             "library": str(args.library) if args.library else None, "trips": str(args.trips), "limit": args.limit,
             "workers": args.workers, "chunk": args.chunk, "schedule": args.schedule,
+            "worker_mode": args.worker_mode, "thread_cache": args.thread_cache,
             "start_method": args.start_method,
             "cache_bytes": args.cache_bytes, "max_states": args.max_states,
             "output": str(args.output) if args.output else None,
@@ -490,7 +500,8 @@ def summary(rep: dict) -> str:
     st = rep.get("ledger_vs_meter_steady") or {}
     pt, bd, io = rep.get("per_trip") or {}, rep.get("bounds") or {}, rep.get("physical_io") or {}
     lines = [f"meter: {m['meter']} ({'qualifying' if m.get('qualifying') else 'NOT qualifying'})",
-             f"workload: {w.get('engine')} x{w.get('workers')} workers, {w.get('routed')}/{w.get('trips')} routed, "
+             f"workload: {w.get('engine')} x{w.get('workers')} workers ({w.get('worker_mode')}), "
+             f"{w.get('routed')}/{w.get('trips')} routed, "
              f"{w.get('errors')} errors, route wall {w.get('route_wall_s')} s, "
              f"p50 {((w.get('latency_ms') or {}).get('p50'))} ms",
              f"peak: {mb(m.get('peak_bytes'))} [{m.get('peak_source')}], oom_kills {m.get('oom_kills')}, "

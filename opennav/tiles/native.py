@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ctypes as ct
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import math
 import os
@@ -230,7 +230,12 @@ class _TurnPage:
 
 
 class _QueryCache:
-    """The page lifetime and departure are both scoped to a single search."""
+    """The page lifetime and departure are both scoped to a single search.
+
+    With prepared pages the query is registered with the router's `PageCache` while it runs (`close` ends it):
+    its pages are pinned against eviction by any thread, and its query-local bytes count against the cache's
+    one budget. With a cache shared by thread routers (WP2.2) that budget covers the cache plus every live
+    query of every thread; with a router's own cache, as before, the cache plus this query."""
 
     def __init__(self, router, stream, departure, traffic):
         self.router = router
@@ -239,54 +244,82 @@ class _QueryCache:
         self.traffic = traffic
         self.pages = OrderedDict()
         self.resident = 0
+        prepared = router.prepared
+        self.lru = prepared.cache if prepared is not None else None
+        self.lock = self.lru.lock if self.lru is not None else nullcontext()
+        if self.lru is not None:
+            with self.lock:
+                self.lru.queries.append(self)
 
-    def _retained_prepared(self):
-        prepared = self.router.prepared
-        uncached = sum(prepared.pages[o][1] for o in self.pages if o not in prepared.decoded)
-        return self.resident + uncached + prepared.total_resident
+    def close(self):
+        """The query is over: its pages are no longer pinned and its bytes no longer counted."""
+        if self.lru is not None:
+            with self.lock:
+                if self in self.lru.queries:
+                    self.lru.queries.remove(self)
+                self.pages.clear()
+                self.resident = 0
 
-    def _query_extra_bytes(self):
+    def extra_bytes(self):
+        """This query's own bytes: its weighted pages, plus decoded pages it holds that the cache does not."""
         prepared = self.router.prepared
         if prepared is None:
             return self.resident
-        uncached = sum(prepared.pages[o][1] for o in self.pages if o not in prepared.decoded)
-        return self.resident + uncached
+        decoded, sizes = prepared.decoded, prepared.pages
+        return self.resident + sum(sizes[o][1] for o in self.pages if o not in decoded)
+
+    _query_extra_bytes = extra_bytes
+
+    def _all_query_bytes(self):
+        return self.lru.query_bytes() if self.lru is not None else self.resident
+
+    def _retained_prepared(self):
+        with self.lock:
+            return self._all_query_bytes() + self.lru.total
 
     def available_for_prepared(self):
-        return max(0, self.router.page_budget - self._query_extra_bytes())
+        with self.lock:
+            return max(0, self.router.page_budget - self._all_query_bytes())
 
     def record_peak(self):
         router = self.router
-        now = self._retained_prepared() if router.prepared is not None else self.resident
-        router.peak_page_bytes = max(router.peak_page_bytes, now)
-        if router.ledger is not None:
-            router.ledger.set('pages', id(router), now)
+        with self.lock:
+            now = self._retained_prepared() if router.prepared is not None else self.resident
+            router.peak_page_bytes = max(router.peak_page_bytes, now)
+            if router.ledger is not None:
+                if self.lru is not None:  # the cache on its own key (once, however many routers share it)
+                    self.lru.ledger_update(router.ledger)
+                router.ledger.set('pages', id(router), self.extra_bytes())
 
     def load_core(self, owner):
         prepared = self.router.prepared
-        hit = prepared.transit_cache.get(('core', owner))
-        if hit is not None:  # resident: nothing is admitted or evicted, so the peak and ledger are unchanged
-            prepared.transit_cache.move_to_end(('core', owner))
-            prepared.transit_hits += 1
-            return hit[1]
-        size = prepared.transit_entries[owner][0][1]
-        if ('core', owner) not in prepared.transit_cache and size <= self.router.page_budget:
-            self._make_room(size)
-        core = prepared.load_core(owner, self.available_for_prepared(), pinned=self.pages)
+        with self.lock:
+            hit = prepared.transit_cache.get(('core', owner))
+            if hit is not None:  # resident: nothing is admitted or evicted, so the peak and ledger are unchanged
+                self.lru.touch_transit(('core', owner))
+                prepared.transit_hits += 1
+                prepared.adopt_core(owner, hit[1])
+                return hit[1]
+            size = prepared.transit_entries[owner][0][1]
+            if size <= self.router.page_budget:
+                self._make_room(size)
+        core = prepared.load_core(owner, self.available_for_prepared, pinned=self.pages)
         self.record_peak()
         return core
 
     def load_unpack(self, owner):
         prepared = self.router.prepared
         size = prepared.transit_entries[owner][1][1]
-        if ('unpack', owner) not in prepared.transit_cache and size <= self.router.page_budget:
-            self._make_room(size)
-        unpack = prepared.load_unpack(owner, self.available_for_prepared(), pinned=self.pages)
+        with self.lock:
+            if ('unpack', owner) not in prepared.transit_cache and size <= self.router.page_budget:
+                self._make_room(size)
+        unpack = prepared.load_unpack(owner, self.available_for_prepared, pinned=self.pages)
         self.record_peak()
         return unpack
 
     def admit(self, size):
-        """Make room for a small piece of `size` bytes: (bytes available to prepared data, pinned pages)."""
+        """Make room for a small piece of `size` bytes: (bytes available to prepared data, pinned pages).
+        Called by `QueryPages` with the cache lock held."""
         if size <= self.router.page_budget:
             self._make_room(size)
         return self.available_for_prepared(), self.pages
@@ -306,35 +339,40 @@ class _QueryCache:
         return value
 
     def _make_room(self, needed, keep=None):
-        """Evict prepared entries (never this query's pages, nor `keep`, the page being admitted) until `needed`
-        more bytes fit in the page budget."""
+        """Evict prepared entries (never a live query's pages, nor `keep`, the page being admitted) until
+        `needed` more bytes fit in the page budget; then, if still short, this query's own oldest weighted
+        pages. Other threads' query bytes are theirs to release (when their queries end)."""
         prepared = self.router.prepared
         budget = self.router.page_budget
-        pinned = self.pages if keep is None else {**self.pages, keep: None}
-        while self._retained_prepared() + needed > budget:
-            target = max(0, budget - self._query_extra_bytes() - needed)
-            before = prepared.total_resident
-            prepared.trim(target, pinned=pinned)
-            if self._retained_prepared() + needed <= budget:
-                break
-            if self.pages:
-                _, evicted = self.pages.popitem(last=False)
-                self.resident -= evicted.weights_nbytes
-            elif prepared.total_resident == before:
-                break
+        pinned = () if keep is None else (keep,)
+        with self.lock:
+            while self._retained_prepared() + needed > budget:
+                target = max(0, budget - self._all_query_bytes() - needed)
+                before = prepared.total_resident
+                prepared.trim(target, pinned=pinned)
+                if self._retained_prepared() + needed <= budget:
+                    break
+                if self.pages:
+                    _, evicted = self.pages.popitem(last=False)
+                    self.resident -= evicted.weights_nbytes
+                elif prepared.total_resident == before:
+                    break
 
     def page(self, owner):
         router = self.router
-        if owner in self.pages:
-            self.pages.move_to_end(owner)
-            return self.pages[owner]
+        with self.lock:
+            entry = self.pages.get(owner)
+            if entry is not None:
+                self.pages.move_to_end(owner)
+                return entry
         router.page_misses += 1
         if router.prepared is not None:
             prepared = router.prepared
             page_size = prepared.pages[owner][1]
-            if owner not in prepared.decoded and page_size <= router.page_budget:
-                self._make_room(page_size)
-            columns = prepared.load(self.stream, owner, self.available_for_prepared(), pinned=self.pages)
+            with self.lock:
+                if owner not in prepared.decoded and page_size <= router.page_budget:
+                    self._make_room(page_size)
+            columns = prepared.load(self.stream, owner, self.available_for_prepared, pinned=self.pages)
             self.record_peak()
             use_native_reweight = hasattr(router.library, 'opennav_tiles_reweight_v1')
             tile, times, weights = prepared.reweight(
@@ -343,17 +381,18 @@ class _QueryCache:
                 details=self.detail_fetch(owner, columns) if prepared.compact else None,
             )
             entry = _TurnPage(tile, weights, times, copy_columns=False, validated=use_native_reweight)
-            min_needed = entry.weights_nbytes + (0 if owner in prepared.decoded else page_size)
-            if min_needed <= router.page_budget:
-                # Keep the decoded page while making room for its weights: evicting it here made the page
-                # unretainable, so every later lookup in this query re-read it (seen at 1,667 tiles with the
-                # transit LRU filling the budget: up to 114 reads of one 1.1 MB page per query).
-                self._make_room(min_needed, keep=owner)
+            with self.lock:
                 min_needed = entry.weights_nbytes + (0 if owner in prepared.decoded else page_size)
-                if self._retained_prepared() + min_needed <= router.page_budget:
-                    self.pages[owner] = entry
-                    self.resident += entry.weights_nbytes
-                    self.record_peak()
+                if min_needed <= router.page_budget:
+                    # Keep the decoded page while making room for its weights: evicting it here made the page
+                    # unretainable, so every later lookup in this query re-read it (seen at 1,667 tiles with the
+                    # transit LRU filling the budget: up to 114 reads of one 1.1 MB page per query).
+                    self._make_room(min_needed, keep=owner)
+                    min_needed = entry.weights_nbytes + (0 if owner in prepared.decoded else page_size)
+                    if self._retained_prepared() + min_needed <= router.page_budget:
+                        self.pages[owner] = entry
+                        self.resident += entry.weights_nbytes
+                        self.record_peak()
             return entry
         with router.cache.acquire(owner) as tile:
             entry = _TurnPage(tile, tile.derive(router.params, self.departure, self.traffic)['arc_w'])
@@ -407,6 +446,12 @@ class _Workspace:
 _SCRATCH_BASIS = 'nbytes (native search-state capacities, high-water per process; unpack and sweep buffers)'
 
 
+def _return_budget(cache, nbytes):
+    """A thread router on a shared page cache went away: its own LRUs' share returns to the cache budget."""
+    with cache.lock:
+        cache.budget += nbytes
+
+
 def _check(status, limit):
     if status == -2:
         raise SearchLimitError(f'query exceeded {limit} states')
@@ -420,14 +465,19 @@ class NativeTileRouter(TileRouter):
     """Same route/search interface as TileRouter. One worker per instance; fixed Params."""
 
     def __init__(self, store, params=None, *, library=None, cache_bytes=150_000_000, pages=None, share=None,
-                 **kwargs):
+                 shared_cache=False, **kwargs):
         """`share`: another `NativeTileRouter` on the same package and sidecar (see `thread_router`); this one then
         uses its bound graph, landmarks and weak components (read-only, never copied) instead of loading its
-        own, and `cache_bytes` covers only this router's own caches."""
+        own, and `cache_bytes` covers only this router's own caches. `shared_cache` (with `share`): also use
+        `share`'s page cache and its budget (WP2.2); this router's own snap LRU (and raw tile cache, if any)
+        is then taken out of that budget, so all of them together stay within `share`'s `cache_bytes`."""
+        if shared_cache and (share is None or share.prepared is None):
+            raise ValueError('shared_cache needs share, a router with prepared pages')
         raw_bytes = min(int(cache_bytes) // 4, max(tile['bytes'] for tile in store.tiles) * 3)
         super().__init__(store, params, cache_bytes=raw_bytes, **kwargs)
         self._lock = threading.RLock()  # one thread at a time per router; other routers run in parallel
         self._init_args = dict(library=library, pages=pages, cache_bytes=int(cache_bytes), kwargs=dict(kwargs))
+        self.prepared = None
         self.page_budget = int(cache_bytes) - raw_bytes
         if not (0 <= self.max_states <= NONE32 and store.n_tiles < NONE32 and self.cache.max_bytes >= 0):
             raise ValueError('invalid state limit, tile count or cache size')
@@ -437,15 +487,31 @@ class NativeTileRouter(TileRouter):
                                   or share.params != self.params):
             raise ValueError('share needs a router on the same store, sidecar and parameters')
         self.shared_with = share
-        self.prepared = (QueryPages(store, pages, self.params, self.page_budget, library=self.library,
-                                    profile=self.profile, share=share.prepared if share is not None else None)
-                         if pages is not None else None)
+        own_budget = self.page_budget
+        prepared = (QueryPages(store, pages, self.params, own_budget, library=self.library, profile=self.profile,
+                               share=share.prepared if share is not None else None, share_cache=shared_cache)
+                    if pages is not None else None)
+        if prepared is not None and not shared_cache:
+            prepared.cache.budget = own_budget
+        self.prepared = prepared
+        self.shares_cache = bool(shared_cache)
         if self.prepared and self.snap_mode == 'oracle':  # WP3: snap blocks (v2: native, GIL released)
             from .snap_pages import open_snap_pages
             self.snap_pages = open_snap_pages(self, pages, raw_bytes)
-            if self.snap_pages is not None:  # the raw tile cache is unused; the snap LRU is capped (8 MB)
+            if self.snap_pages is not None and not shared_cache:
+                # the raw tile cache is unused; the snap LRU is capped (8 MB)
                 self.cache.max_bytes = 0
                 self.page_budget += raw_bytes - self.snap_pages.budget
+            elif self.snap_pages is not None:
+                self.cache.max_bytes = 0
+        if shared_cache:
+            # one budget: this router's own LRUs (snap blocks, raw tiles) come out of the shared page budget
+            self._own_bytes = self.cache.max_bytes + (self.snap_pages.budget if self.snap_pages else 0)
+            with self.prepared.cache.lock:
+                if self.prepared.cache.budget - self._own_bytes < 0:
+                    raise ValueError('the shared page budget has no room for another thread router')
+                self.prepared.cache.budget -= self._own_bytes
+            weakref.finalize(self, _return_budget, self.prepared.cache, self._own_bytes)
         if self.prepared and self.prepared.bound_bytes and share is None:  # a shared graph is charged once
             self.page_budget -= self.prepared.bound_bytes + self.prepared.landmark_bytes
             self.library.opennav_tiles_bounds_v1.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t,
@@ -468,11 +534,26 @@ class NativeTileRouter(TileRouter):
                 self._unpack_buf.nbytes + self._swept_buf.nbytes + sum(b.nbytes for b in self._run_buffers[0])),
                 basis=_SCRATCH_BASIS)
 
+    @property
+    def page_budget(self):
+        """Bytes for prepared pages: the budget of this router's page cache (shared by thread routers made
+        with `shared_cache=True`), or, without prepared pages, this router's own."""
+        prepared = self.__dict__.get('prepared')
+        return prepared.cache.budget if prepared is not None else self._page_budget
+
+    @page_budget.setter
+    def page_budget(self, value):
+        prepared = self.__dict__.get('prepared')
+        if prepared is not None:
+            prepared.cache.budget = int(value)
+        else:
+            self._page_budget = int(value)
+
     def _register_native_ledger(self):
         led, key, prepared = self.ledger, id(self), self.prepared
         led.gauge('snap_index', (key, 'pages'), lambda: self.snap_pages.resident if self.snap_pages else 0)
         if prepared is not None:
-            led.set('pages', key, prepared.total_resident)
+            prepared.cache.ledger_update(led)
             if prepared.bound_bytes and self.shared_with is None:  # shared: counted on the owner's line
                 # One copy of the bound graph (WP1.1): the Rust `BoundsGraph` with its landmark table, as the
                 # library reports it (or the Python arrays without the v2 kernel); plus the weak component table.
@@ -498,19 +579,19 @@ class NativeTileRouter(TileRouter):
         swept, count = self._swept_buf, ct.c_size_t()
         while report.next != NONE32:
             if table is not None:
-                # resident cores: sweep in Rust until a tile needs loading (or the search ends)
-                _check(lib.opennav_tiles_v2_run_cores_v1(
-                    handle, table, len(table), alpha, beta, swept.ctypes.data, len(swept), ct.byref(count),
-                    ct.byref(report)), self.max_states)
+                # resident cores: sweep in Rust until a tile needs loading (or the search ends). The table is
+                # this router's; cores other threads evict meanwhile leave it when the call returns.
+                with prepared.native_cores():
+                    status = lib.opennav_tiles_v2_run_cores_v1(
+                        handle, table, len(table), alpha, beta, swept.ctypes.data, len(swept), ct.byref(count),
+                        ct.byref(report))
+                _check(status, self.max_states)
                 n = count.value
                 if n:
                     done = swept[:n].tolist()
                     touched.update(done)
                     self.last_sweeps += n
-                    lru = prepared.transit_cache
-                    for owner in done:  # the same recency updates as one `load_core` hit per sweep
-                        lru.move_to_end(('core', owner))
-                    prepared.transit_hits += n
+                    prepared.touch_cores(done)  # the same recency updates as one `load_core` hit per sweep
                     if n == len(swept) or report.next == NONE32:
                         continue
             owner = report.next
@@ -575,18 +656,23 @@ class NativeTileRouter(TileRouter):
         return endpoints
 
     # ------------------------------------------------------------------ threads (WP2.2)
-    def thread_router(self, cache_bytes=None, **overrides):
+    def thread_router(self, cache_bytes=None, *, shared_cache=False, **overrides):
         """A router for another thread: same package, sidecar, parameters and options, sharing this router's
         bound graph, landmarks and weak components (immutable after load; nothing is copied), with its own
-        page, transit, snap and tile caches and its own search workspace. `cache_bytes` (default: this
-        router's) budgets only those caches. Native calls release the GIL, so N thread routers route in
-        parallel in one process. A router itself is used by one thread at a time (calls from a second thread
-        wait), so give each thread its own."""
+        snap and tile caches and its own search workspace. Native calls release the GIL, so N thread routers
+        route in parallel in one process. A router itself is used by one thread at a time (calls from a second
+        thread wait), so give each thread its own.
+
+        Page cache: by default its own, budgeted by `cache_bytes` (default: this router's), so N threads hold N
+        budgets. With `shared_cache=True` it uses the owner's page cache (decoded pages, search cores, unpack
+        and detail blocks: one LRU, thread-safe), and its snap LRU comes out of the owner's budget: all routers
+        together stay within the owner's `cache_bytes` (WP2.2). `cache_bytes` then only sizes its snap LRU."""
         args = self._init_args
         kwargs = dict(args['kwargs'], **overrides)
+        owner = self.shared_with or self
         return NativeTileRouter(self.store, self.params, library=args['library'], pages=args['pages'],
                                 cache_bytes=args['cache_bytes'] if cache_bytes is None else int(cache_bytes),
-                                share=self.shared_with or self, **kwargs)
+                                share=owner, shared_cache=shared_cache, **kwargs)
 
     def route(self, origin, destination, departure, traffic: bool = True) -> TileRoute:
         with self._lock:
@@ -617,8 +703,11 @@ class NativeTileRouter(TileRouter):
                 return self.path_guard(self._search_v2(src, dst, cache))
             return self.path_guard(self._search(src, dst, cache))
         finally:
+            cache.close()
             if self.ledger is not None:  # query-local weighted pages are dropped with `cache`
-                self.ledger.set('pages', id(self), self.prepared.total_resident if self.prepared else 0)
+                self.ledger.set('pages', id(self), 0)
+                if self.prepared is not None:
+                    self.prepared.cache.ledger_update(self.ledger)
 
     def _search_v2(self, src, dst, cache):
         starts = self._endpoints(src, cache)

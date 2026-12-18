@@ -367,7 +367,7 @@ def _check_common(rep, trips=13):
     assert w["cpu_ms_all_trips"]["trips"] == trips and w["latency_ms_all_trips"]["trips"] == trips
     assert rep["checks"]["all_trips_denominators"]["ok"] and rep["per_trip"]["basis"] == "all trips (workload)"
     led = w["ledger"]
-    assert led["processes"] == (1 if w["workers"] == 1 else w["workers"] + 1)
+    assert led["processes"] == (1 if w["workers"] == 1 or w.get("worker_mode") == "threads" else w["workers"] + 1)
     assert all("runtime" in r["peak_lines"] for r in led["per_process"])
 
 
@@ -381,6 +381,56 @@ def test_measure_observe_only_never_passes(grid, tmp_path):
     assert not rep["checks"]["limits_enforced"]["ok"]
     rows = list(csv.reader(open(tmp_path / "out.csv")))
     assert rows[0] == ["id", "distance_m", "duration_s", "error"] and [r[0] for r in rows[1:]][:2] == ["t0", "t1"]
+
+
+def test_native_worker_threads_match_processes_bit_for_bit(grid, tmp_path):
+    """WP2.2: --worker-mode threads (one process, thread routers, one shared page cache) gives the same output
+    bits as one worker and as two worker processes, for every schedule, with per-thread CPU and the process's
+    file reads counted once."""
+    import ctypes as ct
+    from opennav.tiles import TileStore
+    from opennav.tiles.native import tile_library_path
+    from opennav.tiles.native_pages import prepare_pages
+    lib = tile_library_path()
+    if not lib.is_file() or not hasattr(ct.PyDLL(str(lib)), "opennav_tiles_v2_begin_v1"):
+        pytest.skip("build the native tile library first (native/tiles.md)")
+    pages = tmp_path / "pages"
+    prepare_pages(TileStore(grid / "pkg"), pages, fine_bounds=True, snap_index=True, transit_core=True)
+    common = ("--engine", "native-tiles", "--package", str(grid / "pkg"), "--pages", str(pages), "--trips",
+              str(grid / "trips.csv"), "--meter", "none", "--chunk", "2", "--cache-bytes", "400000")
+    shas, reps = {}, {}
+    for name, extra in (("one", ("--workers", "1")),
+                        ("processes", ("--workers", "2")),
+                        ("threads", ("--workers", "2", "--worker-mode", "threads")),
+                        ("threads-own", ("--workers", "2", "--worker-mode", "threads", "--thread-cache", "own")),
+                        ("threads-origin", ("--workers", "3", "--worker-mode", "threads", "--schedule", "origin")),
+                        ("threads-input", ("--workers", "2", "--worker-mode", "threads", "--schedule", "input"))):
+        report = tmp_path / "report.json"
+        if report.exists():
+            report.unlink()
+        _, rep = _measure(tmp_path, *common, *extra)
+        _check_common(rep)
+        shas[name], reps[name] = rep["workload"]["output_sha256"], rep
+    assert len(set(shas.values())) == 1, shas
+    w = reps["threads"]["workload"]
+    assert w["worker_mode"] == "threads" and w["ledger"]["processes"] == 1
+    assert w["threads"]["thread_cache"] == "shared" and w["threads"]["routers_on_cache"] == 2
+    stats = [s for s in w["router_stats"] if "worker" in s]
+    assert [s["worker"] for s in stats] == [0, 1] and all(s["thread"] for s in stats)
+    assert stats[1]["file_io_routing"]["bytes"] == 0 and "worker 0" in stats[1]["file_io_routing"]["scope"]
+    assert all(s["route_cpu_s"] is not None for s in stats)
+    assert reps["threads"]["bounds"]["loaded"] and reps["threads-own"]["workload"]["threads"]["thread_cache"] == "own"
+    assert sum(x["trips"] for x in reps["threads-origin"]["workload"]["schedule"]["workers"].values()) == 13
+
+
+def test_worker_threads_need_the_native_engine(grid, tmp_path):
+    report = tmp_path / "report.json"
+    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    p = subprocess.run([sys.executable, "-m", "opennav", "tiles", "measure", "--engine", "tiles", "--package",
+                        str(grid / "pkg"), "--trips", str(grid / "trips.csv"), "--meter", "none", "--workers", "2",
+                        "--worker-mode", "threads", "--report", str(report)],
+                       capture_output=True, text=True, env=env, cwd=ROOT, timeout=600)
+    assert p.returncode != 0 and "native-tiles" in p.stderr and not report.exists()
 
 
 def test_measure_monolith_in_process(grid, tmp_path):

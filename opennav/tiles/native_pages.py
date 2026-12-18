@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import ctypes as ct
 from dataclasses import asdict
 import hashlib
@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 import warnings
 import weakref
@@ -1117,6 +1118,136 @@ def _digests(index):
         ('manifest_hash', index.get('manifest_hash')),)
 
 
+#: Eviction orders of `PageCache` (`OPENNAV_PAGE_EVICTION`). 'pages-first' (the default, the order before WP2.2):
+#: every unpinned decoded page goes before any transit entry, so a hot origin page goes before a cold search core
+#: or unpack block (review round 1, WP1.4). 'lru': the least recently used entry of either kind goes first.
+#: Measured (docs/multistate-results.md section 13): neither order reads fewer bytes in every setting (lru: fewer
+#: under the OD schedule on the multi-state package, more on Atlanta G6 and in input order), so the default is kept.
+EVICTION_POLICIES = ('pages-first', 'lru')
+
+
+def _eviction_policy(policy=None):
+    policy = policy or os.environ.get('OPENNAV_PAGE_EVICTION', '').strip().lower() or 'pages-first'
+    if policy not in EVICTION_POLICIES:
+        raise ValueError(f'OPENNAV_PAGE_EVICTION must be one of {EVICTION_POLICIES}, not {policy!r}')
+    return policy
+
+
+class PageCache:
+    """Decoded pages and transit pieces (search cores, v1 unpack chunks, detail and unpack blocks) kept between
+    queries under one byte budget: one per router, or one shared by a router and its thread routers
+    (`NativeTileRouter.thread_router(shared_cache=True)`, WP2.2), so N threads hold one budget, not N.
+
+    The budget covers this cache plus the query-local bytes of every live query on it (`queries`: weighted
+    pages, and decoded pages a query holds that the cache no longer does). A query's pages are pinned: no
+    thread evicts them while that query runs.
+
+    Threads: every read or change of the LRUs, the byte counts, the live queries' pages and the users' core
+    tables happens under `lock`. File reads, digests and decoding happen outside it (they release the GIL), so
+    two threads read different pieces at once. If two threads miss the same piece, both read it and the second
+    admission keeps the first copy (`duplicate_reads`). Nothing a native call reads is freed under it: a query
+    holds Python references to its pages, cores and blocks, and each user's core table (`QueryPages.core_table`,
+    read by `opennav_tiles_v2_run_cores_v1`) is changed only by its own thread, or by another thread while the
+    owner is not inside a native call (see `QueryPages.native_cores`)."""
+
+    def __init__(self, budget, policy=None):
+        self.lock = threading.RLock()
+        self.budget = int(budget)
+        self.policy = _eviction_policy(policy)
+        self.decoded = OrderedDict()        # owner -> decoded page columns
+        self.transit_cache = OrderedDict()  # (kind, key) -> (size, value)
+        self.resident = 0                   # bytes of `decoded`
+        self.transit_resident = 0           # bytes of `transit_cache`
+        self._clock = 0
+        self._used = {}                     # 'lru': ('page', owner) or a transit key -> last use
+        self.users = weakref.WeakSet()      # QueryPages on this cache (each with its own core table)
+        self.queries = []                   # live `_QueryCache`s of every user
+        self.duplicate_reads = 0
+        self.ledger_key = ('page_cache', id(self))
+
+    @property
+    def total(self):
+        return self.resident + self.transit_resident
+
+    @property
+    def shared(self):
+        return len(self.users) > 1
+
+    def touch_page(self, owner):
+        """Mark decoded page `owner` used now (caller holds `lock`)."""
+        self.decoded.move_to_end(owner)
+        if self.policy == 'lru':
+            self._clock += 1
+            self._used[('page', owner)] = self._clock
+
+    def touch_transit(self, key):
+        """Mark transit entry `key` used now (caller holds `lock`); False if it is no longer cached."""
+        if key not in self.transit_cache:
+            return False
+        self.transit_cache.move_to_end(key)
+        if self.policy == 'lru':
+            self._clock += 1
+            self._used[key] = self._clock
+        return True
+
+    def put_page(self, owner, columns, size):
+        self.decoded[owner] = columns
+        self.resident += size
+        self.touch_page(owner)
+
+    def put_transit(self, key, size, value, by):
+        self.transit_cache[key] = (size, value)
+        self.transit_resident += size
+        self.touch_transit(key)
+        if key[0] == 'core':
+            by.adopt_core(key[1], value)
+
+    def pinned(self, extra=()):
+        """Pages no eviction may take: every live query's pages, plus `extra`."""
+        out = set(extra)
+        for query in self.queries:
+            out.update(query.pages)
+        return out
+
+    def query_bytes(self):
+        """Query-local bytes of every live query (counted against the budget besides the cache)."""
+        return sum(query.extra_bytes() for query in self.queries)
+
+    def trim(self, available, by, pinned=()):
+        """Evict until the cache holds at most `available` bytes. `by`: the `QueryPages` asking (its own core
+        table is updated now; other users' as soon as they are outside native calls)."""
+        available = max(0, available)
+        if self.total <= available:
+            return
+        pins = self.pinned(pinned) if self.decoded else ()
+        lru = self.policy == 'lru'
+        while self.total > available:
+            victim = next((o for o in self.decoded if o not in pins), None) if self.decoded else None
+            if victim is not None and lru and self.transit_cache:
+                oldest = next(iter(self.transit_cache))
+                if self._used.get(oldest, 0) < self._used.get(('page', victim), 0):
+                    victim = None   # the transit entry was used longer ago than any unpinned page
+            if victim is not None:
+                self.decoded.pop(victim)
+                self._used.pop(('page', victim), None)
+                self.resident -= by.pages[victim][1]
+                by.evictions += 1
+            elif self.transit_cache:
+                key, (size, value) = self.transit_cache.popitem(last=False)
+                self._used.pop(key, None)
+                if key[0] == 'core':
+                    for user in list(self.users):
+                        user.drop_core(key[1], value, now=user is by)
+                self.transit_resident -= size
+                by.transit_evictions += 1
+            else:
+                break
+
+    def ledger_update(self, ledger):
+        if ledger is not None:
+            ledger.set('pages', self.ledger_key, self.total)
+
+
 # Read-only state a thread router takes from the router it was made from (`NativeTileRouter.thread_router`).
 _SHARED_FIELDS = ('bound_bytes', 'bound_memory_bytes', 'bounds_f32', 'bounds_skipped', 'landmarks_skipped',
                   'landmarks', 'landmark_bytes', 'n_groups', 'bounds_handle', 'components',
@@ -1124,10 +1255,14 @@ _SHARED_FIELDS = ('bound_bytes', 'bound_memory_bytes', 'bounds_f32', 'bounds_ski
 
 
 class QueryPages:
-    def __init__(self, store, directory, params, budget, library=None, profile=None, share=None):
+    def __init__(self, store, directory, params, budget, library=None, profile=None, share=None,
+                 share_cache=False):
         """`share`: a `QueryPages` of the same sidecar (another thread's router): its bound graph, landmarks and
-        weak components are used as they are (immutable after load), not loaded again; everything else
-        (caches, streams, the core table) is this object's own."""
+        weak components are used as they are (immutable after load), not loaded again; streams, counters and the
+        core table are this object's own. `share_cache`: also use `share`'s `PageCache` (one LRU and one
+        budget for both; WP2.2) instead of a cache of its own."""
+        if share_cache and share is None:
+            raise ValueError('share_cache needs share')
         self.directory = Path(directory)
         try:
             index = json.loads((self.directory / 'index.json').read_text())
@@ -1173,14 +1308,20 @@ class QueryPages:
         self.budget = budget
         self.tiles = store.tiles
         self._cw_vec = np.ascontiguousarray(_vec(params.class_weight), dtype=np.float64)
+        # Counters are this object's (one thread's): reads it made, hits it had, evictions it caused.
         self.reads = self.bytes_read = 0
-        self.decoded = OrderedDict()
-        self.resident = self.hits = self.evictions = 0
-        self.transit_cache = OrderedDict()
-        # Pointer to each resident search core's page (null otherwise), so the kernel can sweep a run of
-        # resident cores without a round trip per sweep. Kept in step with `transit_cache`.
+        self.hits = self.evictions = 0
+        self.cache = share.cache if share_cache else PageCache(budget)
+        self.cache.users.add(self)
+        # Pointer to each search core this object holds (null otherwise), so the kernel can sweep a run of
+        # resident cores without a round trip per sweep. Only cached cores are entered; `_core_refs` holds them
+        # alive while the table points at them, so another thread's eviction never frees a core under a native
+        # call of this one (it is dropped from this table when this thread is outside native calls).
         self.core_table = (ct.c_void_p * store.n_tiles)() if self.transit_entries is not None else None
-        self.transit_resident = self.transit_reads = self.transit_bytes_read = 0
+        self._core_refs = {}
+        self._core_dropped = []
+        self._in_native = False
+        self.transit_reads = self.transit_bytes_read = 0
         self.transit_hits = self.transit_evictions = 0
         self.detail_reads = self.detail_hits = 0
         self._details_stream = None
@@ -1338,27 +1479,31 @@ class QueryPages:
     def _admit_many(self, items, admit):
         """Keep checked pieces `[(key, size, value)]` in the transit LRU while the budget allows."""
         total = sum(size for _, size, _ in items)
-        available, pinned = admit(total)
-        if total <= available:
-            self.trim(available - total, pinned=pinned)
-        for key, size, value in items:
-            if self.resident + self.transit_resident + size <= available:
-                self.transit_cache[key] = (size, value)
-                self.transit_resident += size
+        cache = self.cache
+        with cache.lock:
+            available, pinned = admit(total)
+            if total <= available:
+                cache.trim(available - total, self, pinned=pinned)
+            for key, size, value in items:
+                if key in cache.transit_cache:  # another thread admitted it meanwhile
+                    cache.duplicate_reads += 1
+                elif cache.total + size <= available:
+                    cache.put_transit(key, size, value, self)
 
     def details(self, owner, columns, blocks, admit):
         """{block: (edge keys, lengths)} for detail blocks `blocks` of compact page `owner` (`columns`, already
         checked). `admit(size)` makes room and returns (available bytes, pinned pages)."""
         out, missing = {}, []
-        cache = self.transit_cache
-        for block in blocks:
-            hit = cache.get(('detail', (owner, block)))
-            if hit is None:
-                missing.append(block)
-            else:
-                cache.move_to_end(('detail', (owner, block)))
-                self.detail_hits += 1
-                out[block] = hit[1]
+        lru = self.cache
+        with lru.lock:
+            for block in blocks:
+                hit = lru.transit_cache.get(('detail', (owner, block)))
+                if hit is None:
+                    missing.append(block)
+                else:
+                    lru.touch_transit(('detail', (owner, block)))
+                    self.detail_hits += 1
+                    out[block] = hit[1]
         if not missing:
             return out
         edges = int(self.tiles[owner]['edges'])
@@ -1391,20 +1536,21 @@ class QueryPages:
         """{(owner, block): checked bytes (an aligned u8 array)} for `requests`, a list of (owner, compact core of
         that tile, sorted block ids). Missing blocks are read in runs of consecutive blocks and admitted once."""
         out = {}
-        cache = self.transit_cache
+        lru = self.cache
         items = []
         stream = None
         for owner, core, blocks in requests:
             missing = []
-            for block in blocks:
-                key = ('ublock', (owner, block))
-                hit = cache.get(key)
-                if hit is None:
-                    missing.append(block)
-                else:
-                    cache.move_to_end(key)
-                    self.transit_hits += 1
-                    out[(owner, block)] = hit[1]
+            with lru.lock:
+                for block in blocks:
+                    key = ('ublock', (owner, block))
+                    hit = lru.transit_cache.get(key)
+                    if hit is None:
+                        missing.append(block)
+                    else:
+                        lru.touch_transit(key)
+                        self.transit_hits += 1
+                        out[(owner, block)] = hit[1]
             if not missing:
                 continue
             if missing[0] < 0 or missing[-1] >= len(core.ub_size):
@@ -1441,9 +1587,77 @@ class QueryPages:
             self._admit_many(items, admit)
         return out
 
+    # The cache's state, under the names it had when each `QueryPages` kept its own.
+    @property
+    def decoded(self):
+        return self.cache.decoded
+
+    @property
+    def transit_cache(self):
+        return self.cache.transit_cache
+
+    @property
+    def resident(self):
+        return self.cache.resident
+
+    @property
+    def transit_resident(self):
+        return self.cache.transit_resident
+
     @property
     def total_resident(self):
-        return self.resident + self.transit_resident
+        return self.cache.total
+
+    # ---- this object's core table (read by `opennav_tiles_v2_run_cores_v1` in this object's thread only)
+    def adopt_core(self, owner, core):
+        """Enter cached core `core` in this object's table (caller holds the cache lock)."""
+        if self._core_refs.get(owner) is not core:
+            self._core_refs[owner] = core
+            self.core_table[owner] = ct.addressof(core.page)
+
+    def drop_core(self, owner, core, now):
+        """`core` left the cache (caller holds the cache lock). Leave the table now if this object's thread is
+        not inside a native call (`now`, or `_in_native` false: under the lock and the GIL it cannot enter one
+        meanwhile), else when that call returns (`native_cores`)."""
+        if self._core_refs.get(owner) is not core:
+            return
+        if now or not self._in_native:
+            self.core_table[owner] = None
+            del self._core_refs[owner]
+        else:
+            self._core_dropped.append((owner, core))
+
+    @contextmanager
+    def native_cores(self):
+        """Around a native call that reads `core_table`: no other thread changes the table meanwhile; cores they
+        evict leave it when the call returns."""
+        lock = self.cache.lock
+        with lock:
+            self._in_native = True
+        try:
+            yield self.core_table
+        finally:
+            with lock:
+                self._in_native = False
+                dropped, self._core_dropped = self._core_dropped, []
+                for owner, core in dropped:
+                    self.drop_core(owner, core, True)
+
+    def touch_cores(self, owners):
+        """Recency of cores the kernel just swept from the table: the same as one `load_core` hit each."""
+        cache = self.cache
+        with cache.lock:
+            lru, used = cache.transit_cache, (cache._used if cache.policy == 'lru' else None)
+            clock = cache._clock
+            for owner in owners:
+                key = ('core', owner)
+                if key in lru:  # another thread may have evicted it (this table still held it)
+                    lru.move_to_end(key)
+                    if used is not None:
+                        clock += 1
+                        used[key] = clock
+            cache._clock = clock
+        self.transit_hits += len(owners)
 
     def has_transit(self, owner):
         return self.transit_entries is not None and self.transit_entries[owner] is not None
@@ -1478,46 +1692,54 @@ class QueryPages:
         return dijkstra(augmented, indices=count)[self.lookup]
 
     def trim(self, available, pinned=()):
-        available = max(0, available)
-        while self.resident + self.transit_resident > available:
-            victim = next((o for o in self.decoded if o not in pinned), None)
-            if victim is not None:
-                self.decoded.pop(victim)
-                self.resident -= self.pages[victim][1]
-                self.evictions += 1
-            elif self.transit_cache:
-                (kind, owner), (size, _) = self.transit_cache.popitem(last=False)
-                if kind == 'core':
-                    self.core_table[owner] = None
-                self.transit_resident -= size
-                self.transit_evictions += 1
-            else:
-                break
+        """Evict cached entries until the cache holds at most `available` bytes; never a page of a live query,
+        nor one in `pinned`."""
+        with self.cache.lock:
+            self.cache.trim(available, self, pinned=pinned)
+
+    @staticmethod
+    def _available(available):
+        """`available` is a byte count or a function returning one now (it is read under the cache lock, after
+        the file read, when other threads may have changed what the budget has room for)."""
+        return available() if callable(available) else available
 
     def load(self, stream, owner, available, pinned=()):
-        if owner in self.decoded:
-            self.decoded.move_to_end(owner)
-            self.hits += 1
-            return self.decoded[owner]
+        cache = self.cache
+        with cache.lock:
+            columns = cache.decoded.get(owner)
+            if columns is not None:
+                cache.touch_page(owner)
+                self.hits += 1
+                return columns
         if stream is None:
             stream = self._get_pages_stream()
         size = self.pages[owner][1]
         columns = _columns(stream, owner, self.pages)
         self.reads += 1
         self.bytes_read += size
-        if size <= available:
-            self.trim(available - size, pinned=pinned)
-            if self.resident + self.transit_resident + size <= available:
-                self.decoded[owner] = columns
-                self.resident += size
+        with cache.lock:
+            if owner in cache.decoded:  # another thread loaded it meanwhile: keep one copy
+                cache.duplicate_reads += 1
+                cache.touch_page(owner)
+                return cache.decoded[owner]
+            available = self._available(available)
+            if size <= available:
+                cache.trim(available - size, self, pinned=pinned)
+                if cache.total + size <= available:
+                    cache.put_page(owner, columns, size)
         return columns
 
     def _load_transit_chunk(self, owner, slot_idx, kind, available, pinned=()):
         key = (kind, owner)
-        if key in self.transit_cache:
-            self.transit_cache.move_to_end(key)
-            self.transit_hits += 1
-            return self.transit_cache[key][1]
+        cache = self.cache
+        with cache.lock:
+            hit = cache.transit_cache.get(key)
+            if hit is not None:
+                cache.touch_transit(key)
+                self.transit_hits += 1
+                if kind == 'core':
+                    self.adopt_core(owner, hit[1])
+                return hit[1]
         entry = self.transit_entries[owner][slot_idx]
         offset, size, digest = entry
         stream = self._get_transit_stream()
@@ -1532,13 +1754,19 @@ class QueryPages:
         self.transit_bytes_read += size
         obj = (_TransitCoreEntry(header, data, layout, size, self.compact) if kind == 'core'
                else _UnpackColumns(data, layout))
-        if size <= available:
-            self.trim(available - size, pinned=pinned)
-            if self.resident + self.transit_resident + size <= available:
-                self.transit_cache[key] = (size, obj)
+        with cache.lock:
+            hit = cache.transit_cache.get(key)
+            if hit is not None:  # another thread loaded it meanwhile: keep one copy
+                cache.duplicate_reads += 1
+                cache.touch_transit(key)
                 if kind == 'core':
-                    self.core_table[owner] = ct.addressof(obj.page)
-                self.transit_resident += size
+                    self.adopt_core(owner, hit[1])
+                return hit[1]
+            available = self._available(available)
+            if size <= available:
+                cache.trim(available - size, self, pinned=pinned)
+                if cache.total + size <= available:
+                    cache.put_transit(key, size, obj, self)
         return obj
 
     def load_core(self, owner, available, pinned=()):

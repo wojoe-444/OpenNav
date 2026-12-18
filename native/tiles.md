@@ -360,11 +360,27 @@ The tiled library is loaded with `ctypes.CDLL`, so every native call releases th
     - A thread router keeps the owner's `QueryPages` alive, so the owner can be dropped first.
     - `NativeTileRouter(..., share=other)` is the same constructor. It refuses another store, sidecar or
       parameter set.
-- **Not shared yet:** the page caches. Each thread router has its own LRU, so N threads hold N page budgets.
-  A cache shared across threads would need a native, thread-safe LRU with pinned entries. WP1.4's native LRU /
-  chunk I/O is still open.
-- **Counters:** `fileio.STATS` / `BY_FILE` and the `_QueryCache` counters are plain Python integers. With threads
-  they may lose increments. This affects measurement totals only, never routes.
+- **Shared page cache (WP2.2):** `thread_router(shared_cache=True)` (or `NativeTileRouter(..., share=owner,
+  shared_cache=True)`) uses the owner's `PageCache` (`opennav/tiles/native_pages.py`): decoded pages, search
+  cores, v1 unpack chunks, detail and unpack blocks in one LRU with one budget. The thread router's own snap LRU
+  (and raw tile cache, if any) is taken out of that budget while it lives, so all routers together stay within
+  the owner's `cache_bytes`. Without `shared_cache`, each thread router has its own LRU and budget, as before.
+  - It is Python with one `RLock`, held for bookkeeping only. File reads, SHA-256 and decoding run outside it
+    and release the GIL, so two threads read different pieces at once. If both miss the same piece, the
+    second admission keeps the first copy (`PageCache.duplicate_reads`).
+  - The budget covers the cache plus every live query's own bytes (weighted pages, and decoded pages it holds
+    that the cache does not). Every live query's pages are pinned against eviction by any thread.
+  - **Core tables stay per router.** `opennav_tiles_v2_run_cores_v1` reads a router's `core_table` with the GIL
+    released. Each `QueryPages` enters only cores it holds a Python reference to (`_core_refs`). When another
+    thread evicts a core, it leaves this table at once if this router is outside native calls, and otherwise
+    when the call returns (`QueryPages.native_cores`). So a native call never reads a freed core. The cost is
+    one extra round trip the first time a router meets a core that another thread loaded.
+  - Nothing else a native call reads can be freed by another thread: a query holds references to its pages,
+    weights, cores and unpack blocks; workspaces, run buffers and snap handles are per router.
+  - Eviction order: `OPENNAV_PAGE_EVICTION=pages-first` (default, unchanged) or `lru` (the least recently
+    used entry of either kind). Neither reads fewer bytes everywhere: see docs/multistate-results.md section 13.
+- **Counters:** `fileio.STATS` / `BY_FILE` and the `Ledger` are updated under locks (thread-safe since WP2.2).
+  Per-`QueryPages` counters (`reads`, `hits`, `evictions`, ...) are one thread's own.
 
 **Measured** (`python -m benchmarks.multistate threads ms2-pkg <v2 sidecar> g7a-trips.csv OUT --threads 1 2
 --limit 600`, 150 MB per router, shared Windows host, two runs each). Every run's outcomes were identical to
