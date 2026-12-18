@@ -25,8 +25,14 @@ charge the file cache ([measurement.md](measurement.md)).
   v3 cores of #136, sidecar prepared in the VM), **all 100,000 trips run within every G9 limit, cold and warm**:
   98,901 routed, 0 state-limit errors, **route wall 1,841 s cold and 1,720 s warm**, **`memory.peak` 779.6 MB and
   730.8 MB**, 0 OOM kills, swap 0. Routes are identical to the Windows runs. G8 passes there (*estimate*, VM device
-  counter: 0.23 of the budget). The setup deviates from wsl-host.md in four stated ways (section 11); whether it
-  counts as the G9 pass is the owner's decision.
+  counter: 0.23 of the budget). The setup deviates from wsl-host.md in four stated ways (section 11).
+- **Conforming run, no recipe deviations** (section 11, last subsection): the same commit, sidecar and settings on
+  the exact wsl-host.md recipe (delegated cgroup with `io`, cpuset pin to 2 CPUs, `read_ahead_kb=128`,
+  `drop_caches` before cold; root via `wsl -u root`). **G9 passes cold and warm**: 98,901 routed, 0 state-limit
+  errors, **route wall 1,654 s cold and 1,622 s warm**, **`memory.peak` 724.4 MB and 678.9 MB**, 0 OOM kills, swap
+  0, every report check ok. **G8 passes, measured from `io.stat`**: 1.96 MB per trip physical, 0.24 of the budget.
+  Output identical to the earlier runs. The host was not idle (about 19 % median CPU outside the VM, mostly a
+  second Hyper-V VM; a game ran during the last 3.7 min of the warm run); that can only lengthen wall times.
 
 ## 1. Host and commits
 
@@ -339,6 +345,17 @@ VM's device counter, which includes the load phase and nothing else ran in the V
 Linux CI, 1.07-1.09). The reads average 47 KiB, not 256 KiB; even at the 40 KiB rate (about 120 MB/s, budget 60 MB/s)
 the required 54 MB/s fits, narrowly.
 
+**Measured from `io.stat` (conforming run, section 11).** The disk rate was measured again before the run (256 KiB,
+QD1, O_DIRECT on `snap.bin`: 445.8 / 455.4 MB/s, mean **451 MB/s**, budget **225.5 MB/s**). The cgroup's
+`io.stat` over the routing phase gives:
+
+| Run | physical bytes per trip (`io.stat`, routing phase) | required at 27.78 trips/s | ÷ budget |
+|---|---:|---:|---:|
+| conforming cold, 100,000 trips | 1.955 MB (195.50 GB, 4.08 M reads of 46.8 KiB) | 54.3 MB/s | **0.241** |
+| conforming warm, 100,000 trips | 1.957 MB | 54.4 MB/s | **0.241** |
+
+Physical ÷ logical = 1.093. **G8 passes, measured.**
+
 On the Windows sidecar (0.05° free-flow bounds, v2) **G8 fails** on both kernels (*estimate*): 1.12x the budget on
 the new kernel over the full 100,000 trips (the 2,000-trip sample overstates it, because a small sample warms the
 cache less); 89 % of those bytes are `transit.bin` blocks of long trips.
@@ -478,20 +495,101 @@ Cold: every data file dropped from the page cache first; warm: right after cold.
   holds (100,000 trips cold and warm, route wall ≤ 3,600 s, `memory.peak` ≤ 1,000,000,000 B, swap 0, 0 OOM kills,
   failures counted, coverage gaps listed in section 10).
 - It deviates from wsl-host.md's recipe in four stated ways (CPU quota instead of a cpuset pin, readahead 8192,
-  cold by `fadvise`, no `io.stat`). Readahead 8192 makes the peak conservative. Whether the setup counts as the G9
-  pass is **the owner's call**; nothing here was certified by CI.
+  cold by `fadvise`, no `io.stat`). Readahead 8192 makes the peak conservative. The conforming run below removes
+  all four; nothing here was certified by CI.
 - The host was shared during the runs (a game, other agents' sessions), so wall times may be pessimistic, not
   optimistic.
 
 
 
-## 12. What remains for a qualifying G9 pass
+### Conforming run: the wsl-host.md recipe with no deviations (18 Dec 2026)
 
-1. **The owner's ruling on the WSL2 runs (section 11).** They meet every G9 limit on the qualifying meter, with four
-   stated deviations from wsl-host.md: a CPU quota rather than a cpuset pin, readahead 8192, cold by `fadvise`, and
-   no `io.stat` (so G8 rests on the VM device counter). Removing them needs sudo in the VM: the delegated
-   `opennav-measure` group with `+io`, `read_ahead_kb=128` and `drop_caches`, then the same `full` step. That would
-   also give G8 from `io.stat`.
+Same commit (`de32cda`; nothing that affects routing changed up to `52fe2b0`), the same v3 sidecar, trips and
+settings as above (`--workers 2 --worker-mode threads --thread-cache shared --cache-bytes 200000000 --chunk 500
+--schedule od --cpus 2 --memory-max 1000000000 --target-peak 1000000000 --require-bounds`, `MALLOC_ARENA_MAX=2
+OPENNAV_MALLOC_TRIM=500`). The four deviations are removed:
+
+| wsl-host.md item | User-scope runs above | This run |
+|---|---|---|
+| meter | `cgroup-self` in a systemd user scope | `--meter cgroup --cgroup-parent /sys/fs/cgroup/opennav-measure` (delegated group, launcher in `launcher/`) |
+| CPU | `cpu.max` quota only | **cpuset pin `0-1`** plus `cpu.max 200000 100000` (read back) |
+| readahead | 8192 | **`read_ahead_kb=128`** on `sdd` (the report reads back 128) |
+| cold | `posix_fadvise(DONTNEED)` per file | **`sync; echo 3 > /proc/sys/vm/drop_caches`** (page cache 96 MB after it; `fincore`: 0 bytes of the sidecar cached) |
+| physical reads (G8) | VM device counter | **the group's `io.stat`**, routing phase (io controller delegated) |
+
+**Root** came from the Windows side with `wsl.exe -d Ubuntu-24.04 -u root` (owner-approved root setup inside the
+distro), not `sudo`. It was used for the delegation, readahead and `drop_caches` only, and it ran once through
+[`benchmarks/national/wsl-conform-root.sh`](../benchmarks/national/wsl-conform-root.sh). A helper,
+[`wsl-dropctl.sh`](../benchmarks/national/wsl-dropctl.sh), ran in its own `wsl -u root` session. The run itself
+is [`wsl-conform.sh`](../benchmarks/national/wsl-conform.sh), started with `NO_IDLE_WAIT=1`. The delegated group
+was left in place.
+
+| | **cold** | **warm** |
+|---|---:|---:|
+| meter | `linux-cgroup-v2`, **qualifying**, mode `create` | same |
+| limits read back | `memory.max` 999,997,440, `memory.swap.max` 0, `cpu.max 200000 100000`, **`cpuset 0-1`**; no setup notes | same |
+| routed | **98,901 / 100,000** | 98,901 / 100,000 |
+| errors | `NoRouteError` 993, `SnapError` 106, **`SearchLimitError` 0** | same |
+| **route wall** | **1,654.4 s** (total 1,657.5 s) | **1,622.3 s** (total 1,625.0 s) |
+| latency mean / p50 / p95 / **p99** / max | 33.3 / 14.5 / 118.9 / **227.2** / 2,591 ms | 32.7 / 14.5 / 116.3 / **222.5** / 1,988 ms |
+| CPU per trip, all trips (thread CPU) | 19.75 ms (p99 136.3) | 19.56 ms (p99 133.5) |
+| CPU of the group / CPUs used / throttled periods | 1,983 s / 1.20 / 0 | 1,964 s / 1.21 / 0 |
+| **`memory.peak`** | **724.4 MB** | **678.9 MB** |
+| at the highest sample: anon / file | 670.9 / 34.6 MB | 672.3 / 4.2 MB |
+| OOM kills / reclaim at the limit / swap | 0 / 0 / 0 (limit not binding) | 0 / 0 / 0 |
+| ledger at peak / after warm-up | −16.7 % / **+12.8 %** (pass) | −16.8 % / **+6.9 %** (pass) |
+| logical bytes per trip | 1.79 MB (pages 0.77, transit 0.53, tile reads 0.24, details 0.18, snap 0.08) | 1.79 MB |
+| **physical reads (`io.stat`, routing)** | **195.50 GB, 1.955 MB/trip**, 4.08 M reads | **195.70 GB, 1.957 MB/trip** |
+| G8: required / budget / ratio | 54.3 / 225.5 MB/s / **0.241** | 54.4 / 225.5 MB/s / **0.241** |
+| balance (CPU max / mean) | 1.021 | 1.019 |
+| output SHA-256 (measure) / CSV SHA-256 | `837dacb2…7d41d` / `1e7536b5…6632` | identical |
+| report | **every check ok** (`io_within_disk_budget` included); "pass (qualifying cgroup v2 measurement)" | same |
+
+- **Validation** (`validate_output` against the trips' first six columns): 98,901 distinct successes, 0 implausible,
+  0 problems; scope **national** (1,050 cells, lat 24.40-49.42, lon −124.42 to −66.90, longest 4,585 km). The CSVs
+  are byte-identical to the user-scope runs above (`1e7536b5…`; 0 of 100,000 rows differ), so the routes also match
+  the Windows runs.
+- **Compared with the user-scope runs**, `memory.peak` is 55 MB lower cold (724.4 vs 779.6) and 52 MB lower warm.
+  Readahead 128 removes most of the file cache: 34.6 vs 63.1 MB at the highest sample. Route wall is 10 % lower cold
+  (1,654 vs 1,841 s) and 6 % lower warm. Physical reads per trip are the same (1.955 vs 1.95 MB by the device
+  counter), so the device counter used above was a fair stand-in.
+
+**Host load (measured, not idle).** The owner asked for the runs to start without waiting for an idle host.
+[`host-sampler.ps1`](../benchmarks/national/host-sampler.ps1) logged the Windows host every 30 s. It recorded total
+CPU, the WSL VM's share (`vmmemWSL`) and the rest ("others", as a percentage of the 16 logical CPUs):
+
+| Window | others: mean / median / p90 / max | WSL VM mean | game processes |
+|---|---:|---:|---|
+| cold (16:28:46-16:55:42) | 25.1 / 19.0 / 38 / 54 % | 9.1 % | none |
+| warm (16:56:44-17:23:05) | 23.5 / 19.0 / 41 / 52 % | 9.2 % | `javaw` from 17:19:24 (the last 3.7 min) |
+
+- **A second Hyper-V VM.** About 14 % of the host (some 2 CPUs) was taken all the time by a Hyper-V VM that is not
+  the WSL VM (`vmmem` and its `vmwp`). `vmcompute` started it at boot on 17 Dec, and its owner is not visible
+  without admin rights. The rest was Defender (`msmpeng`) scans, `node`, OneDrive and the T3 app.
+- **The warm run's tail.** A game ran during the last 3.7 min of the warm run.
+- **Effect on the results.** Contention can only lengthen wall time and latency. It cannot lower `memory.peak` or
+  bytes per trip, so both runs' passes hold. The cold run had no game running.
+- **Disk.** The VHDX is on the same NVMe as the host. The host's total disk rate was a mean of 124 / 122 MB/s during
+  the cold and warm runs, against the run's own 118 / 121 MB/s by `io.stat`, and a 2-10 MB/s median / p90 in the
+  48 min before them. So little disk traffic came from outside the run.
+
+**Verdict.** On the owner-accepted qualifying host (WSL2 VM on Hyper-V) with the wsl-host.md recipe, **G9 passes**:
+- 100,000 trips cold and warm;
+- route wall 1,654 / 1,622 s, within 3,600 s;
+- `memory.peak` 724.4 / 678.9 MB, within 1,000,000,000 B;
+- swap 0 and 0 OOM kills;
+- failures counted (1,099: 993 unreachable, 106 unsnappable, 0 state limit);
+- coverage gaps listed in section 10.
+
+**G8 passes**, measured from `io.stat` at 0.24 of the budget. **No recipe deviation remains.** Two caveats stay
+stated: the host was shared during the runs, and nothing ran on CI.
+
+## 12. What remains
+
+1. **Done: the recipe deviations.** The conforming run (section 11, last subsection) follows wsl-host.md with no
+   deviation. G9 and G8 both pass there, with G8 measured from `io.stat`. What stays stated is the shared host: a
+   second Hyper-V VM took about 14 % of the host throughout, and a game ran for the warm run's last 3.7 min. A rerun
+   on an idle host could only shorten the wall times.
 2. **CI or a second host.** Nothing at national scale ran on Linux CI: the package (42.9 GB) and sidecar (28 GB)
    do not fit a hosted runner without moving them.
 3. **#135.** Sidecars are tied to the OS that prepared them (`time_key`). The Windows proxy was therefore not rerun
@@ -532,3 +630,6 @@ Tools added with this page:
 - `reach.py`: classifies failed trips by reachability from a hub.
 - `fragments.py`: checks endpoints against the monolithic oracle on a local clip.
 - `wsl-g9.sh`: the WSL2 copy, prepare, sample and full steps of section 11.
+- `wsl-conform.sh`, `wsl-conform-root.sh`, `wsl-dropctl.sh`: the conforming run of section 11 (root via
+  `wsl -u root`).
+- `host-sampler.ps1`: Windows host load every 30 s during a run.
