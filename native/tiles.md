@@ -444,9 +444,11 @@ The tiled library is loaded with `ctypes.CDLL`, so every native call releases th
       parameter set.
 - **Shared page cache (WP2.2):** `thread_router(shared_cache=True)` (or `NativeTileRouter(..., share=owner,
   shared_cache=True)`) uses the owner's `PageCache` (`opennav/tiles/native_pages.py`): decoded pages, search
-  cores, v1 unpack chunks, detail and unpack blocks in one LRU with one budget. The thread router's own snap LRU
-  (and raw tile cache, if any) is taken out of that budget while it lives, so all routers together stay within
-  the owner's `cache_bytes`. Without `shared_cache`, each thread router has its own LRU and budget, as before.
+  cores, v1 unpack chunks, detail and unpack blocks in one LRU with one budget. With snap.bin v2 it also uses
+  the owner's snap LRU (review 2 WP-C: `opennav_snap_v2_open_shared`, one budget and one copy of each block;
+  scratch and read counters stay per reader). A thread router's own LRUs (a v1 snap LRU, the raw tile cache, if
+  any) are taken out of that budget while it lives, so all routers together stay within the owner's
+  `cache_bytes`. Without `shared_cache`, each thread router has its own LRU and budget, as before.
   - It is Python with one `RLock`, held for bookkeeping only. File reads, SHA-256 and decoding run outside it
     and release the GIL, so two threads read different pieces at once. If both miss the same piece, the
     second admission keeps the first copy (`PageCache.duplicate_reads`).
@@ -509,6 +511,53 @@ are identical to v1 (tested). The bound graph, landmarks and snap blocks are har
 * **Needs** the native library with `opennav_tiles_unpack_blocks_v1`. A v1 reader refuses a v2 sidecar
   (format mismatch), and a v2 sidecar without that library raises `TileMismatchError`. `prepare_bounds` needs
   a v1 sidecar (it reads the traffic columns). Re-prepare or re-convert after changing bounds.
+
+### Native chunk store and format v3 search cores (review 2 WP-C)
+
+With a compact sidecar, the kernel reads search cores, unpack blocks and detail blocks itself
+(`native/src/chunks.rs`), instead of Python reading, checking and decoding them and handing pointers over.
+`OPENNAV_NATIVE_CHUNKS=0` turns it off (Python readers, v2 only); it is on by default when the library has it.
+
+- **One store per page cache** (`NativeChunks`, in `PageCache.native`), shared by the thread routers on that
+  cache. It holds the open `transit.bin` / `details.bin`, a table of each tile's core entry and block span, and
+  a byte-bounded LRU of checked, parsed pieces behind one `Mutex`. Reads (`pread`, then the platform's
+  read-and-drop policy as `fileio`), SHA-256 and parsing run outside the lock with the GIL released. Two
+  threads that miss the same piece both read it; the second admission keeps the first copy (`duplicates`).
+- **Fail closed, as before.** Every piece is checked against its digest before use: a core against the index,
+  a block against its core's (or page's) directory. A mismatch, a short read or a malformed header returns
+  `CHUNK_ERROR`, raised as `TileIntegrityError` with the Python readers' messages.
+- **One budget.** Python publishes the bytes it holds outside the store (decoded pages, the Python LRU, every
+  live query's own bytes) and whether, by the eviction order, a page would go first. The store admits a piece
+  only within the rest of the budget. When room must come from Python's side (a page first under
+  `pages-first`, or only from the query's own weighted pages), the call returns `NEED_ROOM`; Python makes room
+  (`PageCache.admit`) and repeats the call once with `force`. `PageCache.trim` evicts from both sides in the
+  policy's order, so `OPENNAV_PAGE_EVICTION` and the budget mean what they did. The store implements
+  `pages-first` and `lru`. Under the opt-in `segmented` order (WP-E), compact v2 sidecars use the Python readers,
+  which implement it, and a v3 sidecar refuses to open (`TileMismatchError`). Porting `segmented` to the store is
+  not done.
+- **Kernel calls.** `opennav_tiles_v2_run_store_v1` sweeps while the next tile has a core, loading missing cores
+  itself, so a run of core tiles is one call. `opennav_chunks_unpack_v1` expands every core step of a path in
+  one call (reading its blocks in runs of up to 256 KiB). `opennav_chunks_details_v1` reads an endpoint
+  tile's detail blocks.
+- **Counters.** Each `QueryPages` has a `ChunkCtx` with its reads, bytes, hits and evictions; the
+  `transit_*` and `detail_*` counters include them, and `flush_io` adds the bytes to `fileio` (`BY_FILE`
+  `transit.bin` / `details.bin`) after every search, so logical reads are complete. Native snap.bin v2 reads
+  are added the same way after every snap (they were missing from `file_io_routing` before).
+
+**Format v3** (`native-car-pages-v3`, index key `transit_core_v3`) is v2 with binary search cores
+(`compact.encode_core_v3`). Pages, detail blocks and unpack blocks are v2's, byte for byte:
+
+| Offset | Field |
+|---|---|
+| 0 | `b"ONC3"`, version u16 = 1, flags u16 (bit 0: `ca`/`cb` present; bit 1: u16 ids) |
+| 8 | tile, orig_edges, core_edges, ghosts, core_arcs, n_blocks (u32 each) |
+| 32 | `c0` f64[arcs]; `ca`, `cb` f64[arcs] if affine; `arc_off` u32[slots + 1]; `ub_root` u32[n + 1]; `ub_off` u32[n + 1], relative to the tile's first block; `arc_out`, `dst_tile`, `dst_slot` as u16 (`0xFFFF` = NONE) or u32; `ub_sha` u8[32 n] |
+
+Every array starts at a multiple of 8 and the chunk length must match the header exactly. The JSON header,
+the i64 offsets and the absolute u64 block offsets of v2 go. On the multi-state package all 1,667 cores fit u16
+ids, and the cores take 53.5 MB instead of 67.9 MB (−21 %). `compact.upgrade_sidecar(store, v2, v3)` writes a v3
+sidecar from a v2 one (only `transit.bin` is new; the other files are hard-linked); v2 sidecars stay readable.
+v3 needs the chunk store: without it, opening one raises `TileMismatchError`.
 
 ## Offline Atlanta smoke measurement
 

@@ -1414,3 +1414,149 @@ MB per run; outputs identical within each trip set (`575e8e8d...` for G6, `066dc
 
 With v2 sidecars and the tighter bounds, `segmented` reads less than pages-first in thread mode on Atlanta too,
 but still more in process mode (+1.8 %), so it stays opt-in. The 256-tile default holds on the current code.
+
+## 18. Native chunk I/O, v3 search cores, one snap LRU, honest logical reads (review 2 WP-C)
+
+Review 2 (`neon-review-2.md`, priority 4 and priority 3 item 4) proposed these changes from reading the code.
+Each claim was checked and the changes measured; where the review was wrong, it says so. Design and format:
+native/tiles.md, "Native chunk store and format v3 search cores".
+
+**Routes are unchanged.** Every run below has the same output SHA-256 as the base (`69e0a29`, #133):
+- 2,400 G7a trips, 9 interleaved Job Object runs, base on v2 against new on v2 and on v3: `29794a1c…` (CSV
+  `ee937b30…`).
+- 600 trips at 1 worker, 2 processes, 2 and 3 threads on one cache, and 40 MB budgets that evict all the time:
+  all `d5e6db79…`.
+- Linux CI (run 50252084277): G6 `575e8e8d…`, the same as #133, in every variant including v3 in processes
+  and threads; 2,000 trips `066dc389…` in every mode and format.
+
+The measurements below were taken before WP-D (#132), WP-B (#137) and WP-E (#138) merged. After rebasing onto
+all three, the 600-trip check still gives `d5e6db79…`:
+- Python readers, 1 worker; chunk store, 2 processes;
+- v3 cores, 3 threads, 40 MB;
+- `OPENNAV_PAGE_EVICTION=segmented` (Python readers);
+- v3 with `lru`, 2 threads. `prepare_bounds` (now WP-B's `bounds_prep`) also reads v3 cores; the bound graph it builds equals the
+one built from v2, byte for byte (`test_prepare_bounds_on_a_v3_sidecar`).
+
+| Change | Code | Measured here | Review's claim |
+|---|---|---|---|
+| Native checked chunk store: cores, unpack and detail blocks read, checked, parsed and cached in Rust; one call per run of core tiles and per path unpack | `chunks.rs`, `native_pages.py` (`NativeChunks`), `native.py` | GIL held 8.8-9.1 → **4.3-4.9 ms/trip** (−48 to −51 %); CPU −1.4 ms/trip (v2) | −6 to −9 ms/trip CPU; GIL share < 10 % |
+| v3 search cores: binary header, u32 offsets, u16 ids, relative block directory | `compact.py` (`encode_core_v3`, `upgrade_sidecar`, `core_format=3`) | cores 67.9 → **53.5 MB (−21 %)**; transit.bin bytes/trip −9 %; CPU −3.0 ms/trip with the store | ~30 % smaller; bytes/trip −15 to −25 % |
+| One snap LRU for the thread routers on one cache | `snap.rs` (`opennav_snap_v2_open_shared`), `snap_pages.py`, `native.py` | `snap_index` line at 2 threads 16.4 → **8.2 MB**; the 8 MB goes to the page cache | right (8 MB per thread router) |
+| Native reads in the logical read counters | `fileio.count_reads`, `QueryPages.flush_io`, `NativeSnapPages._flush_io` | snap.bin: **81 KB/trip** that `file_io_routing` did not count before | right |
+| Index lists as arrays, shared by thread routers, counted once | `native_pages.py` (`EntryTable`, `TransitTable`), `ledger.py` | **1.68 → 0.27 MB** per router (1,667 tiles); thread routers add 0 | right in kind (~14 MB nationally) |
+
+### Where the GIL time was (single thread, `benchmarks.multistate gil`, 1,000 trips after 200 warm)
+
+Before this change, a per-function breakdown of the 8.9 ms/trip held:
+- **The unpack path, 4.5 ms:** compact unpack glue 1.68 ms, the rest of `_unpack_v2` 1.67 ms, unpack block reads
+  0.62 ms, detail blocks 0.56 ms.
+- Search core misses: 0.77 ms.
+- The rest: reweighting 0.54 ms, snapping 0.48 ms, cache trimming 0.40 ms, page loads 0.36 ms.
+
+**The review was wrong about the main cost.** It named core misses ("every core miss currently runs Python
+`BoundedReader.read` → `sha256_bytes` → `json.loads`…"). The unpack path cost about six times as much. This PR
+therefore moves both into Rust: path expansion is one `opennav_chunks_unpack_v1` call over all of a path's core
+steps, and missing cores load inside the sweep.
+
+| `gil`, 2 interleaved runs each | GIL held ms/trip | GIL share | wall s | native calls / 1,000 trips |
+|---|---:|---:|---:|---:|
+| base (v2) | 9.10, 8.83 | 29.5 %, 29.0 % | 30.9, 30.5 | 19,272 |
+| new, v2 | 4.57, 4.95 | 17.6 %, 17.9 % | 26.0, 27.7 | 60,480 |
+| new, v3 | **4.32, 4.73** | 17.3 %, 18.4 % | 25.0, 25.7 | 60,415 |
+
+The 10 % target is not reached. What still holds the GIL: snapping glue, page and endpoint bookkeeping (full
+pages are still Python's), route assembly, and about 40 small calls per trip that publish the cache state to the
+store (cheap, but each is a ctypes round trip). An atomic counter the store reads directly would remove most of
+those calls (*not done*).
+
+### Two threads, one cache (`benchmarks.multistate threads --threads 1 2 --shared-cache`, 1,200 trips, 150 MB per thread)
+
+| 2 interleaved runs each | 1 thread wall / CPU s | 2 threads wall / CPU s | pages + transit MB/trip (2 threads) |
+|---|---|---|---:|
+| base (v2) | 38.4 / 37.6; 34.6 / 34.4 | 23.8 / 35.3; 18.4 / 31.9 | 1.303 |
+| new, v2 | 33.1 / 32.5; 32.8 / 32.2 | 20.6 / 32.4; 15.9 / 29.3 | 1.297 |
+| new, v3 | 36.6 / 33.7; 32.7 / 32.1 | **16.4 / 30.5; 15.8 / 29.5** | **1.270** |
+
+The host ran other agents at 75-99 % CPU throughout, so walls vary by up to 30 % between runs. Some 2-thread
+speed-ups come out above 2x because the 1-thread run had the worse share of the host. Two-thread wall time,
+mean of 2 runs: base 21.1 s, new v2 18.2 s (−14 %), new v3 16.1 s (−24 %). All runs are identical to their
+1-thread run.
+
+### Windows Job Object (2 CPUs, 1 GB, 2,400 G7a trips, 2 threads, one shared 300 MB cache; 3 interleaved runs each)
+
+| | peak job commit | ledger steady | CPU ms/trip | route wall s | logical MB/trip (all files) | pages + transit MB/trip |
+|---|---:|---:|---:|---:|---:|---:|
+| base (v2) | 473.2-473.7 MB | −0.10 to −0.11 | 32.0, 30.3, 29.6 | 78.9, 86.4, 69.1 | 1.113 | 1.059 |
+| new, v2 | 467.4-469.9 MB | −0.05 to −0.08 | 29.5, 30.2, 28.0 | 68.9, 68.0, 62.6 | 1.185-1.189 | 1.050-1.053 |
+| new, v3 | 475.5-477.8 MB | −0.05 to −0.08 | **26.7, 28.6, 27.6** | 75.7, 60.9, 62.3 | 1.166-1.171 | **1.031-1.035** |
+
+- **CPU per trip:** −4.5 % on v2 and **−9.8 % on v3** (means 30.6 → 29.2 → 27.6 ms), on a host at 83-99 %
+  load, so treat the size as approximate.
+- **Peak is level, by design.** The 8 MB of snap budget that the second thread router no longer needs goes back
+  to the page cache: page budget 260.3 → 268.3 MB, cached pages 258.0 → 265.0 MB. The ledger steady comparison
+  moves from −0.10 to about −0.06.
+- **Logical bytes rise 6.5 % only because snap.bin is now counted** (81.2 KB/trip; it was missing before).
+  Without it: 1,113 → 1,107 (v2) → 1,091 KB/trip (v3, −2.0 %). By file, v3 against base: transit.bin 112.3 →
+  102.3 KB/trip (−8.9 %), pages.bin 757.0 → 747.2, details.bin 189.3 → 185.4.
+
+### Linux CI: Atlanta, qualifying cgroup (`measure-atlanta` on #136, run 50252084277)
+
+| | `memory.peak` | ledger steady | CPU ms/trip | bytes/trip (physical) | G8 ratio |
+|---|---:|---:|---:|---:|---:|
+| G6 processes, v2 (3 gate runs) | 131.8-132.2 MB | −0.094 to −0.095 | 12.18, 12.57, 12.14 | 1.83-1.84 MB | 0.430-0.432 |
+| G6 processes, **v3** | 129.3 MB | −0.075 | 11.39 | 1.80 MB | 0.422 |
+| G6 threads, v2 (3 gate runs) | 106.8-108.3 MB | −0.075 to −0.085 | 12.32, 11.97, 12.46 | 1.30-1.31 MB | 0.304-0.308 |
+| G6 threads, **v3** | 107.7 MB | −0.079 | 11.74 | 1.28 MB | 0.299 |
+| 2,000 trips, threads, mmap pinned, v2 | 140.4 / 119.7 MB | −0.118 / −0.122 | 10.48 / 10.57 | 835 / 820 KB | 0.196 / 0.192 |
+| 2,000 trips, threads, mmap pinned, **v3** | 119.4 / 120.6 MB | −0.112 / −0.125 | 10.41 / 10.45 | 812 / 811 KB | 0.190 |
+
+- **All six G6 gate runs pass.** Each mode is level with or slightly better than its v2 runs on the same runner.
+- **The rebased head** (run 50255766428, after WP-B) gives the same SHA-256 values, and every gate passes again:
+  - G6 peaks: processes 129.9-131.5 MB (v3 130.2), threads 107.6-108.6 MB (v3 108.1).
+  - 2,000-trip peaks: 137.2 / 120.2 MB (v2) and 137.6 / 140.0 MB (v3).
+  - The 2,000-trip peak moves between about 120 and 140 MB from run to run in both formats, so **no peak
+    difference between v2 and v3 is claimed**.
+- **Against the run that merged WP-A** (50245301357; a different runner, so a rough comparison only):
+  - G6 thread mode now peaks at 106.8-108.3 MB (was 100.8-101.7 MB) and reads 1.30 MB/trip (was 1.44 MB/trip).
+    The thread router's 8 MB snap budget now buys pages, as intended.
+  - Processes are unchanged at 1.83 MB/trip, since each process has one router.
+- **physical/logical** is now 1.07-1.09 in every run, because native snap.bin reads are counted.
+- **Ledger:** the 2,000-trip runs with the glibc defaults still fail the steady rule (−0.21 / −0.22), as before
+  this change. The review expected native I/O to fix the "glibc arena bloat" from short-lived `bytes` objects.
+  **It does not** (or not measurably). The mmap pin (or WP-A's `MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500`) is
+  still needed.
+
+### National effect (*estimate*, not measured: no national package on this host)
+
+- **Cores.** Scaling −21 % from ms2 to the 11,848 national tiles: the review's ~370 MB of static v2 cores would
+  be about 290 MB in v3, not 260 MB.
+- **Index.** About 1 KB per tile becomes 161 B: 12 MB → 1.9 MB per process, shared by its threads.
+- **CPU.** Per-trip CPU falls by the measured 5-10 % above, mostly in the GIL-held part, so the two-thread
+  ceiling rises. National long trips spend most of their time in the kernel's sweeps (review: 89 % of CPU in
+  long trips), which this change does not touch, so the national saving is probably nearer the low end.
+
+### Where the review was wrong or imprecise
+- **"Every core miss… holding the GIL" as the main glue cost:** no. Core misses were 0.77 of 8.9 ms held; the
+  unpack path was 4.5 ms (see above).
+- **"−6 to −9 ms/trip CPU":** −1.4 ms (v2) and −3.0 ms (v3) measured here. The GIL-held time fell by 4.3 ms,
+  but part of that work now runs, GIL-free, in Rust.
+- **"~30 % smaller cores" and "−15 to −25 % bytes/trip":** −21 % core bytes. Bytes/trip: −9 % transit.bin and −2
+  to −3 % pages + transit. Cores are a small share of the bytes a trip reads; pages and details dominate.
+- **"GIL-held share < 10 %":** 17-18 % (from 29 %).
+- **"Native I/O removes glibc arena bloat":** not measurably (Linux ledger results above).
+- **Shared snap LRU, index lists as arrays, uncounted snap reads:** right, as measured above.
+
+### Defaults
+
+- **The chunk store is on by default** for compact sidecars (`OPENNAV_NATIVE_CHUNKS=0` restores the Python
+  readers).
+- **v2 stays the default format of every writer**, and v2 sidecars stay readable.
+- **`OPENNAV_PAGE_EVICTION=segmented`** (WP-E, section 17, opt-in) is not implemented by the store. With it,
+  v2 sidecars use the Python readers, as before this change, and v3 sidecars refuse to open.
+- **v3 is opt-in:**
+  - New sidecars: `prepare_pages(compact_pages=3)` or `benchmarks.multistate prepare --compact --core-format 3`.
+  - From v1: `convert_sidecar(core_format=3)` or `compact --core-format 3`.
+  - From an existing v2 sidecar: `compact.upgrade_sidecar(store, v2, v3)`, which rewrites only transit.bin (3.6 s
+    on ms2) and hard-links the rest.
+- **Recommendation for the national run:** upgrade the national v2 sidecar to v3 and confirm on the 2,000-trip
+  sample that outputs are identical, before the G9 run.

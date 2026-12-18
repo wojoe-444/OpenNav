@@ -87,7 +87,8 @@ def _f32_floor(values):
 
 
 def _core_columns(blob, owner):
-    header, cols = decode_tile(blob)
+    # a v3 core (binary, `compact.encode_core_v3`) decodes to the v2 columns, ids widened to u32
+    header, cols = compact.decode_core_v3(blob) if blob[:4] == b'ONC3' else decode_tile(blob)
     if header.get('tile_id') != owner or header.get('kind') != 'core':
         raise TileIntegrityError(f'transit core {owner}: unexpected chunk')
     out = dict(core_edges=int(header['core_edges']), ghosts=int(header['ghosts']),
@@ -217,8 +218,8 @@ def bounds_blob(store, groups, directory, params, index, *, traffic=True, limits
         stats['bounds_skipped'] = f'{len(owners)} groups > max_groups {limits["max_groups"]}'
         return None
     lookup = np.concatenate(groups).astype(np.int32) if groups else np.zeros(0, np.int32)
-    compact_format = index.get('format') == compact.FORMAT_V2
-    transit_key = 'transit_core_v2' if compact_format else 'transit_core_v1'
+    compact_format = index.get('format') in (compact.FORMAT_V2, compact.FORMAT_V3)
+    transit_key = compact.TRANSIT_KEYS[3 if index.get('format') == compact.FORMAT_V3 else 2 if compact_format else 1]
     transit = index.get(transit_key)
     triangle = traffic_triangle(params) if traffic else None
     hull = [tuple(map(float, p)) for p in _traffic_hull(params)]

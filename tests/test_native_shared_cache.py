@@ -80,7 +80,7 @@ def run_threads(routers, items, repeat=2):
 
 
 @pytest.mark.parametrize('sidecar', ['v1', 'v2'])
-@pytest.mark.parametrize('budget', [4_000_000, 260_000])   # roomy, and evicting all the time
+@pytest.mark.parametrize('budget', [4_000_000, 160_000])   # roomy, and evicting all the time
 def test_shared_cache_threads_match_one_router_bit_for_bit(grid, sidecar, budget):
     store, params, pages = grid['store'], grid['params'], grid[sidecar]
     items = work(30)
@@ -93,8 +93,9 @@ def test_shared_cache_threads_match_one_router_bit_for_bit(grid, sidecar, budget
     for r in routers[1:]:
         assert r.prepared.cache is owner.prepared.cache and r.prepared is not owner.prepared
         assert r.shares_cache and r.page_budget == owner.page_budget
-    own = sum(r._own_bytes for r in routers[1:])
-    assert owner.page_budget == before - own   # each thread router's snap LRU comes out of the one budget
+    # one snap LRU (snap.bin v2) for all of them: the owner's, already outside the page budget (review 2 WP-C)
+    assert all(r.snap_pages.native and r.snap_pages.owner is owner.snap_pages for r in routers)
+    assert all(r._own_bytes == 0 for r in routers[1:]) and owner.page_budget == before
     for got in run_threads(routers, items):
         assert all(run == want for run in got)
     cache = owner.prepared.cache
@@ -122,12 +123,20 @@ def test_shared_cache_holds_each_piece_once(grid):
     owner = NativeTileRouter(store, params, pages=grid['v2'], cache_bytes=8_000_000)
     other = owner.thread_router(shared_cache=True)
     items = work(12, seed=9)
+    from opennav.tiles import fileio
+    _, files0 = fileio.snapshot()
     first = [outcome(owner, o, d, w) for o, d, w in items]
     reads = owner.prepared.reads + owner.prepared.transit_reads
     assert reads > 0
+    # the native reads (snap blocks, search cores, unpack and detail blocks) are in the logical read counters
+    grew = fileio.by_file_since(files0)
+    snap = owner.snap_pages.stats()
+    assert snap['reads'] > 0 and grew['snap.bin'] == {'reads': snap['reads'], 'bytes': snap['bytes_read']}
+    assert grew['transit.bin']['bytes'] == owner.prepared.transit_bytes_read
     second = [outcome(other, o, d, w) for o, d, w in items]   # everything is already cached by `owner`
     assert first == second
     assert other.prepared.reads == other.prepared.transit_reads == 0
+    assert other.snap_pages.stats()['reads'] == 0 and other.snap_pages.stats()['hits'] > 0   # one snap LRU
     assert other.prepared.hits + other.prepared.transit_hits > 0
     # a private thread router (the WP1 default) reads everything again
     private = owner.thread_router()
@@ -136,16 +145,24 @@ def test_shared_cache_holds_each_piece_once(grid):
     assert private.prepared.reads > 0
 
 
-def test_shared_cache_refuses_without_room_or_owner(grid):
+def test_shared_cache_refuses_without_room_or_owner(grid, monkeypatch):
     store, params = grid['store'], grid['params']
     with pytest.raises(ValueError):
         NativeTileRouter(store, params, pages=grid['v1'], cache_bytes=1_000_000, shared_cache=True)
     tiny = NativeTileRouter(store, params, pages=grid['v1'], cache_bytes=60_000)
+    before = tiny.page_budget
+    shared = [tiny.thread_router(shared_cache=True) for _ in range(20)]   # share the snap LRU: no own bytes
+    assert tiny.page_budget == before and all(r._own_bytes == 0 for r in shared)
+    del shared
+    gc.collect()
+    from opennav.tiles import snap_pages
+    real = snap_pages.open_snap_pages
+    monkeypatch.setattr(snap_pages, 'open_snap_pages', lambda *a, share=None: real(*a))   # private snap LRUs
     held = []   # each live thread router holds its share of the budget
     with pytest.raises(ValueError):
         for _ in range(200):
             held.append(tiny.thread_router(shared_cache=True))
-    assert held and tiny.page_budget >= 0
+    assert held and tiny.page_budget >= 0 and all(r._own_bytes > 0 for r in held)
 
 
 @pytest.mark.parametrize('policy', EVICTION_POLICIES)

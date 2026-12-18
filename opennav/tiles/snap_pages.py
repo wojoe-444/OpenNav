@@ -37,6 +37,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import fileio
 from .fileio import BoundedReader, drop_enabled
 from .format import decode_tile, encode_tile
 from .keys import SnapError, TileIntegrityError, TileMismatchError, sha256_bytes
@@ -376,6 +377,9 @@ def snap_library(path):
     lib.opennav_snap_v2_error.restype = sz
     lib.opennav_snap_v2_stats.argtypes = [p, p]
     lib.opennav_snap_v2_free.argtypes = [p]
+    if hasattr(lib, 'opennav_snap_v2_open_shared'):
+        lib.opennav_snap_v2_open_shared.argtypes = [p, ct.POINTER(p)]
+        lib.opennav_snap_v2_open_shared.restype = ct.c_int32
     lib.opennav_snap_v2_free.restype = None
     lib.opennav_snap_v2_densify.argtypes = [p, sz, dbl, i32, p, sz, ct.POINTER(sz)]
     lib.opennav_snap_v2_project.argtypes = [p, sz, dbl, dbl, dbl, dbl, p, p]
@@ -475,14 +479,31 @@ def _self_check(lib):
 
 
 class NativeSnapPages:
-    """v2 reader: the snap oracle in Rust over `snap.bin` v2, with its own checked LRU (`budget` bytes)."""
+    """v2 reader: the snap oracle in Rust over `snap.bin` v2, with its own checked LRU (`budget` bytes).
+
+    `share`: another `NativeSnapPages` on the same sidecar whose LRU, file handle and block directory this one
+    uses (thread routers on one page cache, review 2 WP-C): one budget and one copy of each block for all of
+    them; only the per-snap scratch and the read counters are this reader's own (`owner` is then `share`'s)."""
 
     native = True
 
-    def __init__(self, directory, entries, store, budget, library):
+    def __init__(self, directory, entries, store, budget, library, share=None):
         self.path = Path(directory) / 'snap.bin'
         self.entries = entries
-        self.budget = int(budget)
+        self.budget = int(budget) if share is None else share.budget
+        self.owner = share.owner if share is not None else self
+        self._handle, self._finalizer = None, None
+        self._flushed = (0, 0, 0)
+        if share is not None:
+            self._lib, self.fma = share._lib, share.fma
+            if not hasattr(self._lib, 'opennav_snap_v2_open_shared') or share._handle is None:
+                raise TileMismatchError('the tiled library cannot share a snap LRU; rebuild it (native/tiles.md)')
+            self._extents = share._extents
+            handle = ct.c_void_p()
+            if self._lib.opennav_snap_v2_open_shared(share._handle, ct.byref(handle)):
+                raise TileIntegrityError('cannot share the snap pages')
+            self._init_handle(handle)
+            return
         try:
             if len(entries) != store.n_tiles or self.path.stat().st_size != sum(entries[-1][:2]):
                 raise TileIntegrityError('incorrect snap page count or size')
@@ -500,6 +521,9 @@ class NativeSnapPages:
                                                 self.budget, int(self.fma), int(drop_enabled()), ct.byref(handle))
         if status:
             raise TileIntegrityError(f'cannot open snap pages ({status})')
+        self._init_handle(handle)
+
+    def _init_handle(self, handle):
         self._handle = handle
         self._finalizer = weakref.finalize(self, self._lib.opennav_snap_v2_free, handle)
         self._answer = _Answer()
@@ -552,7 +576,20 @@ class NativeSnapPages:
 
     def snap(self, router, lat: float, lon: float, allow_highway: bool = False):
         with self._lock:
-            return self._snap(router, lat, lon, allow_highway)
+            try:
+                return self._snap(router, lat, lon, allow_highway)
+            finally:
+                self._flush_io()
+
+    def _flush_io(self):
+        """Count this reader's snap.bin reads (made in Rust) in `fileio`'s logical read counters, as the v1
+        reader's `BoundedReader` reads are counted."""
+        s = self.stats()
+        now = (s['reads'], s['bytes_read'], s['page_drops'])
+        reads, nbytes, drops = (a - b for a, b in zip(now, self._flushed))
+        if reads or drops:
+            fileio.count_reads('snap.bin', reads, nbytes, drops)
+            self._flushed = now
 
     def _snap(self, router, lat, lon, allow_highway):
         from ..engine.graph import F_LINK, TRUNK
@@ -581,13 +618,17 @@ class NativeSnapPages:
                         edges=[(EdgeRef(t, local, key), frac) for t, local, key, frac in rows])
 
 
-def open_snap_pages(router, directory, budget):
+def open_snap_pages(router, directory, budget, share=None):
     """The snap reader for a prepared sidecar (v2 native, else v1 Python), or None if it has no snap blocks.
-    The LRU budget is capped at `SNAP_CACHE_MAX_BYTES`."""
+    The LRU budget is capped at `SNAP_CACHE_MAX_BYTES`. `share`: a v2 reader on the same sidecar whose LRU the
+    new reader uses (ignored for v1 readers, which keep their own)."""
     prepared = router.prepared
     budget = min(int(budget), SNAP_CACHE_MAX_BYTES)
     if getattr(prepared, 'snap_entries_v2', None) is not None:
-        return NativeSnapPages(directory, prepared.snap_entries_v2, router.store, budget, router.library._name)
+        if not getattr(share, 'native', False) or not hasattr(share._lib, 'opennav_snap_v2_open_shared'):
+            share = None  # a v1 reader, or a library without shared snap LRUs: this reader keeps its own
+        return NativeSnapPages(directory, prepared.snap_entries_v2, router.store, budget, router.library._name,
+                               share=share)
     if prepared.snap_entries is not None:
         return SnapPages(directory, prepared.snap_entries, router.store.n_tiles, budget)
     return None

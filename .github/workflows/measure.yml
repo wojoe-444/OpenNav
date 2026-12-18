@@ -162,6 +162,18 @@ jobs:
               --memory-max 350000000 --output $W/g6-threads-$i.csv --report $W/g6-linux-threads-$i.json \
               --note "G6 run $i, --worker-mode threads, MALLOC_MMAP_THRESHOLD_=131072" || status=1
           done
+          # WP-C A/B (not gate runs): the same sidecar with v3 search cores (compact.upgrade_sidecar: only
+          # transit.bin changes), as the gate runs; outputs must equal v2's (the g6-*.csv check below)
+          python -c 'import sys; from opennav.tiles import TileStore; from opennav.tiles.compact import upgrade_sidecar; print(upgrade_sidecar(TileStore(sys.argv[1]), sys.argv[2], sys.argv[3]))' \
+            $W/atl64 $W/atl64-pages $W/atl64-pages-v3
+          G6V3=${G6/atl64-pages/atl64-pages-v3}
+          for mode in processes threads; do
+            env=OPENNAV_NOTHING=1; [ $mode = threads ] && env=MALLOC_MMAP_THRESHOLD_=131072
+            sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+            env $env python -m opennav tiles measure $G6V3 --worker-mode $mode --memory-max 350000000 \
+              --output $W/g6-v3-$mode.csv --report $W/g6-linux-v3-$mode.json \
+              --note "G6 A/B: v3 search cores, $mode" || echo "G6 v3 $mode A/B: checks failed"
+          done
           # thread mode with one page cache per thread (two 32 MB budgets, as before WP2.2), 350 MB cap
           sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
           python -m opennav tiles measure $G6 --worker-mode threads --thread-cache own --memory-max 350000000 \
@@ -196,6 +208,11 @@ jobs:
                 --report $W/t2000-linux-$cfg-$i.json --note "2,000 trips, $cfg, run $i" \
                 || echo "t2000 $cfg $i: checks failed"
             done
+            sync; echo 3 | sudo tee /proc/sys/vm/drop_caches   # WP-C: v3 search cores, threads, mmap pinned
+            MALLOC_MMAP_THRESHOLD_=131072 python -m opennav tiles measure ${G6V3/atl64\/trips.csv/trips-2000.csv} \
+              --chunk 50 --worker-mode threads --memory-max 1000000000 --output $W/t2000-threads-mmap-v3-$i.csv \
+              --report $W/t2000-linux-threads-mmap-v3-$i.json --note "2,000 trips, threads-mmap, v3 cores, run $i" \
+              || echo "t2000 v3 $i: checks failed"
           done
           test "$(sha256sum $W/t2000-*.csv | cut -d' ' -f1 | sort -u | wc -l)" = 1 || { echo "t2000 outputs differ"; status=1; }
           # the same with a 1 GB cap: if the peak is the same, the 350 MB cap was not what bounded it
