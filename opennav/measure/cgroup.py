@@ -78,6 +78,26 @@ def _kv(cg: Path, name: str) -> dict[str, int]:
     return out
 
 
+def io_stat(cg: Path) -> dict | None:
+    """`io.stat` of a group summed over devices: rbytes, wbytes, rios, wios, dbytes, dios (bytes and requests
+    that reached the block layer, so page-cache hits are not in it). None when the file is missing (the io
+    controller is not enabled for the group) or unreadable; an empty file (no I/O yet) is all zeros."""
+    text = _read(cg / "io.stat")
+    if text is None:
+        return None
+    out = {k: 0 for k in ("rbytes", "wbytes", "rios", "wios", "dbytes", "dios")}
+    devices = set()
+    for line in text.splitlines():
+        dev, *fields = line.split()
+        devices.add(dev)
+        for f in fields:
+            k, _, v = f.partition("=")
+            if k in out and v.isdigit():
+                out[k] += int(v)
+    out["devices"] = len(devices)
+    return out
+
+
 #: memory.stat counters reported at the end of a run (cumulative over the group's life: the group is fresh)
 STAT_COUNTERS = ("anon", "file", "file_mapped", "active_file", "inactive_file", "pgfault", "pgmajfault",
                  "workingset_refault_anon", "workingset_refault_file", "pgscan", "pgsteal")
@@ -121,7 +141,7 @@ def cgroup_snapshot(cg: Path | None = None) -> dict:
             "memory_peak": num("memory.peak"), "memory_current": num("memory.current"),
             "memory_swap_current": num("memory.swap.current"),
             "cpu_usage_usec": cpu_stat.get("usage_usec"), "cpu_throttled": cpu_stat.get("nr_throttled"),
-            "events": _kv(cg, "memory.events")}
+            "events": _kv(cg, "memory.events"), "io": io_stat(cg)}
 
 
 def limits_check(snap: dict, memory_max: int, cpus: int) -> list[str]:
@@ -139,6 +159,18 @@ def limits_check(snap: dict, memory_max: int, cpus: int) -> list[str]:
     if snap.get("memory_peak") is None:
         notes.append("memory.peak unreadable (needs Linux >= 5.19)")
     return notes
+
+
+def io_delta(before: dict | None, after: dict | None, wall_s: float | None) -> dict:
+    """Physical I/O of a run from two `io_stat` readings (G8: bytes the group read from the device, not
+    logical bytes the program asked for). `read_mb_per_s` is over the whole run's wall time; reads are
+    attributed to the group that caused them, including page-cache readahead."""
+    if before is None or after is None:
+        return {"measured": False, "reason": "io.stat unreadable (io controller not enabled for the group?)"}
+    d = {k: after.get(k, 0) - before.get(k, 0) for k in ("rbytes", "wbytes", "rios", "wios")}
+    return {"measured": True, "source": "cgroup v2 io.stat (block layer, all devices)", **d,
+            "devices": after.get("devices"),
+            "read_mb_per_s": round(d["rbytes"] / 1e6 / wall_s, 3) if wall_s else None}
 
 
 def cgroup_available() -> bool:
@@ -195,7 +227,7 @@ class CgroupMeter:
             if self.path is None:
                 raise RuntimeError("cannot find this process's cgroup v2 directory")
             return self.path
-        want = {"memory", "cpu", "cpuset"}
+        want = {"memory", "cpu", "cpuset", "io"}       # io: physical reads (io.stat) for G8; optional
         have = set((_read(self.parent / "cgroup.subtree_control") or "").split())
         avail = set((_read(self.parent / "cgroup.controllers") or "").split())
         for c in sorted((want & avail) - have):
@@ -313,6 +345,7 @@ class CgroupMeter:
         st = _kv(self.path, "memory.stat") if self.path is not None else {}
         stat_end = {k: st.get(k) for k in STAT_COUNTERS}
         binding = peak is not None and (peak >= self.memory_max - (1 << 20) or reclaim > 0)
+        io = io_delta(before.get("io"), after.get("io"), wall)
         return {
             "meter": self.kind, "qualifying": not problems, "mode": self.mode, "cgroup": str(self.path),
             "limits_requested": {"memory_max": self.memory_max, "swap_max": 0, "cpus": self.cpus},
@@ -333,6 +366,7 @@ class CgroupMeter:
             "oom_kills": oom_kills, "memory_events": ev_a, "memory_events_before": ev_b,
             "memory_stat_end": stat_end, "pgmajfault": stat_end.get("pgmajfault"),
             "swap_current": after.get("memory_swap_current"),
+            "io": io,
             "cpu_seconds": cpu_s, "avg_cpus": (cpu_s / wall) if cpu_s is not None and wall else None,
             "cpu_throttled_periods": (after["cpu_throttled"] - before["cpu_throttled"])
             if after.get("cpu_throttled") is not None and before.get("cpu_throttled") is not None else None,

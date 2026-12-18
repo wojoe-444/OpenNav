@@ -8,6 +8,10 @@ Results and commands are in docs/multistate-results.md. Every phase is offline a
                                                        lower-bound graph (timed)
     bounds    PKG PAGES --bounds-cell DEG               recompute only the lower-bound graph of a sidecar
     trips     PKG OUT.csv --n N [--bbox ...]             trips stratified by great-circle length
+    stress    PKG OUT.csv [--coast N --islands N]       worst-case trips: coast-to-coast (farthest west x farthest
+                                                       east) and island pairs (one end on a small disconnected
+                                                       road component; `island_in` makes the search exhaust the
+                                                       main component)
     native    PKG PAGES TRIPS.csv OUT.json              native tile router, one process; per-trip CPU, latency,
                                                        logical and OS bytes read; failures counted
     oracle    TRIPS.csv NATIVE.json OUT.json --parquet P | --graph G
@@ -15,7 +19,8 @@ Results and commands are in docs/multistate-results.md. Every phase is offline a
                                                        replayed native snaps (matched)
     compare   A.json B.json                             route signatures of two runs of the same trips
     columns   PKG_A PKG_B [--bbox ...]                  P8 on stored columns: A's edges looked up in B by key
-    diskread  FILE                                      uncached random-read rate (Windows: FILE_FLAG_NO_BUFFERING)
+    diskread  FILE                                      uncached random-read rate (Windows: FILE_FLAG_NO_BUFFERING,
+                                                       Linux: O_DIRECT, macOS: F_NOCACHE)
     workers   PKG PAGES TRIPS.csv OUT.json --workers 2   G6 proxy: two worker processes, tree working set
 
 Nothing here is a cgroup measurement: memory figures are Windows working sets (docs/national-tiles.md 8.2).
@@ -153,15 +158,113 @@ def trips(args):
             rows.append((len(rows), float(a[0]), float(a[1]), float(b[0]), float(b[1]), when.isoformat(), name,
                          round(float(d[ok[0]]), 3)))
             got += 1
+    # `opennav batch` input columns first, so `opennav tiles measure --trips` reads the same file
+    _write_trips(args.out, rows, rng)
+    return dict(trips=len(rows), pool=len(pool), by_class=dict(zip([m[0] for m in mix], counts)))
+
+
+TRIP_HEADER = ("id", "origin_lat", "origin_lon", "destination_lat", "destination_lon", "departure", "class", "gc_km")
+
+
+def _write_trips(path, rows, rng):
     order = rng.permutation(len(rows))
-    with open(args.out, "w", newline="") as f:
+    with open(path, "w", newline="") as f:
         wr = csv.writer(f)
-        # `opennav batch` input columns first, so `opennav tiles measure --trips` reads the same file
-        wr.writerow(("id", "origin_lat", "origin_lon", "destination_lat", "destination_lon", "departure", "class",
-                     "gc_km"))
+        wr.writerow(TRIP_HEADER)
         for new, i in enumerate(order):
             wr.writerow((new, *rows[i][1:]))
-    return dict(trips=len(rows), pool=len(pool), by_class=dict(zip([m[0] for m in mix], counts)))
+
+
+def components(store):
+    """Weakly connected components of the package's road graph (every tile read once): node coordinates,
+    component label per node and component sizes in nodes. Weak components are what separates a trip that
+    can never be routed from one that can; directed reachability inside a component is not checked."""
+    import numpy as np
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    keys, lat, lon, src, dst = [], [], [], [], []
+    for t in range(store.n_tiles):
+        tile = store.load(t)
+        c = tile.c
+        keys.append(c["node_key"])
+        lat.append(c["node_lat"])
+        lon.append(c["node_lon"])
+        src.append(c["node_key"][c["src_node"].astype(np.int64)])
+        dst.append(c["dst_node_key"])
+        del tile
+    keys = np.concatenate(keys)
+    lat, lon = np.concatenate(lat), np.concatenate(lon)
+    uk, inv = np.unique(np.concatenate([keys] + src + dst), return_inverse=True)
+    n_owned = len(keys)
+    node = inv[:n_owned]
+    m = sum(len(x) for x in src)
+    a, b = inv[n_owned:n_owned + m], inv[n_owned + m:]
+    g = coo_matrix((np.ones(m, dtype=np.int8), (a, b)), shape=(len(uk), len(uk))).tocsr()
+    n_comp, label = connected_components(g, directed=True, connection="weak")
+    sizes = np.bincount(label[node], minlength=n_comp)
+    return dict(lat=lat, lon=lon, label=label[node], sizes=sizes, n_components=int(n_comp), n_edges=int(m))
+
+
+def stress(args):
+    """Worst-case trips (review WP4.2): what a uniform trip mix does not exercise.
+
+    * `coast`: origin among the westmost `--edge-share` of the pool, destination among the eastmost: the
+      longest searches the package allows (on a regional package, its longest available pairs);
+    * `island_out`: origin on a small road component disconnected from the main one, destination on the main
+      one: must fail fast;
+    * `island_in`: the reverse: the search can exhaust the whole main component before failing, which is the
+      state-limit and CPU worst case.
+
+    Island ends are node coordinates of components with at least `--island-min-nodes` nodes (so the snap
+    lands on the island, not on a nearby main-component road). Everything is written as one trips CSV with a
+    `class` column; `gc_km` is the great-circle length."""
+    import numpy as np
+    from opennav.tiles import TileStore
+    rng = np.random.default_rng(args.seed)
+    store = TileStore(args.pkg)
+    comp = components(store)
+    lat, lon, label, sizes = comp["lat"], comp["lon"], comp["label"], comp["sizes"]
+    giant = int(np.argmax(sizes))
+    main_nodes = np.flatnonzero(label == giant)
+    start = datetime.fromisoformat(args.start)
+    rows, out = [], {"components": comp["n_components"], "main_nodes": int(sizes[giant]), "nodes": int(len(lat))}
+
+    def add(o, d, cls):
+        when = start + timedelta(minutes=int(rng.integers(0, 7 * 1440)))
+        a, b = (float(lat[o]), float(lon[o])), (float(lat[d]), float(lon[d]))
+        rows.append((len(rows), *a, *b, when.isoformat(), cls, round(haversine_km(a, b), 3)))
+
+    if args.coast:
+        k = max(1, int(len(main_nodes) * args.edge_share))
+        by_lon = main_nodes[np.argsort(lon[main_nodes], kind="stable")]
+        west, east = by_lon[:k], by_lon[-k:]
+        for _ in range(args.coast):
+            add(int(rng.choice(west)), int(rng.choice(east)), "coast")
+        gc = [r[-1] for r in rows]
+        out["coast"] = {"trips": args.coast, "gc_km_min": min(gc), "gc_km_max": max(gc),
+                        "west_lon_max": float(lon[west].max()), "east_lon_min": float(lon[east].min())}
+        if min(gc) < args.coast_min_km:
+            out["coast"]["note"] = (f"package narrower than --coast-min-km {args.coast_min_km}: these are its "
+                                    f"longest available pairs")
+    if args.islands:
+        cand = np.flatnonzero((sizes >= args.island_min_nodes) & (np.arange(len(sizes)) != giant))
+        out["island_components"] = int(len(cand))
+        if not len(cand):
+            out["islands_note"] = f"no component other than the main one has >= {args.island_min_nodes} nodes"
+        else:
+            island_nodes = np.flatnonzero(np.isin(label, cand))
+            n_in = args.islands // 2
+            for i in range(args.islands):
+                o, d = int(rng.choice(island_nodes)), int(rng.choice(main_nodes))
+                if i < n_in:
+                    add(d, o, "island_in")
+                else:
+                    add(o, d, "island_out")
+            out["islands"] = {"island_in": n_in, "island_out": args.islands - n_in,
+                              "island_nodes": int(len(island_nodes))}
+    _write_trips(args.out, rows, rng)
+    out["trips"] = len(rows)
+    return out
 
 
 def read_trips(path, limit=None):
@@ -504,15 +607,19 @@ def compare(args):
 
 # ---------------------------------------------------------------------------------------------- diskread
 def diskread(args):
-    """Random reads of `block` bytes at aligned random offsets, one outstanding read (QD1), bypassing the OS
-    file cache with FILE_FLAG_NO_BUFFERING on Windows (O_DIRECT is not attempted elsewhere)."""
+    """Random reads of `block` bytes at 4 KiB-aligned random offsets, one outstanding read (QD1), bypassing the
+    OS file cache: FILE_FLAG_NO_BUFFERING on Windows, O_DIRECT on Linux (into a page-aligned buffer), F_NOCACHE
+    on macOS. The file should be much larger than the drive's own cache. The result is the `--disk-read-mb-s`
+    of `python -m opennav.measure` (G8)."""
     import random
     size = os.path.getsize(args.file)
     rnd = random.Random(args.seed)
     block = args.block
     n = args.n
+    if block % 4096 or size < block + 4096:
+        raise SystemExit("diskread: --block must be a multiple of 4096 and the file larger than one block")
     if sys.platform != "win32":
-        raise SystemExit("diskread: only the Windows unbuffered path is implemented")
+        return _diskread_posix(args.file, size, block, n, rnd)
     import ctypes as ct
     from ctypes import wintypes as wt
     k32 = ct.WinDLL("kernel32", use_last_error=True)
@@ -542,6 +649,37 @@ def diskread(args):
     wall = time.perf_counter() - t0
     k32.CloseHandle(h)
     return dict(file=str(args.file), file_bytes=size, block=block, reads=n, mb_per_s=total / 1e6 / wall,
+                iops=n / wall, latency_ms=_percentiles([x * 1000 for x in lat]))
+
+
+def _diskread_posix(path, size, block, n, rnd):
+    import mmap
+    if sys.platform.startswith("linux"):
+        flags, how = os.O_RDONLY | os.O_DIRECT, "O_DIRECT"
+    else:
+        flags, how = os.O_RDONLY, "F_NOCACHE"
+    try:
+        fd = os.open(path, flags)
+    except OSError as e:
+        raise SystemExit(f"diskread: cannot open {path} with {how} ({e.strerror}); tmpfs and some overlay "
+                         f"filesystems refuse it: use a file on the disk being measured") from e
+    try:
+        if how == "F_NOCACHE":
+            import fcntl
+            fcntl.fcntl(fd, getattr(fcntl, "F_NOCACHE", 48), 1)
+        buf = mmap.mmap(-1, block)           # page-aligned, as O_DIRECT requires
+        total, lat = 0, []
+        t0 = time.perf_counter()
+        for _ in range(n):
+            off = rnd.randrange(0, (size - block) // 4096) * 4096
+            a = time.perf_counter()
+            got = os.preadv(fd, [buf], off)
+            lat.append(time.perf_counter() - a)
+            total += got
+        wall = time.perf_counter() - t0
+    finally:
+        os.close(fd)
+    return dict(file=str(path), file_bytes=size, block=block, reads=n, cache_bypass=how, mb_per_s=total / 1e6 / wall,
                 iops=n / wall, latency_ms=_percentiles([x * 1000 for x in lat]))
 
 
@@ -608,6 +746,15 @@ def main(argv=None):
                    help="shares of local (<25 km), regional (25-150 km), long (>=150 km) trips")
     p.add_argument("--start", default="2026-11-16T00:00:00-05:00", help="Monday 00:00; departures over the week")
     p.add_argument("--minutes", type=int, default=0, help="0: random minute of the week")
+    p = sub.add_parser("stress")
+    p.add_argument("pkg"); p.add_argument("out")
+    p.add_argument("--coast", type=int, default=50, help="coast-to-coast trips")
+    p.add_argument("--islands", type=int, default=50, help="island trips (half island_in, half island_out)")
+    p.add_argument("--edge-share", type=float, default=0.02, help="westmost/eastmost share of main-component nodes")
+    p.add_argument("--coast-min-km", type=float, default=3000.0)
+    p.add_argument("--island-min-nodes", type=int, default=5)
+    p.add_argument("--seed", type=int, default=8)
+    p.add_argument("--start", default="2026-11-16T00:00:00-05:00")
     p = sub.add_parser("native")
     p.add_argument("pkg"); p.add_argument("pages"); p.add_argument("trips"); p.add_argument("out")
     p.add_argument("--cache-bytes", type=int, default=200_000_000)
@@ -633,7 +780,7 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=2); p.add_argument("--cache-bytes", type=int, default=150_000_000)
     p.add_argument("--limit", type=int)
     a = ap.parse_args(argv)
-    fn = {"clip": clip, "prepare": prepare, "bounds": prepare, "trips": trips, "native": native, "oracle": oracle,
+    fn = {"clip": clip, "prepare": prepare, "bounds": prepare, "trips": trips, "stress": stress, "native": native, "oracle": oracle,
           "compare": compare, "columns": columns, "diskread": diskread, "workers": workers}[a.phase]
     res = fn(a)
     print(json.dumps(res, indent=1, default=str))

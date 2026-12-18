@@ -220,12 +220,16 @@ class _Tiles:
         t0 = time.perf_counter()
         store = TileStore(Path(spec["package"]))
         kw = {"cache_bytes": int(spec["cache_bytes"]), "ledger": ledger}
+        if spec.get("max_states") is not None:
+            kw["max_states"] = int(spec["max_states"])
         if native:
             if spec.get("pages"):
                 kw["pages"] = spec["pages"]
             if spec.get("library"):
                 kw["library"] = spec["library"]
         self.router = R(store, **kw)
+        from .ledger import register_router
+        self.index_parts = register_router(ledger, self.router)
         self.load_s = time.perf_counter() - t0
         self.info = {"tiles": store.n_tiles, "edges": sum(t["edges"] for t in store.tiles),
                      "package_bytes": sum(t["bytes"] for t in store.tiles)}
@@ -237,7 +241,8 @@ class _Tiles:
 
     def stats(self) -> dict:
         r = self.router
-        out = {"stages": self.stages, "cache": dict(r.cache.stats)}
+        out = {"stages": self.stages, "cache": dict(r.cache.stats), "index": self.index_parts,
+               "max_states": getattr(r, "max_states", None)}
         from ..tiles import fileio
         out["file_io"] = {"policy": fileio.policy(), **fileio.STATS}
         for k in ("peak_page_bytes", "page_misses", "peak_scratch_bytes"):

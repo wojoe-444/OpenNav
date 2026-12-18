@@ -117,6 +117,38 @@ measurement on `workflow_dispatch` or when a PR gets the `measure-atlanta` label
 * Windows: after a limit hit, `PeakJobMemoryUsed` includes the rejected request, so it can exceed the limit.
   Measured on Windows 11 with a 150 MB limit: one rejected 10 MB request gave a peak of ~160 MB.
 * Windows CPU time per route has 15.6 ms resolution (`process_time`), so its p50 reads 31.25 ms.
+* `per_trip` is CPU per trip over **all** trips, failures included. The workload's `cpu_ms_per_route` and
+  `latency_ms` average routed trips only, which flatters a run with failures: a search that exhausts its component
+  and fails is the expensive kind. Sources, in order:
+  1. `cpu_ms_all_trips` (or `cpu_ms_per_trip`) from the workload, whose `trips` must equal the run's trips;
+  2. the routed-only figures, when every trip routed;
+  3. the sum of the workers' routing CPU (`route_cpu_s`) divided by all trips.
+
+  With none of these, the check `all_trips_denominators` fails.
+* `state_limit_not_hit` fails on any `SearchLimitError`. `--max-states` sets the limit (router default 5,000,000).
+  A trip over the limit is a capacity failure, not "no route".
+* `bounds`: whether each worker loaded the lower-bound graph (`router_stats[].prepared.bound_bytes > 0`).
+  `QueryPages` skips `bounds.bin` without an error when the file is larger than the page budget, and long trips then
+  cost several times more CPU. `--require-bounds` turns this into the failing check `bounds_loaded`.
+* `physical_io` (G8): bytes and requests the cgroup read from block devices (`io.stat`, so page-cache hits are not
+  in it), divided by the routing wall time. This is an upper bound on the routing rate, because load-time reads
+  are in the numerator. `io.stat` exists only when the `io` controller is enabled for the delegated subtree
+  (`echo +io > $D/cgroup.subtree_control`); without it the report says so.
+  - With `--disk-read-mb-s R` (from `python -m benchmarks.multistate diskread FILE`: O_DIRECT on Linux,
+    `FILE_FLAG_NO_BUFFERING` on Windows, `F_NOCACHE` on macOS, 256 KiB random reads at QD1), the check
+    `io_within_disk_budget` requires a rate <= `--max-io-fraction` (default 0.5) x R.
+  - `device_io` is the same delta read from the data disk's `/sys/dev/block/M:m/stat`. It covers every process on
+    that device, so it is context, not the figure.
+* Ledger lines `index` and `path_check`:
+  - `index` is the parsed manifest's Python objects beyond the manifest file size (which `skeleton` counts), plus
+    the native page index lists. Both are measured once with `getsizeof`.
+  - `path_check` now also gauges `PathGuard`'s per-tile transition-key sets, on top of the tiles it reads.
+* Worst-case trips: `python -m benchmarks.multistate stress PKG OUT.csv` writes three kinds:
+  - `coast`: farthest west x farthest east nodes of the main road component;
+  - `island_out`: the origin is on a small component disconnected from the main one;
+  - `island_in`: the reverse of `island_out`. Its search can exhaust the main component before it fails.
+
+  The `Measure` workflow runs them on the 64-tile cut as a non-gate run (`stress-linux.json`).
 * Job notifications are asynchronous. The meter waits up to 3 s for the job's `active_process_zero` before it
   counts limit hits. Before this fix, 3 of 15 over-limit probes reported 0 hits; after it, 0 of 25 did. The Windows
   runs below predate the fix, but they cannot have hit their limits: their peaks were 292 MB against 350 MB and
@@ -247,6 +279,7 @@ reads are a no-op change; its schedule changed). Atlanta is 1.0 M edges and 100 
   `pgmajfault` does not count `pread`. The read volume per trip at national scale is G8's question.
 * Worker processes are spawned (Windows) or forked from a numpy-free coordinator (Linux default), so the
   interpreter is not shared between workers (runtime line about 54 MB anon per worker on Linux, 93 MB commit on Windows).
-* No disk-throughput measurement: disk class is reported, not speed (G8 needs it). A first cold-read check of the
-  WSL2 host (contended, so not a sustained rate) is in [wsl-host.md](wsl-host.md).
+* Disk speed is measured by the separate `diskread` benchmark, not by the measured run. The physical read rate of
+  a run is in `physical_io`, but only when the `io` controller is delegated. A first cold-read check of the WSL2
+  host (contended, so not a sustained rate) is in [wsl-host.md](wsl-host.md).
 * A single 100-trip Atlanta run is not national evidence and says nothing about G7/G9.

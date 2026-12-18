@@ -52,9 +52,9 @@ jobs:
           set -eux
           D=/sys/fs/cgroup/opennav-ci
           sudo mkdir -p $D/launcher
-          for c in memory cpu cpuset; do echo "+$c" | sudo tee /sys/fs/cgroup/cgroup.subtree_control || true; done
+          for c in memory cpu cpuset io; do echo "+$c" | sudo tee /sys/fs/cgroup/cgroup.subtree_control || true; done
           sudo chown -R "$(id -u):$(id -g)" $D
-          for c in memory cpu cpuset; do echo "+$c" > $D/cgroup.subtree_control || true; done
+          for c in memory cpu cpuset io; do echo "+$c" > $D/cgroup.subtree_control || true; done
           cat $D/cgroup.subtree_control
           # this shell (and everything it starts) moves into the delegated subtree; moving a process between
           # groups needs write access to their common ancestor, which the runner user now owns
@@ -96,15 +96,25 @@ jobs:
           mkdir -p $W
           python -m benchmarks.native_tiles_atlanta build $W/atl64 --rows 100 --seed 52
           python -m benchmarks.native_tiles_atlanta prepare $W/atl64 --pages $W/atl64-pages --fine-bounds --snap-index --transit-core
+          # worst-case trips (not a gate): coast-to-coast across the cut and island pairs
+          python -m benchmarks.multistate stress $W/atl64 $W/stress-trips.csv --coast 20 --islands 20 | tee $W/stress-trips.json
           du -sh $OPENNAV_DATA_DIR/regions/atlanta $W/atl64 $W/atl64-pages
+      - name: Uncached random-read rate of the runner's disk (O_DIRECT, 256 KiB, QD1)
+        run: |
+          set -eux
+          # random data, written through: a sparse or zero-filled file would read back without touching the disk
+          dd if=/dev/urandom of=$W/diskread.bin bs=1M count=1024 oflag=direct status=none
+          python -m benchmarks.multistate diskread $W/diskread.bin --n 2000 | tee $W/diskread.json
+          echo "DISK_MBS=$(python -c 'import json,sys; print(round(json.load(open(sys.argv[1]))["mb_per_s"], 1))' $W/diskread.json)" >> "$GITHUB_ENV"
+          rm -f $W/diskread.bin
       - name: Measure G0 and the G6 proxy in cgroups (page cache dropped before each run)
         run: |
           set -x
           D=/sys/fs/cgroup/opennav-ci
           sudo mkdir -p $D/launcher
-          for c in memory cpu cpuset; do echo "+$c" | sudo tee /sys/fs/cgroup/cgroup.subtree_control || true; done
+          for c in memory cpu cpuset io; do echo "+$c" | sudo tee /sys/fs/cgroup/cgroup.subtree_control || true; done
           sudo chown -R "$(id -u):$(id -g)" $D
-          for c in memory cpu cpuset; do echo "+$c" > $D/cgroup.subtree_control || true; done
+          for c in memory cpu cpuset io; do echo "+$c" > $D/cgroup.subtree_control || true; done
           cat $D/cgroup.subtree_control
           echo $$ | sudo tee $D/launcher/cgroup.procs
           G=$OPENNAV_DATA_DIR/regions/atlanta/graph.pkl
@@ -123,7 +133,8 @@ jobs:
             --report $W/g0-linux-malloc.json --note "G0 diagnosis: MALLOC_MMAP_THRESHOLD_=131072" \
             || echo "G0 malloc diagnosis: some checks failed; see g0-linux-malloc.json"
           G6="--meter cgroup --cgroup-parent $D --engine native-tiles --package $W/atl64 --pages $W/atl64-pages
-              --trips $W/atl64/trips.csv --workers 2 --chunk 10 --cache-bytes 32000000 --target-peak 350000000"
+              --trips $W/atl64/trips.csv --workers 2 --chunk 10 --cache-bytes 32000000 --target-peak 350000000
+              --require-bounds --disk-read-mb-s $DISK_MBS"
           # G6 gate runs: page-cache bounding on (default), origin-tile scheduling (default), 350 MB cap
           for i in 1 2 3; do
             sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
@@ -134,6 +145,17 @@ jobs:
           sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
           python -m opennav tiles measure $G6 --memory-max 1000000000 --output $W/g6-uncapped.csv \
             --report $W/g6-linux-uncapped.json --note "G6 with a 1 GB cap on GitHub-hosted ubuntu-latest" || status=1
+          # glibc A/B (not a gate run): the same 350 MB run with the dynamic mmap threshold pinned at 128 KiB, so
+          # freed large blocks go back to the OS instead of staying in the heap
+          sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+          MALLOC_MMAP_THRESHOLD_=131072 python -m opennav tiles measure $G6 --memory-max 350000000 \
+            --output $W/g6-malloc.csv --report $W/g6-linux-malloc.json \
+            --note "G6 A/B: MALLOC_MMAP_THRESHOLD_=131072, 350 MB cap" || echo "G6 malloc A/B: checks failed"
+          # worst-case trips (not a gate run): island_in searches exhaust the main component before failing
+          sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+          python -m opennav tiles measure ${G6/atl64\/trips.csv/stress-trips.csv} --memory-max 1000000000 \
+            --output $W/stress.csv --report $W/stress-linux.json --note "stress trips, 1 GB cap" \
+            || echo "stress: checks failed (expected: island trips do not route); see stress-linux.json"
           # A/B in the same job: the behaviour before 8.3/9.2 (page cache kept, input-order chunks), 1 GB cap
           sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
           OPENNAV_FILE_CACHE=keep python -m opennav tiles measure $G6 --memory-max 1000000000 --schedule input \
@@ -146,7 +168,7 @@ jobs:
           python - "$W" <<'PY'
           import json, sys, pathlib
           w = pathlib.Path(sys.argv[1])
-          for f in sorted(w.glob("g*-linux*.json")):
+          for f in sorted(w.glob("*-linux*.json")):
               r = json.loads(f.read_text()); m = r["meter"]; wk = r.get("workload") or {}
               st = m.get("at_max_sample") or {}
               print(f"{f.name}: peak {m.get('peak_bytes')} anon {st.get('anon')} file {st.get('file')} "
@@ -155,6 +177,12 @@ jobs:
                     f"route_wall {wk.get('route_wall_s')} sha {wk.get('output_sha256', '')[:12]} "
                     f"steady {(r.get('ledger_vs_meter_steady') or {}).get('relative_difference')} "
                     f"balance {wk.get('balance')} -> {r.get('gate_evidence')}")
+              io, pt = r.get("physical_io") or {}, r.get("per_trip") or {}
+              print(f"  io: read {io.get('read_bytes')} B in {io.get('read_ios')} requests, {io.get('read_mb_per_s')} "
+                    f"MB/s = {io.get('fraction_of_disk')} of {io.get('disk_read_mb_s')} MB/s [{io.get('source')}]; "
+                    f"bounds {(r.get('bounds') or {}).get('loaded')}; per trip (all trips) "
+                    f"{(pt.get('cpu_ms') or {}).get('mean')} CPU-ms [{pt.get('basis') or pt.get('reason')}]; "
+                    f"errors {wk.get('error_kinds')}; failed {[k for k, c in r['checks'].items() if not c.get('ok')]}")
           PY
           exit $status
       - if: always()

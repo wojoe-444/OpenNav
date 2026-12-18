@@ -108,6 +108,18 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
                          "order from one shared list")
     ap.add_argument("--start-method", choices=("spawn", "fork", "forkserver"), help="multiprocessing start method")
     ap.add_argument("--cache-bytes", type=int, default=32_000_000, help="tiles: per-worker cache budget")
+    ap.add_argument("--max-states", type=int,
+                    help="tiles: search state limit per query (router default 5,000,000); a trip over it is a "
+                         "SearchLimitError row, and any such row fails the check `state_limit_not_hit`")
+    ap.add_argument("--require-bounds", action="store_true",
+                    help="native-tiles: fail unless every worker loaded the lower-bound graph (bounds.bin). The "
+                         "router drops it silently when it does not fit the page budget; long trips then cost "
+                         "several times more CPU")
+    ap.add_argument("--disk-read-mb-s", type=float,
+                    help="G8: the disk's measured uncached random-read rate in MB/s (`python -m benchmarks."
+                         "multistate diskread`); with it, the physical read rate from cgroup io.stat is checked "
+                         "against --max-io-fraction of it")
+    ap.add_argument("--max-io-fraction", type=float, default=0.5, help="G8: allowed share of --disk-read-mb-s")
     ap.add_argument("--meter", choices=("auto", "cgroup", "cgroup-self", "job", "none"), default="auto")
     ap.add_argument("--memory-max", type=int, default=1_000_000_000, help="enforced limit in bytes")
     ap.add_argument("--cpus", type=int, default=2)
@@ -158,8 +170,79 @@ def make_trips(args) -> int:
     return args.make_trips
 
 
+#: all-trips per-trip figures in the workload result (errors and failed trips included in the denominator); the
+#: first name is the contract, the second is accepted too
+ALL_TRIPS_CPU = ("cpu_ms_all_trips", "cpu_ms_per_trip")
+ALL_TRIPS_LATENCY = ("latency_ms_all_trips", "latency_ms_per_trip")
+
+
+def _first(d: dict, names) -> dict | None:
+    for n in names:
+        if isinstance(d.get(n), dict) and d[n].get("mean") is not None:
+            return d[n]
+    return None
+
+
+def bounds_info(work: dict | None) -> dict:
+    """Did every worker load the lower-bound graph? From each worker's `router_stats[].prepared.bound_bytes`."""
+    stats = (work or {}).get("router_stats") or []
+    prepared = [s.get("prepared") for s in stats if isinstance(s, dict)]
+    if not prepared or all(p is None for p in prepared):
+        return {"loaded": None, "reason": "no prepared native pages reported (engine without a bound graph)"}
+    sizes = [(p or {}).get("bound_bytes") for p in prepared]
+    return {"loaded": all(isinstance(b, int) and b > 0 for b in sizes), "bound_bytes": sizes}
+
+
+def per_trip(work: dict | None) -> dict:
+    """Per-trip CPU and latency over *all* trips. The workload's `cpu_ms_per_route` and `latency_ms` average the
+    routed trips only, which flatters a run with failures (a trip that searched to exhaustion and failed is the
+    expensive kind). Uses the workload's all-trips figures when it reports them; when every trip was routed the
+    routed-only figures are the same thing; otherwise the denominator is unknown."""
+    w = work or {}
+    trips, routed = w.get("trips"), w.get("routed")
+    cpu, lat = _first(w, ALL_TRIPS_CPU), _first(w, ALL_TRIPS_LATENCY)
+    if cpu is not None:
+        n = cpu.get("trips", cpu.get("n"))
+        ok = n is None or n == trips
+        return {"ok": ok, "basis": "all trips (workload)", "cpu_ms": cpu, "latency_ms": lat, "trips": trips,
+                **({} if ok else {"reason": f"all-trips figure covers {n} of {trips} trips"})}
+    if trips is not None and routed == trips:
+        return {"ok": True, "basis": "every trip routed: routed-only figures are all-trips figures",
+                "cpu_ms": w.get("cpu_ms_per_route"), "latency_ms": w.get("latency_ms"), "trips": trips}
+    # each worker process reports the CPU it spent in its routing loop: their sum over all trips is a mean
+    # per trip that includes the failed ones (and the loop's own small per-chunk overhead)
+    ws = [s for s in (w.get("router_stats") or []) if isinstance(s, dict) and "worker" in s]
+    if trips and ws and len(ws) == w.get("workers") and all(s.get("route_cpu_s") is not None for s in ws):
+        total = sum(s["route_cpu_s"] for s in ws)
+        routed_mean = (w.get("cpu_ms_per_route") or {}).get("mean")
+        return {"ok": True, "basis": "sum of worker routing CPU / all trips (latency: routed trips only)",
+                "cpu_ms": {"mean": round(total * 1000 / trips, 3), "trips": trips},
+                "routed_only_cpu_ms_mean": routed_mean, "latency_ms": None, "trips": trips}
+    return {"ok": False, "trips": trips, "routed": routed,
+            "reason": f"the workload reports CPU and latency over routed trips only ({routed} of {trips}); "
+                      f"per-trip figures over all trips ({' or '.join(ALL_TRIPS_CPU)}, or per-worker "
+                      f"route_cpu_s) are missing"}
+
+
+def io_rate(meter_rep: dict, work: dict | None, disk_read_mb_s: float | None, fraction: float) -> dict:
+    """G8: physical bytes the group read (cgroup io.stat) per second of the routing phase. Load-time reads are
+    in the numerator too, so this is an upper bound on the routing phase's rate."""
+    io = meter_rep.get("io") or {}
+    wall = (work or {}).get("route_wall_s")
+    out = {"measured": bool(io.get("measured")), "source": io.get("source") or io.get("reason"),
+           "read_bytes": io.get("rbytes"), "read_ios": io.get("rios"), "route_wall_s": wall,
+           "disk_read_mb_s": disk_read_mb_s, "max_fraction": fraction}
+    if out["measured"] and wall:
+        out["read_mb_per_s"] = round(io["rbytes"] / 1e6 / wall, 3)
+        out["note"] = "all bytes the group read during the run / routing wall time (an upper bound)"
+        if disk_read_mb_s:
+            out["fraction_of_disk"] = round(out["read_mb_per_s"] / disk_read_mb_s, 4)
+    return out
+
+
 def evaluate(meter_rep: dict, work: dict | None, *, target_peak: int | None, tolerance: float,
-             launcher_bytes: int = 0) -> dict:
+             launcher_bytes: int = 0, require_bounds: bool = False, disk_read_mb_s: float | None = None,
+             max_io_fraction: float = 0.5) -> dict:
     """Checks and the ledger-vs-meter comparison. Pure function (unit-tested)."""
     checks: dict[str, dict] = {}
     completed = bool(work) and not work.get("fatal") and meter_rep.get("returncode") == 0 \
@@ -170,6 +253,22 @@ def evaluate(meter_rep: dict, work: dict | None, *, target_peak: int | None, tol
         checks["all_trips_accounted"] = {"ok": work.get("not_routed", 1) == 0,
                                          "trips": work.get("trips"), "routed": work.get("routed"),
                                          "errors": work.get("errors"), "not_routed": work.get("not_routed")}
+        hits = (work.get("error_kinds") or {}).get("SearchLimitError", 0)
+        checks["state_limit_not_hit"] = {"ok": hits == 0, "search_limit_errors": hits,
+                                         "note": "a trip over the state limit is a capacity failure, not 'no route'"}
+    pt = per_trip(work)
+    if work:
+        checks["all_trips_denominators"] = {k: v for k, v in pt.items() if k in ("ok", "basis", "reason", "trips")}
+    bounds = bounds_info(work)
+    if require_bounds:
+        checks["bounds_loaded"] = {"ok": bounds["loaded"] is True, **bounds}
+    io = io_rate(meter_rep, work, disk_read_mb_s, max_io_fraction)
+    if disk_read_mb_s:
+        rate = io.get("read_mb_per_s")
+        checks["io_within_disk_budget"] = {
+            "ok": rate is not None and rate <= max_io_fraction * disk_read_mb_s, "read_mb_per_s": rate,
+            "limit_mb_per_s": round(max_io_fraction * disk_read_mb_s, 3),
+            **({} if rate is not None else {"reason": io.get("source") or "physical reads not measured"})}
     oom = meter_rep.get("oom_kills")
     hits = meter_rep.get("memory_limit_hits")
     checks["no_oom"] = {"ok": (oom in (0, None)) and (hits in (0, None)) and (oom is not None or hits is not None),
@@ -221,12 +320,13 @@ def evaluate(meter_rep: dict, work: dict | None, *, target_peak: int | None, tol
         evidence += ("; the limit was binding (memory.peak = the cap, page cache reclaimed): this shows the run fits "
                      "under the cap, not its unconstrained peak")
     return {"checks": checks, "all_checks_ok": all_ok, "accounting_reliable": bool(basis and basis["within"]),
+            "per_trip": pt, "bounds": bounds, "physical_io": io,
             "ledger_vs_meter": lvm, "ledger_vs_meter_steady": steady, "qualifying": qualifying and all_ok,
             "gate_evidence": evidence}
 
 
 def run(args) -> int:
-    from .host import host_report
+    from .host import device_io, device_io_delta, host_report
     if args.engine == "monolith" and args.package:
         raise SystemExit("--package is for tile engines")
     if args.engine != "monolith" and not args.package:
@@ -244,7 +344,8 @@ def run(args) -> int:
             "library": str(args.library) if args.library else None, "trips": str(args.trips), "limit": args.limit,
             "workers": args.workers, "chunk": args.chunk, "schedule": args.schedule,
             "start_method": args.start_method,
-            "cache_bytes": args.cache_bytes, "output": str(args.output) if args.output else None,
+            "cache_bytes": args.cache_bytes, "max_states": args.max_states,
+            "output": str(args.output) if args.output else None,
             "result": str(work_dir / "result.json"), "sync_dir": str(work_dir)}
     (work_dir / "spec.json").write_text(json.dumps(spec))
     env = dict(os.environ)
@@ -254,7 +355,8 @@ def run(args) -> int:
     env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     argv = [sys.executable, "-m", "opennav.measure.workload", str(work_dir / "spec.json")]
     data_path = args.package or args.graph or Path.cwd()
-    host = host_report(data_path, disk_label=args.disk_label)
+    host = host_report(data_path, disk_label=args.disk_label, disk_read_mb_s=args.disk_read_mb_s)
+    dev0 = device_io(data_path)
     meter = make_meter(args)
     if hasattr(meter, "prepare_dir"):
         meter.prepare_dir(work_dir)
@@ -267,15 +369,17 @@ def run(args) -> int:
             launcher_bytes = process_memory().get("charged") or 0
     finally:
         meter.cleanup()
+    device = device_io_delta(dev0, device_io(data_path), m.get("wall_s"))
     res_path = work_dir / "result.json"
     work = json.loads(res_path.read_text()) if res_path.exists() else None
     stderr_tail = (work_dir / "stderr.txt").read_text(errors="replace")[-4000:]
     ev = evaluate(m, work, target_peak=args.target_peak, tolerance=args.ledger_tolerance,
-                  launcher_bytes=launcher_bytes)
+                  launcher_bytes=launcher_bytes, require_bounds=args.require_bounds,
+                  disk_read_mb_s=args.disk_read_mb_s, max_io_fraction=args.max_io_fraction)
     report = {"schema": "opennav-measure/1", "measured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
               "note": args.note, "argv": sys.argv[1:], "host": host, "spec": {k: v for k, v in spec.items()
                                                                                if k != "result"},
-              "meter": m, "workload": work, **ev, "stderr_tail": stderr_tail if not ev["all_checks_ok"] else ""}
+              "meter": m, "workload": work, "device_io": device, **ev, "stderr_tail": stderr_tail if not ev["all_checks_ok"] else ""}
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=1, default=str))
     print(summary(report))
@@ -284,9 +388,11 @@ def run(args) -> int:
 
 def summary(rep: dict) -> str:
     m, w = rep["meter"], rep.get("workload") or {}
-    mb = (lambda b: "n/a" if b is None else f"{b / 1e6:.1f} MB")
+    def mb(b):
+        return "n/a" if b is None else f"{b / 1e6:.1f} MB"
     lvm = rep.get("ledger_vs_meter") or {}
     st = rep.get("ledger_vs_meter_steady") or {}
+    pt, bd, io = rep.get("per_trip") or {}, rep.get("bounds") or {}, rep.get("physical_io") or {}
     lines = [f"meter: {m['meter']} ({'qualifying' if m.get('qualifying') else 'NOT qualifying'})",
              f"workload: {w.get('engine')} x{w.get('workers')} workers, {w.get('routed')}/{w.get('trips')} routed, "
              f"{w.get('errors')} errors, route wall {w.get('route_wall_s')} s, "
@@ -295,6 +401,11 @@ def summary(rep: dict) -> str:
              f"limit hits {m.get('memory_limit_hits')}"
              + (f", LIMIT BINDING (reclaim events {m.get('limit_reclaim_events')}, max sampled anon "
                 f"{mb(m.get('max_sampled_anon'))})" if m.get("limit_binding") else ""),
+             f"per trip (all trips): {(pt.get('cpu_ms') or {}).get('mean')} CPU-ms mean [{pt.get('basis') or pt.get('reason')}]"
+             f"; bounds loaded: {bd.get('loaded')}",
+             f"physical reads: {io.get('read_bytes')} B, {io.get('read_mb_per_s')} MB/s over the routing phase "
+             f"[{io.get('source')}]" + (f", {io.get('fraction_of_disk')} of the disk's {io.get('disk_read_mb_s')} MB/s"
+                                        if io.get("fraction_of_disk") is not None else ""),
              f"ledger {mb(lvm.get('ledger_bytes'))} vs meter {mb(lvm.get('meter_bytes'))}: "
              f"{lvm.get('relative_difference')} at peak; after warm-up {mb(st.get('ledger_bytes'))} vs "
              f"{mb(st.get('meter_bytes'))}: {st.get('relative_difference')}",

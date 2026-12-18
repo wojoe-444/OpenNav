@@ -29,8 +29,11 @@ LINES = {
     "cost_model": "monolithic CostModel arrays",
     "router": "monolithic Router arrays (turn arcs, snap index)",
     "skeleton": "shared read-only package metadata (manifest, extents, boundaries)",
+    "index": "Python objects of the package index: parsed manifest beyond its file size (counted in skeleton) "
+             "and the native page index (page/snap/transit entry lists)",
     "tile_cache": "TileCache: raw tile bytes + derived weight arrays",
-    "path_check": "runtime allowed-edge check (tiles.allowed.PathGuard): tiles read to check returned routes",
+    "path_check": "runtime allowed-edge check (tiles.allowed.PathGuard): tiles read to check returned routes, "
+                  "and its per-tile sets of transition keys",
     "pages": "native weighted pages + prepared immutable page/transit LRU",
     "overlay": "lower-bound graph / shortcut overlay",
     "snap_index": "snap order ranks and spatial snap blocks",
@@ -243,3 +246,72 @@ def arrays_nbytes(obj, depth: int = 1, _seen=None) -> int:
 
     visit(obj, depth)
     return total
+
+
+def deep_sizeof(obj, _seen=None) -> int:
+    """`sys.getsizeof` summed over a tree of dicts, lists, tuples, sets and scalars (numpy arrays count their
+    `nbytes`). Shared objects are counted once. For the Python-object parts of the index, which no component
+    reports in bytes."""
+    seen = _seen if _seen is not None else set()
+    total = 0
+    stack = [obj]
+    while stack:
+        v = stack.pop()
+        if id(v) in seen:
+            continue
+        seen.add(id(v))
+        nb = getattr(v, "nbytes", None)
+        if isinstance(nb, int) and hasattr(v, "dtype"):
+            total += nb
+            continue
+        total += sys.getsizeof(v)
+        if isinstance(v, dict):
+            stack.extend(v.keys())
+            stack.extend(v.values())
+        elif isinstance(v, (list, tuple, set, frozenset)):
+            stack.extend(v)
+    return total
+
+
+def _set_bytes(sets: dict) -> int:
+    """Model of a dict of sets of Python ints: each set's own size + 32 bytes per element + the dict."""
+    return sys.getsizeof(sets) + sum(sys.getsizeof(v) + 32 * len(v) for v in list(sets.values()))
+
+
+def register_router(ledger: "Ledger | None", router) -> dict:
+    """Lines the tile routers do not report themselves (review WP4.2):
+
+    * ``index``: the parsed manifest's Python objects beyond the manifest file size (the ``skeleton`` line
+      counts the file size), and the native page index lists of `QueryPages`; both are fixed after load, so
+      they are measured once (model(getsizeof));
+    * ``path_check``: a gauge of `PathGuard`'s per-tile transition-key sets, which grow with the tiles routes
+      touch; the tile bytes it reads are already in this line through its `TileCache`.
+
+    Returns the measured parts (also when `ledger` is None)."""
+    store = getattr(router, "store", None)
+    parts = {}
+    if store is not None:
+        try:
+            manifest_file = (store.root / "manifest.json").stat().st_size
+        except OSError:
+            manifest_file = 0
+        parsed = deep_sizeof(getattr(store, "tiles", None))
+        parts["manifest_parsed"] = parsed
+        parts["manifest_file"] = manifest_file
+        parts["manifest_excess"] = max(0, parsed - manifest_file)
+    prepared = getattr(router, "prepared", None)
+    if prepared is not None:
+        seen: set = set()
+        parts["native_index"] = sum(deep_sizeof(getattr(prepared, k, None), seen)
+                                    for k in ("pages", "snap_entries", "transit_entries"))
+    if ledger is not None:
+        key = id(router)
+        ledger.set("index", (key, "manifest"), parts.get("manifest_excess", 0), basis="model(getsizeof)")
+        ledger.set("index", (key, "native"), parts.get("native_index", 0), basis="model(getsizeof)")
+        guard = getattr(router, "path_guard", None)
+        if guard is not None:
+            def x_keys() -> int:
+                checker = getattr(guard, "_checker", None)
+                return _set_bytes(checker._x_keys) if checker is not None else 0
+            ledger.gauge("path_check", (key, "x_keys"), x_keys, basis="model(getsizeof+32 B/int)")
+    return parts

@@ -181,7 +181,8 @@ def _meter(**kw):
 
 
 def _work(ledger_peak=270_000_000, **kw):
-    base = {"fatal": [], "not_routed": 0, "trips": 10, "routed": 9, "errors": 1,
+    base = {"fatal": [], "not_routed": 0, "trips": 10, "routed": 9, "errors": 1, "workers": 2,
+            "router_stats": [{"worker": 0, "route_cpu_s": 0.2}, {"worker": 1, "route_cpu_s": 0.3}],
             "ledger": {"peak_sum_of_process_peaks": ledger_peak, "peak_lines": {"runtime": 1}}}
     base.update(kw)
     return base
