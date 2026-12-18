@@ -69,7 +69,7 @@ def build(args):
 
     args.root.mkdir(parents=True, exist_ok=False)
     start = perf_counter()
-    graph = RoadGraph.load(region_dir('atlanta') / 'graph.pkl')
+    graph = RoadGraph.load(args.graph or region_dir('atlanta') / 'graph.pkl')
     loaded = perf_counter()
     manifest = build_tiles(graph, args.root, tile_target_edges=args.tile_edges, log=lambda *_: None)
     order = write_snap_order(graph, args.root)
@@ -184,7 +184,7 @@ def run(args, process):
         from opennav.engine.graph import RoadGraph
         from opennav.engine.native import region_dir
         from opennav.engine.search import Router
-        router = Router(RoadGraph.load(region_dir('atlanta') / 'graph.pkl'))
+        router = Router(RoadGraph.load(args.graph or region_dir('atlanta') / 'graph.pkl'))
     load_s = perf_counter() - before
     loaded_rss = process.memory_info().rss
     phases = profile_native(router) if native and args.profile else None
@@ -312,6 +312,7 @@ def main():
     parser.add_argument('--tile-edges', type=int, default=16_000)
     parser.add_argument('--cache-bytes', type=int, default=24_000_000)
     parser.add_argument('--library', type=Path)
+    parser.add_argument('--graph', type=Path, help="build, oracle: the graph.pkl to cut (default: the region's graph.pkl)")
     parser.add_argument('--pages', type=Path, help='new directory for prepare; existing directory for native')
     parser.add_argument('--fine-bounds', action='store_true', help='prepare: use 0.005-degree entrance cells')
     parser.add_argument('--snap-index', action='store_true', help='prepare: include checked spatial snap blocks')

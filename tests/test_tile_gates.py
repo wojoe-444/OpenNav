@@ -554,3 +554,65 @@ def test_native_router_runs_the_runtime_path_guard(grid, tmp_path):
             continue
     st = router.path_guard.stats()
     assert n >= 20 and (st["routes"], st["checked"], st["violations"]) == (n, n, 0)
+
+
+def test_batch_path_check_gives_the_path_checker_verdicts(grid):
+    """`benchmarks.step8.batch_violations` (G4 at scale: each tile read once for all routes) flags exactly the
+    routes `PathChecker` flags, on real routes and on forged ones (dropped edge, unknown local, wrong key, reversed)."""
+    from benchmarks.step8 import batch_violations
+    store, params = grid["store"], grid["params"]
+    router = TileRouter(store, params, path_check="off")
+    routes = []
+    for o, d, when, traffic in grid_trips(40, seed=11):
+        try:
+            routes.append(list(router.route(o, d, dep(when), traffic).edges))
+        except SnapError:
+            continue
+    assert len(routes) >= 20
+    rng = random.Random(3)
+    forged = []
+    for r in routes[:10]:
+        if len(r) < 4:
+            continue
+        k = rng.randrange(1, len(r) - 1)
+        forged += [r[:k] + r[k + 1:], r[:k] + [EdgeRef(r[k].tile, 10 ** 6, r[k].key)] + r[k + 1:],
+                   r[:k] + [EdgeRef(r[k].tile, r[k].local, r[k].key ^ 1)] + r[k + 1:], r[::-1]]
+    items = routes + forged
+    arrays = [(np.array([e.tile for e in r], np.int64), np.array([e.local for e in r], np.int64),
+               np.array([e.key for e in r], np.uint64)) for r in items]
+    bad, counts = batch_violations(store, arrays)
+    want = [bool(PathChecker(store).violations(r)) for r in items]
+    assert [i in bad for i in range(len(items))] == want
+    assert not any(want[:len(routes)]) and sum(want[len(routes):]) >= len(forged) // 2
+    assert counts["routes"] == len(items) and counts["edges"] == sum(len(r) for r in items)
+
+
+def test_snap_order_consistency_against_the_build_graph(grid, tmp_path):
+    """`benchmarks.step8 order-consistency`: a package's snap-order ranks follow its build graph's edge order."""
+    from argparse import Namespace
+
+    from benchmarks.step8 import order_consistency
+    from opennav.tiles.snap import write_snap_order
+    root = copy_package(grid["root"], tmp_path / "pkg")
+    write_snap_order(grid["g"], root)
+    grid["g"].save(tmp_path / "g.pkl")
+    rep = order_consistency(Namespace(pkg=root, graph=tmp_path / "g.pkl", out=tmp_path / "o.json", margin_deg=0.05))
+    assert rep["found_in_package"] == grid["g"].n_edges and rep["missing_from_package"] == 0
+    assert rep["rank_inversions"] == 0 and rep["ranks_unique"]
+
+
+def test_tile_gates_oracle_graph_can_be_given(grid, tmp_path, monkeypatch):
+    """`tile_gates --graph`: the oracle graph comes from that file, not the region's graph.pkl."""
+    import benchmarks.tile_gates as tg
+    grid["g"].save(tmp_path / "g.pkl")
+    monkeypatch.setattr(tg, "GRAPH_PATH", tmp_path / "g.pkl")
+    assert tg._graph().n_edges == grid["g"].n_edges
+
+
+def test_graph_save_accepts_a_str_path(grid, tmp_path):
+    """`RoadGraph.save` takes a str path, as `RoadGraph.load` does (it used to need a Path)."""
+    from opennav.engine.graph import RoadGraph
+    path = tmp_path / "sub" / "g.pkl"
+    grid["g"].save(str(path))
+    g = RoadGraph.load(str(path))
+    assert g.n_edges == grid["g"].n_edges and np.array_equal(g.src, grid["g"].src)
