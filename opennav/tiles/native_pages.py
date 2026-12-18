@@ -20,7 +20,7 @@ from .build import manifest_hash
 from .fileio import BoundedReader
 from .format import decode_tile, encode_tile, layout_columns, tile_layout
 from .keys import NONE32, TileIntegrityError, TileMismatchError, sha256_bytes
-from .snap_pages import snap_page_parts, write_snap_parts
+from .snap_pages import INDEX_KEY as SNAP_INDEX_KEY, snap_page_parts, write_snap_parts
 
 
 class _CorePage(ct.Structure):
@@ -558,7 +558,7 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
     index['pages'] = []
     groups = [] if _bounds_wanted(store, bounds_limits) else None
     if snap_index:
-        index['snap_blocks_v1'] = []
+        index[SNAP_INDEX_KEY] = []
     args = (params, fine_bounds, bounds_cell_deg, snap_index, groups is not None)
     pool = _pool(workers) if workers > 1 else None
     if pool is not None:
@@ -571,7 +571,7 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
         with snap_file as blocks, (directory / 'pages.bin').open('xb') as stream:
             for owner, (data, snap, tile_groups) in enumerate(parts):
                 if blocks is not None:
-                    index['snap_blocks_v1'].append(write_snap_parts(owner, *snap, blocks))
+                    index[SNAP_INDEX_KEY].append(write_snap_parts(owner, *snap, blocks))
                 if groups is not None:
                     groups.append(tile_groups)
                 index['pages'].append([stream.tell(), len(data), sha256_bytes(data)])
@@ -693,7 +693,8 @@ class QueryPages:
             if any(index[key] != value for key, value in _identity(store, params).items()):
                 raise TileMismatchError('rebuild native pages for this package and profile')
             self.pages = index['pages']
-            self.snap_entries = index.get('snap_blocks_v1')
+            self.snap_entries = index.get('snap_blocks_v1')  # v1 (Python reader); v2 below (native)
+            self.snap_entries_v2 = index.get(SNAP_INDEX_KEY)
             self.transit_entries = index.get('transit_core_v1')
             self.path = self.directory / 'pages.bin'
             if self.path.stat().st_size != sum(size for _, size, _ in self.pages):

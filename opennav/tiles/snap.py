@@ -21,6 +21,11 @@ whenever the winner is unambiguous (`TileSnap.tie` is False) and a deterministic
 bound to the manifest hash and checked like a tile. It does not touch the manifest, the tiles or the schema;
 a package without it works exactly as before. With it, `tie` only reports a genuine KD-tree boundary tie.
 
+When prepared pages carry v2 spatial snap blocks (`snap_pages.NativeSnapPages`, `snap.bin` v2), `snap_oracle`
+runs steps 1-4 in Rust (`native/src/snap.rs`) with the same arithmetic. The Python code below remains the
+reference and the fallback for v1 blocks and raw tiles; `tests/test_snap_native.py` and docs/snap-v2.md hold the
+parity checks.
+
 Measured on local Atlanta (64 tiles, 1,010,903 edges; endpoints of the benchmarks/native_atlanta.py corpus,
 seeds 52 and 7, 2,800 points): with the sidecar 0 differences in edges, their order, fractions or distance, and
 the 2 points where the oracle itself raises (its 64 nearest vertices are all motorway) raise `SnapError` here
@@ -207,7 +212,12 @@ def _raw_batches(router, order, tdist, q, k, r_max, kth):
 
 
 def snap_oracle(router, lat: float, lon: float, allow_highway: bool = False):
-    """`Router.snap` over `router.store`; returns a `TileSnap` (see router.py for the dataclasses)."""
+    """`Router.snap` over `router.store`; returns a `TileSnap` (see router.py for the dataclasses).
+
+    With a v2 snap sidecar (`snap_pages.NativeSnapPages`) the whole function runs in Rust
+    (`native/src/snap.rs`), bit-identical to the code below, which stays the reference (tiles and v1)."""
+    if router.snap_pages is not None and router.snap_pages.native:
+        return router.snap_pages.snap(router, lat, lon, allow_highway)
     from .router import EdgeRef, TileSnap, _project
 
     k = router.snap_k(lat, lon)

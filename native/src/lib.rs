@@ -27,6 +27,7 @@ pub mod parity;
 pub mod partition;
 pub mod router;
 pub mod search;
+pub mod snap;
 mod tiled;
 mod transit;
 

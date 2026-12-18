@@ -109,7 +109,7 @@ class TileRouter:
         self._k = proj_k(store.proj_lat0)  # the package default; a query snaps with `snap_k(lat, lon)` (R5)
         self._k_cache: dict = {}
         self.snap_order = None
-        self.snap_pages = None
+        self.snap_pages = None  # spatial snap blocks (NativeTileRouter): v2 in Rust, or v1 in Python
         if snap_order or (snap_order is None and SnapOrder.exists(store)):
             self.snap_order = SnapOrder(store)
         self.path_guard = PathGuard(store, path_check, ledger=self.ledger)

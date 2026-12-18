@@ -340,10 +340,12 @@ class NativeTileRouter(TileRouter):
         self.library = _library(library or tile_library_path())
         self.prepared = (QueryPages(store, pages, self.params, self.page_budget, library=self.library,
                                     profile=self.profile) if pages is not None else None)
-        if self.prepared and self.prepared.snap_entries is not None and self.snap_mode == 'oracle':
-            from .snap_pages import SnapPages
-            self.snap_pages = SnapPages(pages, self.prepared.snap_entries, store.n_tiles, raw_bytes)
-            self.cache.max_bytes = 0
+        if self.prepared and self.snap_mode == 'oracle':  # WP3: snap blocks (v2: native, GIL released)
+            from .snap_pages import open_snap_pages
+            self.snap_pages = open_snap_pages(self, pages, raw_bytes)
+            if self.snap_pages is not None:  # the raw tile cache is unused; the snap LRU is capped (8 MB)
+                self.cache.max_bytes = 0
+                self.page_budget += raw_bytes - self.snap_pages.budget
         if self.prepared and self.prepared.bound_bytes:
             self.page_budget -= self.prepared.bound_bytes
             self.library.opennav_tiles_bounds_v1.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t,

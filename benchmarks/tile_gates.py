@@ -1150,17 +1150,25 @@ def r5ms(args):
     """Snaps of the multi-state package (national@1, per-area projection latitude, R5) against each metro's
     monolithic oracle (graph build 2 of the clip: the multi-state rows whose bbox meets the anchor box). Points:
     the endpoints of the earlier parity trips (ms-results/{atl,clt}-trips.csv) plus `--pairs` random clip nodes
-    jittered by up to 0.0002 deg inside the anchor box. Snapping only (no sidecar), Python tile snap."""
+    jittered by up to 0.0002 deg inside the anchor box. Snapping only (no snap-order sidecar). Python tile snap,
+    or with `--pages` the native router over that prepared sidecar (snap.bin v2: the Rust snap), each point then
+    also checked bit for bit against the Python tile snap (`python_differs`)."""
     import csv
     import numpy as np
     from opennav.engine.graph import RoadGraph, build_graph, graph_is_current
     from opennav.engine.search import Router
     from opennav.tiles import SnapError, TileRouter, TileStore, edge_key
     data = Path(args.ms_data)
-    store = TileStore(data / "ms-pkg")
-    router = TileRouter(store, cache_bytes=400_000_000)
+    pkg = Path(args.ms_pkg) if args.ms_pkg else data / "ms-pkg"
+    store = TileStore(pkg)
+    python = TileRouter(store, cache_bytes=400_000_000)
+    router = python
+    if args.pages:
+        from opennav.tiles.native import NativeTileRouter
+        router = NativeTileRouter(store, cache_bytes=200_000_000, pages=args.pages)
     doms = {d["name"]: d for d in store.manifest["traffic_domains"]}
-    rep = dict(package=str(data / "ms-pkg"), package_proj_lat0=store.proj_lat0, proj_rule=store.proj_rule,
+    rep = dict(package=str(pkg), pages=args.pages, native_snap=bool(getattr(router.snap_pages, "native", False)),
+               package_proj_lat0=store.proj_lat0, proj_rule=store.proj_rule,
                snap_order_sidecar=router.snap_order is not None)
     for metro, short in (("atlanta", "atl"), ("charlotte", "clt")):
         t0 = perf_counter()
@@ -1189,8 +1197,15 @@ def r5ms(args):
         c = dict(points=len(pts), trip_endpoints=n_trip_pts, random=len(pts) - n_trip_pts, identical=0,
                  no_road_both=0, outcome_differs=0, differs=0, differs_tie_flagged=0, tie_flagged_identical=0,
                  fraction_only=0, other_edges=0, max_frac_diff=0.0, oracle_lat0=float(np.median(g.node_lat)),
-                 anchor_lat0=dom["lat0"], examples=[])
+                 anchor_lat0=dom["lat0"], python_differs=0, examples=[])
         for p in pts:
+            if router is not python:
+                def outcome(r):
+                    try:
+                        return r.snap(*p)
+                    except SnapError:
+                        return None
+                c["python_differs"] += outcome(router) != outcome(python)
             try:
                 os_ = orc.snap(*p)
                 a = snap_sig(os_, lambda x: int(keys[x]))
@@ -1223,7 +1238,7 @@ def r5ms(args):
         c["seconds"] = perf_counter() - t0
         rep[metro] = c
         del g, orc, keys
-    (_gates(args.root) / "r5ms.json").write_text(json.dumps(rep, default=str))
+    (_gates(args.root) / (args.out or "r5ms.json")).write_text(json.dumps(rep, default=str))
     return rep
 
 def main():
@@ -1245,6 +1260,9 @@ def main():
     parser.add_argument("--pairs", type=int, default=1000)
     parser.add_argument("--ms-data", default=str(Path.home() / "opennav-data"),
                         help="r5ms: directory holding ms-pkg/, clips/ and ms-results/")
+    parser.add_argument("--ms-pkg", help="r5ms: the multi-state package (default MS_DATA/ms-pkg)")
+    parser.add_argument("--pages", help="r5ms: snap through the native router over this prepared sidecar")
+    parser.add_argument("--out", help="r5ms: output file name under ROOT/gates (default r5ms.json)")
     args = parser.parse_args()
     for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[name] = "1"
