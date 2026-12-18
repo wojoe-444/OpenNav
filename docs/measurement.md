@@ -57,6 +57,13 @@ SHA-256). `--schedule input` restores the old shared input-order queue of fixed 
 `workload.schedule` (per worker: pieces, stolen pieces and trips, CPU ms, distinct origin tiles) and
 `workload.balance` (route CPU seconds and page bytes read per worker, as max/mean).
 
+**Dead workers and state limits.** A worker that exits without reporting (a native abort, e.g. a Rust allocation
+refused at the Job Object or cgroup limit, kills the process without a Python exception) is detected by the
+coordinator and listed in `workload.fatal` ("exited with code N without reporting"); its in-flight trips are
+`not routed (worker failed)` rows, and the surviving worker steals the rest of its run. Before, the coordinator
+waited on the result queue forever (seen on the Lower-48 package at a 1 GB limit). `--max-states N` sets the
+router's per-query search state limit (default 5,000,000); a query over it is a counted `SearchLimitError`.
+
 ## Run it
 
 `measure` launches the workload (`python -m opennav.measure.workload`) inside the meter. The launcher itself stays

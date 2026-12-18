@@ -367,6 +367,26 @@ def _worker(wid: int, spec: dict, tasks, results, quit_event=None) -> None:
         quit_event.wait(60)
 
 
+def _recv(q, procs, waiting: set, poll: float = 1.0):
+    """The next worker message. A worker in `waiting` that has exited without one becomes ("fatal", w, ...): a
+    native abort (e.g. a Rust allocation refused at the Job Object or cgroup limit) kills the process without a
+    Python exception, and the coordinator must count that worker instead of waiting for it forever."""
+    import queue as _queue
+    while True:
+        try:
+            return q.get(timeout=poll)
+        except _queue.Empty:
+            pass
+        for w in sorted(waiting):
+            p = procs[w]
+            if not p.is_alive():
+                try:                     # a message it sent before exiting is flushed before the process ends
+                    return q.get(timeout=poll)
+                except _queue.Empty:
+                    return ("fatal", w, f"worker {w} exited with code {p.exitcode} without reporting "
+                                        "(native abort, e.g. an allocation refused at the memory limit)")
+
+
 def run(spec: dict) -> dict:
     ledger = activate(Ledger("coordinator"))
     ledger.mark_runtime()
@@ -400,8 +420,10 @@ def run(spec: dict) -> dict:
         for p in procs:
             p.start()
         ready, live = 0, []
+        waiting = set(range(workers))
         while ready < workers:
-            msg = resq.get()
+            msg = _recv(resq, procs, waiting)
+            waiting.discard(msg[1])
             if msg[0] == "fatal":
                 fatal.append(msg[2])
                 ready += 1
@@ -425,8 +447,11 @@ def run(spec: dict) -> dict:
         for w in sorted(live):  # one chunk in flight per worker; the next is sent when its result arrives
             hand_out(w)
         done = len(fatal)
+        waiting = set(live)
         while done < workers:
-            msg = resq.get()
+            msg = _recv(resq, procs, waiting)
+            if msg[0] in ("done", "fatal"):
+                waiting.discard(msg[1])
             if msg[0] == "chunk":
                 for r in msg[2]:
                     results[r[0]] = r
