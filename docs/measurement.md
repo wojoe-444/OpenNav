@@ -285,7 +285,20 @@ What this shows:
 * **Coordinator.** At 100,000 trips (tracemalloc), trips take 5.1 MB against 43.6 MB, and results 3.5 MB against
   22.4 MB. The old `io_buffers` line used a shallow `getsizeof` and counted about 9 MB of the 43.6.
 
-Not measured here: the Linux cgroup figures (the `measure-atlanta` CI job), and the national package.
+**Linux, qualifying (CI `measure-atlanta`, cgroup v2, G6 command, 2 workers, 100 trips).** The run with this
+change was 50191895125. The comparison is the same job, same day and same runner type, on the parent code plus
+the WP4 measurement changes (run 50192039319). Output SHA-256 was `46f239fd…` in both.
+
+| | parent (3 G6 runs) | this change (3 G6 runs) |
+|---|---:|---:|
+| `memory.peak` | 309.2-310.4 MB | **135.8-138.5 MB** |
+| anon / file / file_mapped at the highest sample | 230 / 74.5 / 37.7 MB | 130 / 3.5-4.0 / 1.1 MB |
+| `pgmajfault` | 897-919 | 47-50 |
+| ledger vs anon after warm-up | -2.8 to -3.2 % | -5.1 to -6.3 % |
+| route CPU per worker | 1.11-1.15 s | 0.81-0.90 s |
+
+The drop is the libraries: pyarrow and scipy are no longer loaded, so their anonymous memory and the about 70 MB
+of shared-object pages the group faulted in are gone. Not measured here: the national package.
 
 ### G6 after page-cache bounding and origin scheduling (#113)
 
