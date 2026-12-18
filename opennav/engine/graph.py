@@ -187,7 +187,8 @@ class RoadGraph:
     def edge_geom(self, e: int) -> np.ndarray:
         return self.geom[self.geom_off[e]:self.geom_off[e + 1]]
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path | str) -> None:
+        path = Path(path)  # a str path works, as in load()
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "wb") as f:
             pickle.dump(self, f, protocol=pickle.HIGHEST_PROTOCOL)

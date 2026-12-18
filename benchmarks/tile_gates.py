@@ -181,10 +181,13 @@ def _gates(root):
     return d
 
 
+GRAPH_PATH = None   # --graph: the oracle graph (default: the region's graph.pkl)
+
+
 def _graph():
     from opennav.engine.graph import RoadGraph
     from opennav.engine.native import region_dir
-    return RoadGraph.load(region_dir("atlanta") / "graph.pkl")
+    return RoadGraph.load(GRAPH_PATH or region_dir("atlanta") / "graph.pkl")
 
 
 def _native(root, cut, cache_bytes=64_000_000):
@@ -1269,7 +1272,13 @@ def main():
     parser.add_argument("--ms-pkg", help="r5ms: the multi-state package (default MS_DATA/ms-pkg)")
     parser.add_argument("--pages", help="r5ms: snap through the native router over this prepared sidecar")
     parser.add_argument("--out", help="r5ms: output file name under ROOT/gates (default r5ms.json)")
+    parser.add_argument("--graph", type=Path,
+                        help="corpus, oracle, matched, p1: the monolithic oracle graph (default: the region's graph.pkl, "
+                             "which may predate graph build 2; build packages from the same graph with "
+                             "`native_tiles_atlanta build --graph`)")
     args = parser.parse_args()
+    global GRAPH_PATH
+    GRAPH_PATH = args.graph
     for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[name] = "1"
     phase = globals()[args.phase]

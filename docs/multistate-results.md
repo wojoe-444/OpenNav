@@ -276,6 +276,9 @@ Windows interpreter at about 100 MB per process and the overlay copies (section 
 
 ## 9. What the national run (step 9) needs
 
+**Superseded for the sidecar, the allocator and the measured run by section 19** ("Recommended national commands").
+The package flags below still apply.
+
 The target host is a 16-core Windows machine with 33 GB RAM and 140 GB disk. These are *estimates* from section 5.
 
 ```powershell
@@ -1560,3 +1563,418 @@ mean of 2 runs: base 21.1 s, new v2 18.2 s (−14 %), new v3 16.1 s (−24 %). A
     on ms2) and hard-links the rest.
 - **Recommendation for the national run:** upgrade the national v2 sidecar to v3 and confirm on the 2,000-trip
   sample that outputs are identical, before the G9 run.
+
+## 19. Step 8 final gate table (round 2 merged)
+
+All five round-2 work packages are merged (#133 WP-A, #132 WP-D, #137 WP-B, #138 WP-E, #136 WP-C). This section
+measures the five-state package once more, gate by gate, on the merged code. It uses the sidecar and run mode that
+step 9 should use. Each number is labelled:
+
+- **measured:** a measurement on this host or in Linux CI;
+- **proxy:** a Windows Job Object figure, which never qualifies for a memory gate (design 8.2, R9);
+- **estimate** or **extrapolation:** not measured.
+
+**Code.** `de32cda` (the merged head). This PR changes only benchmark harnesses and adds tests (listed at the end).
+No routing code changed. The native library was built from `de32cda` and frozen for every run.
+
+**Host.**
+- The same Windows 11 laptop as before: AMD Ryzen 5 7235HS (8 logical CPUs), 16.8 GB RAM, Micron NVMe.
+- No other agent was benchmarking. Desktop apps (a browser, sync clients) kept the idle CPU load at 4-43 %, sampled
+  before each run. That is far quieter than sections 11-18 (50-100 %), so **compare CPU figures within this
+  section, not with earlier sections**.
+- Free RAM was 4-5 GB during the timed runs, because two idle `opennav serve` processes and the apps held the rest.
+
+**Data.** `ms2-pkg`: 1,667 tiles, 24,998,416 edges, built at `2fa4c39`. Trip sets:
+- `g7a-trips.csv`: 2,400 trips, 35 % local, 35 % regional, 30 % long;
+- `long-pm.csv` (WP-B): 600 long trips at the PM peak;
+- `dense-12k.csv` (WP-E): 12,000 trips, 7.2 per tile, close to the national density.
+
+### The recommended sidecar (task 1)
+
+The sidecar has v3 search cores (WP-C) and WP-B bounds (0.02-degree cells, motorway and trunk groups on a
+0.001-degree grid, traffic deltas). It also has 8 landmarks, `components.bin` and snap.bin v2. It was made in two
+ways, and both give the same bytes:
+
+```
+# a. direct compact (v2) preparation, WP-B bounds in place, then the v3 upgrade (3.1 s)
+python -m benchmarks.multistate prepare ms2-pkg pages-v2 --compact --workers 6 --bounds-cell 0.02 \
+  --max-tiles 100000 --max-ghosts 5000000 --max-groups 1000000 --max-arcs 60000000      # 630 s
+python -m benchmarks.multistate bounds ms2-pkg pages-v2 --bounds-cell 0.02 --major-cell 0.001 --workers 6 \
+  --max-tiles 100000 --max-ghosts 5000000 --max-groups 1000000 --max-arcs 60000000      # 20 s
+python -c "...compact.upgrade_sidecar(TileStore('ms2-pkg'), 'pages-v2', 'pages-v3')"     # 3.1 s
+# b. direct v3 preparation, then the same bounds command
+python -m benchmarks.multistate prepare ms2-pkg pages-v3d --compact --core-format 3 --workers 6 --bounds-cell 0.02 ...  # 559 s
+```
+
+| | Measured |
+|---|---|
+| direct v2 prepare, 6 workers | 630 s wall, 2,651 CPU-s, peak process-tree RSS 1,031 MB (291 MB private per process at most) |
+| direct v3 prepare, 6 workers | 559 s wall, 2,505 CPU-s, 1,035 MB |
+| WP-B bounds rebuild, 6 workers | 14-20 s, 46-50 CPU-s, 535 MB |
+| a. vs b. | **all 8 files byte-identical**, index included (SHA-256) |
+| against earlier sidecars | pages, details and v2 transit equal `ms2-pages-v2`; snap.bin v2 and components equal `wp22/pages-v2s`; bounds and landmarks equal WP-B's `nb-02-m001-t` |
+| v3 sidecar files | snap.bin 1,938,754,696; pages 729,034,721; details 399,974,656; transit 746,692,256 (v2: 761,100,876); bounds 34,000,856; landmarks 4,886,336; components 333,472; index 594,293. **Total 3,854,271,286 B (0.62x the package)** |
+| bound graph | 76,343 groups, 2,539,292 arcs (186,025 with traffic deltas, in 370 tiles); 28.7 MB loaded with landmarks |
+
+**v2 and v3 give the same routes.** `benchmarks.multistate compare` checked 2,395 G7a trips (in 3 pairings) and
+596 long-PM trips. All were identical: path, cost, distance, duration, snaps and `states`, with ETA deviation 0.
+The same 5 G7a trips and 4 long-PM trips fail in both. Every Job Object run also wrote the same output.
+- Output SHA-256 `29794a1c…`, CSV `ee937b30…`: 3 runs on v3 with 2 threads, 2 processes, 1 worker, and v2 with
+  2 threads.
+- This is the same output as WP-C's runs (section 18). Routes have not changed since #133.
+
+### Gate table
+
+| Gate | Pass condition (design 12) | Result on step 8 | Kind | Verdict |
+|---|---|---|---|---|
+| **G2** build parity | P1 0 differences; shuffled parquet → byte-identical tiles | CI on every PR (`tests/test_stream_build.py`: `test_the_oracle_is_byte_identical_under_shuffles_and_equals_the_stream`, `test_canonical_order_is_byte_identical_under_shuffles`); Atlanta graph build 2 shuffles 64/64 and P1 0 ([tile-gates.md](tile-gates.md)); P1 re-run below; the five-state package rebuilt at `de32cda`: all 1,667 tiles and the manifest **byte-identical** to `ms2-pkg` (built at `2fa4c39`; task 3) | measured | **pass** |
+| **G3** correctness | fixture green; P2 100 %; P3 100 %; P4 100 % excluding listed ties | fixture in CI (`de32cda`: 1,294 passed, 136 skipped, Python 3.12 with the native library required); Atlanta graph build 2 at 16/64/256 tiles: P2 4,999 + 1 exact tie per cut, P3 100 % (exact ties listed), P4 20,000/20,000 per cut with 0 ties (below); multi-state P4 with snap-order 41,184/41,184 identical (task 3) | measured | **pass** (exact ties listed) |
+| **G4** shortcut validity | negative tests rejected; 0 unpacked edges disallowed in 10,000 routes | negative tests in CI (`tests/test_tile_gates.py:94-172`); Atlanta graph build 2: 12,036 routes per cut, 0 disallowed at 16, 64 and 256 tiles; multi-state: 14,323 routes (2,400 G7a + 12,000 dense trips), 5,326,109 edges and 5,311,786 turns, **0 disallowed** | measured | **pass** |
+| **G5** determinism | P6 bitwise equal | multi-state: 1 worker, 2 processes and 2 threads on one cache give one output (`29794a1c…`) on 2,400 trips; v2 = v3. Atlanta graph build 2 P6: 10,000 trips x 9 configurations, one digest (`eee9b8e8…`), 0 differing trips | measured | **pass** |
+| **G6** memory (proxy) | Atlanta 64 tiles, 2 workers: cgroup `memory.peak` ≤ 350 MB, oom 0, ledger within 15 % | **Linux cgroup (qualifying):** Atlanta peaks 106.4-131.5 MB in every mode, oom 0 (runs 50255766428, 50263291678 and 50280928647, details below). Windows Job Object on the multi-state package: 475-477 MB peak (threads), 565 MB (processes); ledger −0.13 to −0.17 | measured (Linux); proxy (Windows) | **pass** (Linux); Windows not a gate result |
+| **G7a** mean CPU | ≤ 50 ms/trip, ≥ 15 M edges | **19.9-23.6 ms** (1 process, 4 runs); 19.5-22.1 ms per thread (2 threads, 3 runs) | measured | **pass** |
+| **G7a** p99 latency | ≤ 500 ms | **63-76 ms** (1 process); 71-81 ms (2 threads) | measured | **pass** |
+| **G7a** cold start | ≤ 30 s | **0.93-0.97 s** process start to router ready (startup files cached); **1.70 s** with the startup files uncached, on a host at 100 % load | measured | **pass** |
+| **G7a** time-key deviation | ≤ 0.5 % at p99 | **0**: the kernel serves every minute exactly (no stored keys); v2 = v3 bit for bit | measured | **pass** |
+| **G7b** overlay budget | bytes and hours at scale, extrapolated, fit the operator's disk and time | 3.85 GB sidecar (0.79 GB overlay); 559 s + 14 s on 6 workers. National *extrapolation*: ~24 GB sidecar, ~5 GB overlay, ~20-30 min on 14 workers | measured + extrapolation | **pass** (fits 140 GB / 16 cores) |
+| **G8** I/O | bytes/trip × 27.8 trips/s ≤ 0.5 × sustained random read | **1.19 MB/trip** logical (path check included) × 27.8 = **33.1 MB/s** against 0.5 × 143.7 = 71.9 MB/s: ratio **0.46**; 0.52 against the slowest reading | measured (logical, an upper bound on physical) | **pass** |
+
+### G7a in detail
+
+Single process (`benchmarks.multistate native`, 200 MB cache, `max_states` 5,000,000, the router default),
+runs interleaved v2, v3, v2, v3:
+
+| Run | Host load | Mean CPU ms | p99 CPU ms | p99 latency ms | Local / regional / long ms | Logical bytes/trip | States mean / max | Ready |
+|---|---:|---:|---:|---:|---|---:|---|---:|
+| v2-1 | 29 % | 23.6 | 78 | 76.3 | 15.8 / 20.0 / 36.8 | 1,512,564 | 25,870 / 208,853 | 0.95 s |
+| v3-1 | 31 % | 20.7 | 62 | 66.1 | 13.8 / 17.4 / 32.7 | 1,475,128 | 25,870 / 208,853 | 0.93 s |
+| v2-2 | 39 % | 21.3 | 62 | 69.3 | 14.2 / 17.8 / 33.6 | 1,512,564 | 25,870 / 208,853 | 0.95 s |
+| v3-2 | 30 % | **19.9** | 62 | **62.9** | 13.2 / 16.8 / 31.2 | 1,475,128 | 25,870 / 208,853 | 0.97 s |
+| long PM, v2 | 37 % | 33.7 | 94 | 90.0 | – / – / 33.7 | 1,615,762 | 50,700 / 150,034 | 0.94 s |
+| long PM, v3 | 5 % | 33.0 | 78 | 79.5 | – / – / 33.0 | 1,565,036 | 50,700 / 150,034 | 0.93 s |
+
+- v3 against v2 on the same trips: −6.5 % to −12 % CPU in the two pairs, and −2.5 % logical bytes/trip, from the
+  smaller transit chunks. A short test run (7 s) of this work overlapped one of the first two runs.
+- `states` (mean 25,870, max 208,853 on G7a; 50,700 / 150,034 on long PM) equal WP-B's figures exactly (section 16).
+- Peak working set 318-322 MB. The page cache peaked at 163 MB of its 200 MB.
+
+The recommended run mode is 2 threads with one shared 2 x 150 MB cache, `--require-bounds`, under a Job Object of
+2 CPUs and 1 GB. CPU is thread CPU over all 2,400 trips, failures included:
+
+| Run | Host load | Route wall | CPU ms/trip | p99 latency ms | Peak job commit (proxy) | Ledger steady (proxy) | Logical MB/trip |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| v3, threads, run 1 | 9 % | 27.9 s | 21.0 | 71.2 | 475.0 MB | −0.160 | 1.192 |
+| v3, threads, run 2 | 13 % | 29.8 s | 22.1 | 81.2 | 477.4 MB | −0.158 | 1.192 |
+| v3, threads, run 3 | 23 % | 28.0 s | 19.5 | 72.9 | 476.5 MB | −0.159 | 1.192 |
+| v3, 2 processes, 150 MB each | 29 % | 26.3 s | 18.6 | 73.5 | 564.5 MB | −0.170 | 1.288 |
+| v3, 1 worker, 300 MB | 24 % | 45.0 s | 17.3 | 59.5 | 455.1 MB | −0.170 | 1.455 |
+| v2, threads | 12 % | 28.0 s | 21.5 | 73.3 | 474.8 MB | −0.143 | 1.210 |
+| v3, threads, dense 12,000 trips | 22 % | 142.4 s | 20.9 | 73.1 | 485.0 MB | −0.127 | 0.856 |
+
+- **Throughput.** 2,400 trips take 28 s on 2 threads: 86 trips/s, about 3x the 27.8 trips/s that G9 needs on this
+  host.
+- **Dense set.** 12,000 trips route in 142 s (84 trips/s). 11,928 route; 52 fail with `NoRouteError` and 20 with
+  `SnapError`, all counted.
+- **Thread CPU.** Per-thread CPU (`time.thread_time`) leaves out time spent waiting for the GIL. Section 13 explains
+  why route wall, not thread CPU, is the G9 figure.
+
+### G8 in detail
+
+- **Disk.** Random reads, unbuffered, QD1 (`benchmarks.multistate diskread`, 2,000 reads, seeds 52-54), at the
+  mean read size of 43.7 KB:
+  - 40 KiB on `details.bin`: 157.3, 152.8 and 159.9 MB/s;
+  - 40 KiB on snap.bin v2: 127.6, 131.5 and 134.5 MB/s;
+  - median of the six: 143.7 MB/s; 256 KiB: 480.2 MB/s.
+- **Bytes per trip.** The two-thread runs read 1.192 MB/trip of package files (`file_io_routing`):
+  - `pages.bin` 712 KB, `details.bin` 190 KB, `transit.bin` 110 KB and snap.bin 85 KB;
+  - package tiles for the 1-in-1,000 path check, 96 KB.
+- **G8.** 1.192 x 27.8 = 33.1 MB/s, against 0.5 x 143.7 = 71.9 MB/s: ratio **0.46**. Against the slowest reading
+  (127.6 MB/s) the ratio is 0.52. The dense set reads 0.856 MB/trip: ratio 0.33. Processes read 1.288 MB/trip
+  (0.50) and one worker 1.455 MB/trip (0.56).
+- **The burst rate** was 102.6 MB/s, because the run routes 3x faster than required. It is context only (#123).
+- **These are logical reads.** Windows has no per-job physical read counter, so `opennav tiles measure` fails
+  `io_within_disk_budget` closed with "physical reads not measured". The disk counters for the whole system read
+  8-234 MB per run, about 0.1 MB/trip, because the sidecar was in the OS cache. Physical reads on a cold national
+  disk need the Linux meter (`io.stat`), as in G6.
+
+### G6
+
+- **Qualifying (Linux cgroup v2, Atlanta 64 tiles, 2 workers).** Gate: `memory.peak` at most 350 MB, oom 0, ledger within 15 %.
+  - Run 50255766428 (WP-C's rebased head, the merged code): processes 129.9-131.5 MB (v3: 130.2), threads
+    107.6-108.6 MB (v3: 108.1). Every gate run passed (section 18).
+  - Run 50263291678 (this work, task 4): v3 with WP-B bounds, thread mode, G6 shape. 106.9-109.0 MB, oom 0,
+    steady −0.03 to −0.11. All 6 runs passed.
+  - Run 50280928647 (this PR's measure job, head `0d484e5`): processes 130.2-130.4 MB, threads 106.8-107.0 MB
+    (v3: processes 130.3, threads 106.4), steady −0.078 to −0.085, physical reads 2.38-3.51 MB per trip
+    (G8 ratio 0.079-0.116 at 1,679.6 MB/s). All 6 gate runs: "pass (qualifying cgroup v2 measurement)"; output `575e8e8d`.
+  - **G6 passes** with about 3x headroom.
+- **Proxy (Windows, multi-state package).**
+  - Peak job commit: 475-477 MB for 2 threads on one 300 MB cache, 565 MB for 2 processes.
+  - The ledger's steady reading is −0.13 to −0.17, outside the 15 % rule in 5 of 7 runs. This is the Windows
+    commit gap of section 14: 65-71 MB that no ledger line explains. Linux passes the same rule (task 4 below).
+  - No limit hits. Every trip was accounted for.
+
+### G7b
+
+| | Measured (25.0 M edges) | *Extrapolation (x 6.32, ~158 M edges)* |
+|---|---:|---:|
+| package | 6.19 GB | ~39 GB |
+| v3 sidecar | 3.85 GB | ~24 GB |
+| of which the overlay (transit cores, unpack blocks, bounds, landmarks) | 0.79 GB | ~5 GB |
+| loaded bound graph (0.02 + major + traffic, landmarks) | 28.7 MB | ~185-210 MB (section 16, by group counts) |
+| sidecar preparation (direct v3 + bounds) | 559 + 14 s on 6 workers (2,551 CPU-s) | ~4.5 CPU-h: *estimate* 20-30 min on 14 workers |
+| package build | 615 s on 4 workers, 2,225 CPU-s, 2,132 MB peak (task 3, with snap-order) | ~6.9 CPU-h (section 5) |
+
+The national v3 sidecar (~24 GB, *extrapolated*) plus the package (~39 GB) and input (~5-7 GB) is about 70 GB. That
+fits the 140 GB target host with room for the build spills (~41 GB, deleted before preparation).
+
+### P1-P6 and G4 on graph build 2 (Atlanta, 16 / 64 / 256 tiles)
+
+[tile-gates.md](tile-gates.md) measured P1-P6 on graph build 1 packages, then re-ran only P1 (64 tiles), P7 and P8
+on graph build 2. This section re-runs every P1-P6 phase on graph build 2, at all three cuts, on the merged code:
+`benchmarks.tile_gates` with `--graph` (added here) pointing at a fresh `build_graph` of the Atlanta parquet
+(`GRAPH_BUILD = 2`; 1,010,903 edges, 190 s). The cached region `graph.pkl` is graph build 1. Packages were built
+with `benchmarks.native_tiles_atlanta build --graph` and prepared `--compact`. Outputs are in
+`step8-final\gates-gb2\` (`report.json`).
+
+The corpus regenerates with the same seeds and draws the same counts as before: 7,820 candidates, 109 no road,
+127 unreachable, 2,584 stratum full, 26,541 near-cut draws. That gives 5,000 P2 pairs, 5,000 G4 trips and 2,095
+P3 items.
+
+| Test | t16 | t64 | t256 | Verdict |
+|---|---|---|---|---|
+| P1 build | 0 missing / extra / dup / unresolved, every field diff 0; 13,152 cross-tile arcs | same; 27,973 | same; 57,600 (graph build 1: 57,593) | **pass** |
+| P2 search (5,000 pairs) | 4,999 match + 1 equal-cost alternative (`p2:3314`); 0 snap differences, 0 missing | same | same | **pass** (tie listed) |
+| P3 boundary turns | 425 cases (21 bans, 404 entries): 421 match + 0 alt. + 4 same failure | 901 (48, 853): 893 + 3 + 5 | 1,899 (114, 1,785): 1,887 + 7 + 5 | **pass** (ties listed) |
+| P4 snap | 18,000 random: 17,991 identical + 9 no road in both; 2,000 within 10 m of the cut: 2,000 identical; 0 ties flagged, 0 differences | same | same | **pass** (exact) |
+| P5 metrics (f64) | 4,999 identical-path pairs: max relative ETA error 0, distance 0, 0 over 1e-9 | 0, 0, 0 | 1.4e-16, 0, 0 | **pass** |
+| G4 (12,036 routes per cut) | 0 unpacked edges disallowed by the package, 0 outside the monolithic graph | 0, 0 | 0, 0 | **pass** |
+| Native routing wall | 873 s (route 816 s) | 238 s | 233 s | – |
+
+Every path difference against the oracle, in every phase and cut (7-8 per cut, P3 items of other cuts included),
+is an exact tie: |Δcost| ≤ 2.8e-14 s, |ΔETA| ≤ 1.4e-14 s, |Δdistance| ≤ 3.6e-12 m. Matching paths agree on cost
+within 5.9e-12 s.
+
+**P6 / G5.** 10,000 trips under 9 configurations give **one digest**, `eee9b8e8…`, with 0 differing trips. Each
+configuration has 9,947 ok, 2 no road and 51 unreachable.
+
+| Configuration | s |
+|---|---:|
+| 1 worker, 64 MB, OD order | 136 |
+| 2 workers, 64 MB, OD order | 67 |
+| 2 workers, 64 MB, tile order | 89 |
+| 1 worker, 0 B cache | 783 |
+| 1 worker, 2 GB cache (unbounded) | 157 |
+| 1 worker, 64 MB, random order | 166 |
+| 2 workers, 64 MB, input order, chunk 97 | 101 |
+| 2 threads, 2 x 64 MB shared, OD order | 92 |
+| 2 threads, 2 x 2 MB shared (evicting), input order, chunk 7 | 209 |
+
+P1-P6 therefore hold on graph build 2 as they did on graph build 1. The counts are the same, except P3, whose
+items moved with the 87,126 shifted nodes: 1 more ghost restricted entry at t256, and the ties fall on different
+cases.
+
+### Streaming snap-order on the five-state data (task 3)
+
+WP-D proved `build-streaming --snap-order` on Atlanta only, because the monolithic oracle did not fit in memory at
+multi-state scale. This section adds the five-state evidence.
+
+**1. The five-state package with snap-order.**
+- Command: the section 1 build (`--tile-edges 15000 --workers 4 --memory-mb 3000 --national`, the six anchors,
+  `--data-version multistate-2026-11-18.0`) plus `--snap-order`, at `de32cda`, into a new directory.
+- Cost: 615 s wall (map 432, nodes 85, route 6, edges 27, index 15, tiles 40), 2,225 CPU-s, peak process-tree
+  RSS 2,132 MB. That is the same peak as `ms2-pkg`'s build without snap-order (2,135 MB). Minimum free disk was
+  122 GB.
+- **Tiles and manifest are byte-identical to `ms2-pkg`.** `ms2-pkg` was built at `2fa4c39` without
+  `--snap-order`. All 1,667 tile SHA-256 values match, and `manifest.json` matches byte for byte. So:
+  - the snap-order option changes no tile;
+  - a rebuild at the merged head reproduces the package;
+  - every sidecar of `ms2-pkg` serves the new package unchanged.
+- `snap-order/` is 99,993,664 bytes (4 bytes per edge, 1,667 files), plus `snap-order.json`.
+
+**2. Why the full oracle does not fit.** `write_snap_order(build_graph(...))` on the Charlotte clip (981,012
+edges) peaked at 2,377 MB RSS and 2,708 MB private, about 2.4-2.8 KB per edge. For 24,998,416 edges that is about
+60-70 GB (*extrapolated*). That is far above the ~10 GB stop and the 16 GB of this host, so it was not started.
+The comparison was done on geographic clips of the same parquet instead.
+
+**3. Clips: streaming against the oracle, byte for byte.** Each clip was cut with `benchmarks.multistate clip`,
+which keeps the parquet's row order. Two packages were then built: `build-streaming --national --snap-order` and
+the same without `--snap-order`. `write_snap_order(build_graph(clip))` was run on the second.
+
+| Clip | States | Rows / edges | Tiles | Oracle: wall, peak RSS | `snap-order/` + index | Tiles + manifest |
+|---|---|---|---:|---|---|---|
+| Charlotte (`clips/charlotte.parquet`) | NC, SC | 333,478 / 981,012 | 66 | 158 s, 2,377 MB | **identical** (66 files, 3,924,048 B) | identical |
+| Chattanooga (`-85.75,34.75,-85.00,35.30`) | TN, GA, AL | 94,890 / 287,951 | 20 | 48 s, 746 MB | **identical** (20 files, 1,151,804 B) | identical |
+
+**4. The full package against the clip oracles.** The snap-order rank is the edge's index in the monolithic
+`build_graph` order. Edges are appended per parquet row, in row order. A clip keeps the parquet's row order, so a
+clip graph's edge order is the full monolith's order restricted to the clip. That gives a check of the
+**five-state** `snap-order/` that needs only the clip graph:
+- every clip edge must be in the package;
+- sorted by clip index, the full-package ranks must strictly increase.
+
+`python -m benchmarks.step8 order-consistency` results:
+
+| Clip graph | Clip edges | Found in the five-state package | Rank inversions | Ranks |
+|---|---:|---:|---:|---|
+| Charlotte | 981,012 | 981,012 | **0** | unique, 13,664,483-21,492,888 |
+| Chattanooga | 287,951 | 287,951 | **0** | unique, 5,223,010-9,403,036 |
+| Atlanta (`clips/atlanta.parquet`) | 1,010,903 | 1,010,903 | **0** | unique, 6,989,114-9,680,781 |
+
+Charlotte and Chattanooga match byte for byte, and the five-state `snap-order/` orders all 2,279,866 clip edges
+of three metros as their oracles do. That covers NC/SC, TN/GA/AL and Atlanta.
+- **Measured:** the clips, and the five-state file's order on 2.28 M of its 25.0 M edges.
+- **Not measured:** byte identity of the whole five-state file against a full monolith, which does not fit.
+
+**5. Snap ties and P4 on the five-state package** (`tile_gates r5ms --pairs 20000`). Each metro has 20,600
+points: the 600 endpoints of the section 3 parity trips plus 20,000 random clip nodes, jittered by up to 0.0002
+degrees. The oracle is graph build 2 of the metro's clip. Both runs used the native router (Rust snap.bin v2) on
+the step 8 v3 sidecar, and each snap was also checked against the Python tile snap.
+
+| Package | Metro | Identical | No road in both | Differ | of which tie-flagged | Untied differences | Tie-flagged in all | Rust vs Python snap |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `ms2-pkg` (no snap-order) | Atlanta | 20,259 | 9 | 332 | 332 | 0 | 597 | 0 differ |
+| | Charlotte | 20,235 | 7 | 358 | 358 | 0 | 639 | 0 differ |
+| **with `--snap-order`** | Atlanta | **20,591** | 9 | **0** | 0 | 0 | **0** | 0 differ |
+| | Charlotte | **20,593** | 7 | **0** | 0 | 0 | **0** | 0 differ |
+
+- **Without snap-order**, 597 and 639 snaps were flagged as ties, 2.9-3.1 % of the points. Of those, 332 and 358
+  resolved to an edge other than the oracle's, and 265 and 281 resolved to the same edge.
+- **With snap-order**, no snap was flagged and none differs. Flags now mark only genuine KD-tree boundary ties
+  (snap.py); none occurred.
+- **P4 snap parity is exact** on the five-state package for these two metros: 41,184 of 41,200 identical, and the
+  other 16 have no road within the radius in both.
+- `--snap-order` stays opt-in (WP-D). For step 9, see the commands below.
+
+### Allocator for G9 (task 4, Linux CI)
+
+The question: which glibc setting should G9's thread-mode run use? WP-A recommended
+`MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500` over the mmap pin (`MALLOC_MMAP_THRESHOLD_=131072`), on v2 and before
+WP-B and WP-C. This A/B repeats it on the recommended sidecar shape.
+
+**Setup.**
+- Branch `ci/step8-alloc-ab` (not merged), `gh workflow run measure.yml`, run 50263291678. The code was `de32cda`
+  plus a measure step that replaced the usual one.
+- Runner: Intel Xeon 6975P-C, 4 CPUs, kernel 7.0, uncached disk 1,931 MB/s.
+- Sidecar: Atlanta 64 tiles, compact sidecar written directly, upgraded to v3, then WP-B bounds (0.02 + major
+  0.001 + traffic). Every run used it, in thread mode with one shared cache and `--require-bounds`.
+- Page cache dropped before each run; qualifying cgroup meter.
+
+| Setting | G6 shape: 100 trips, 2 x 32 MB, 350 MB cap (2 runs) | 2,000 trips, 2 x 32 MB, 1 GB cap (3 runs) | 2,000 trips, 2 x 150 MB, 1 GB cap (3 runs) |
+|---|---|---|---|
+| glibc defaults | 108.3-109.0 MB, steady −0.11 | 129.7-132.5 MB, steady **−0.22 to −0.24 (fails)**, 6.99 ms | 167.7-168.2 MB, −0.09 to −0.10, 6.30 ms |
+| `MALLOC_MMAP_THRESHOLD_=131072` | 106.9-107.1 MB, −0.07 | **119.5-119.9 MB**, −0.11 to −0.12, 7.28 ms | 167.1-167.4 MB, −0.07 to −0.08, 6.44 ms |
+| **`MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500`** | 108.2 MB, **−0.03** | 131.0-132.5 MB, **−0.06 to −0.08**, **7.02 ms** | 167.3-167.4 MB, −0.05, **6.31 ms** |
+| `MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=100` | – | 128.7-131.4 MB, −0.06 to −0.07, 7.03 ms | 167.1-167.6 MB, −0.05, 6.33 ms |
+
+Each cell gives peak `memory.peak`, the steady ledger reading and mean CPU per trip.
+- **Outputs.** Every run's output was identical: `575e8e8d…` for G6, `066dc389…` for 2,000 trips, the same as
+  sections 15-18. 0 OOM kills. Bounds were loaded in every run.
+- **Ledger.** The 2,000-trip ledger failure with glibc defaults reproduces on v3 with the WP-B bounds, at the
+  tight 2 x 32 MB budget (−0.22 to −0.24). At 2 x 150 MB every setting passes. Atlanta's whole working set then
+  fits in the cache (0.27 MB read per trip, against 1.55 MB at 32 MB), so the allocator sees little churn.
+- **Arena 2 with trim 500 against the mmap pin.**
+  - It passes the steady rule with the most margin in every configuration: −0.03 to −0.08, against −0.07 to −0.12
+    for the pin.
+  - It costs 3.6 % less CPU (route wall −2.8 %) at 32 MB and 2.0 % less (−1.7 %) at 150 MB.
+  - Its peak is 11-13 MB (about 10 %) higher at 32 MB, 1 MB higher at the G6 shape, and level at 150 MB.
+
+**Recommendation.** G9 should use `MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500`. This confirms WP-A on the current
+sidecar and code, with the same caveat:
+- Atlanta is not the national package. Its peak cost (+10 % at a churning budget) is measured; the national cost
+  is not.
+- Run both settings on the national 2,000-trip sample first. If arena 2 leaves less than about 150 MB of headroom
+  under 1 GB, use the mmap pin (memory over CPU).
+- glibc defaults must not be used: they fail the ledger rule.
+
+### Recommended national commands (step 9)
+
+This list replaces section 9's for the sidecar and the measured run. Package flags and anchors are unchanged. Times
+are *estimates* scaled from this section.
+
+```powershell
+$env:PATH = "$HOME\.cargo\bin;$env:PATH"
+cargo build --offline --release --lib --manifest-path native/Cargo.toml --target-dir D:\opennav\native-target
+$env:OPENNAV_TILE_LIBRARY = 'D:\opennav\native-target\release\opennav_shortcuts.dll'
+# 1. package (~30-45 min). --snap-order adds the exact snap tie order: 4 B/edge (~0.6 GB), same tiles (task 3)
+python -m benchmarks.procmon --out us-build.json --watch D:\opennav\us-pkg --watch D:\opennav\us-pkg.work --min-free-gb 15 -- `
+  python -m opennav.tiles build-streaming D:\opennav\us-segments D:\opennav\us-pkg --tile-edges 15000 `
+  --workers 14 --memory-mb 20000 --national --anchor ... --data-version us-2026-11-18.0 --snap-order
+# 2. the v3 sidecar in one pass: v3 search cores, snap.bin v2, 8 landmarks, components.bin; no v1 files and no
+#    conversion (~20-30 min). The bounds cell here does not matter: step 3 replaces bounds.bin, landmarks.bin and
+#    the index, and the result is byte-identical whatever cell step 2 used (checked: 0.05 vs 0.02 on Atlanta)
+python -m benchmarks.procmon --out us-prepare.json --watch D:\opennav\us-pages-v3 --min-free-gb 15 -- `
+  python -m benchmarks.multistate prepare D:\opennav\us-pkg D:\opennav\us-pages-v3 --compact --core-format 3 `
+  --workers 14 --bounds-cell 0.05 --max-tiles 100000 --max-ghosts 10000000 --max-groups 2000000 --max-arcs 100000000
+# 3. WP-B bounds, in place (~2-5 min): 0.02-degree cells, motorway and trunk groups on a 0.001-degree grid,
+#    traffic deltas
+python -m benchmarks.procmon --out us-bounds.json --watch D:\opennav\us-pages-v3 --min-free-gb 15 -- `
+  python -m benchmarks.multistate bounds D:\opennav\us-pkg D:\opennav\us-pages-v3 --bounds-cell 0.02 --major-cell 0.001 `
+  --workers 14 --max-tiles 100000 --max-ghosts 10000000 --max-groups 2000000 --max-arcs 100000000
+#    From an existing v2 sidecar instead: run step 3 on it, then
+#    python -c "import sys; from opennav.tiles import TileStore; from opennav.tiles.compact import upgrade_sidecar; print(upgrade_sidecar(TileStore(sys.argv[1]), sys.argv[2], sys.argv[3]))" D:\opennav\us-pkg D:\opennav\us-pages-v2 D:\opennav\us-pages-v3
+#    It rewrites only transit.bin (3 s here) and hard-links the rest: the same bytes as steps 2-3 (task 1).
+# 4. trips; disk rate at the mean read size (~44 KB); a single-process G7a check
+python -m benchmarks.multistate trips D:\opennav\us-pkg us-trips.csv --n 100000 --pool 400000 --seed 52
+foreach ($s in 52, 53, 54) { foreach ($f in 'details.bin', 'snap.bin') {
+  python -m benchmarks.multistate diskread D:\opennav\us-pages-v3\$f --block 40960 --n 2000 --seed $s } }
+python -m benchmarks.multistate native D:\opennav\us-pkg D:\opennav\us-pages-v3 us-trips.csv us-g7a.json --limit 5000 `
+  --cache-bytes 400000000 --max-states 5000000
+```
+
+Then, on the Linux G9 host (qualifying cgroup meter; swap off):
+
+```sh
+# 5. allocator check on the national sample: both settings must pass the ledger rule. Keep arena 2 unless its
+#    peak leaves less than ~150 MB under 1 GB (task 4). glibc defaults fail the ledger rule; do not use them
+for env in "MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500" "MALLOC_MMAP_THRESHOLD_=131072"; do
+  env $env python -m opennav tiles measure --meter cgroup --engine native-tiles --package us-pkg --pages us-pages-v3 \
+    --trips us-trips.csv --limit 2000 --workers 2 --worker-mode threads --thread-cache shared --chunk 500 \
+    --cache-bytes 200000000 --memory-max 1000000000 --require-bounds --disk-read-mb-s <rate from step 4> \
+    --report "us-2000-${env%%=*}.json"
+done
+# 6. G9 (#52)
+MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500 python -m opennav tiles measure --meter cgroup --engine native-tiles \
+  --package us-pkg --pages us-pages-v3 --trips us-trips.csv --workers 2 --worker-mode threads --thread-cache shared \
+  --chunk 500 --cache-bytes 200000000 --memory-max 1000000000 --require-bounds \
+  --disk-read-mb-s <rate from step 4> --disk-label "<disk class>" --report us-g9.json
+```
+
+- **`--cache-bytes 200000000`** with 2 threads gives one shared 400 MB budget. The national bound graph (~185-210
+  MB loaded, *estimate*, section 16) is charged to it. `--require-bounds` fails the run rather than silently
+  dropping a bound graph that does not fit.
+- **If step 5 shows too little headroom:** lower the budget (section 13: −180 MB of peak for +6 % bytes at half
+  the budget), or use 0.03 + major + traffic bounds (~140 MB, section 16).
+- **`max_states`** stays at the router default of 5,000,000.
+- `OPENNAV_PAGE_EVICTION=segmented` is not supported by the v3 chunk store (section 18), so v3 runs use the
+  default order.
+
+### What this PR changes
+
+Harnesses and one small API fix. No routing semantics changed, no design fallback (F3/F4) was used, and `max_states`
+is unchanged.
+
+- **`benchmarks/step8.py` (new).**
+  - `g4` routes many trips with the native router. It checks every unpacked route against the package alone, in
+    two passes over the tiles. `--cross-check N` compares the verdicts with `PathChecker` on N real routes and on
+    forged copies.
+  - `order-consistency` checks a package's snap-order ranks against a clip's build graph.
+  - Tests: `test_batch_path_check_gives_the_path_checker_verdicts` and
+    `test_snap_order_consistency_against_the_build_graph`.
+- **`tile_gates --graph` and `native_tiles_atlanta --graph`.** P1-P6 can now run on a graph build 2 oracle and
+  packages. The region's `graph.pkl` on this host is still graph build 1 (11 December), and the harness had no other
+  way to use another graph. Test: `test_tile_gates_oracle_graph_can_be_given`.
+- **`RoadGraph.save` accepts a `str` path**, as `RoadGraph.load` does. It raised `AttributeError`, which broke the
+  first clip-oracle run here. Test: `test_graph_save_accepts_a_str_path`.
+
+**Noted, not changed:**
+- `benchmarks.multistate clip --bbox -85.75,...` fails in argparse: a value that starts with `-` is read as an
+  option. Write `--bbox=-85.75,...`.
+- On Windows, `opennav tiles measure --disk-read-mb-s` always fails `io_within_disk_budget`, because there is no
+  physical read counter. That is fail-closed by design; G8 above uses the logical bytes instead.
+
+**Data on the host** (`opennav-data\step8-final\`):
+- kept: the v2 and v3 sidecars (v3 hard-links the files it shares with v2), the five-state package with snap-order
+  (6.29 GB), the frozen native library and the run JSON and logs (11.8 GB in all);
+- deleted: the direct-v3 duplicate, the cold-start copy, the clip packages, parquet and graphs, the graph build 2
+  gate packages and graph, and the build spills.
