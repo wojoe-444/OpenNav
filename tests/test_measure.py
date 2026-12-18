@@ -403,8 +403,15 @@ def test_worker_output_is_independent_of_worker_count(grid, tmp_path):
     _, two = _measure(tmp_path, *common, "--workers", "2")
     assert one["workload"]["output_sha256"] == two["workload"]["output_sha256"]
     sched = two["workload"]["schedule"]
-    assert sched["mode"] == "origin" and sum(w["trips"] for w in sched["workers"].values()) == 13
+    assert sched["mode"] == "od" and sum(w["trips"] for w in sched["workers"].values()) == 13
     assert len(two["workload"]["balance"]["route_cpu_s"]) == 2
+    w = two["workload"]   # denominators: every trip with a result row (bad row at 0 ms), and routed trips only
+    assert w["cpu_ms_all_trips"]["trips"] == 13 and w["latency_ms_all_trips"]["trips"] == 13
+    assert w["latency_ms"]["trips"] == w["cpu_ms_per_route"]["trips"] == w["routed"]
+    (tmp_path / "report.json").unlink()
+    _, org = _measure(tmp_path, *common, "--workers", "2", "--schedule", "origin")
+    assert org["workload"]["schedule"]["mode"] == "origin"
+    assert org["workload"]["output_sha256"] == one["workload"]["output_sha256"]
     (tmp_path / "report.json").unlink()
     _, inp = _measure(tmp_path, *common, "--workers", "2", "--schedule", "input")
     assert inp["workload"]["schedule"]["mode"] == "input"

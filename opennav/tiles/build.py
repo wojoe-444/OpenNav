@@ -29,10 +29,8 @@ from ..engine.graph import bearing, haversine
 from .format import SCHEMA_VERSION, encode_tile
 from .keys import NONE32, edge_key as _edge_key, h64, morton, node_key_from_end, piece_key as _piece_key, \
     sha256_bytes
+from .manifest import MANIFEST, TRAFFIC_GEO_FIELDS, manifest_hash, profile_fields  # noqa: F401  (re-exported)
 from .vehicle import VehicleMeta, scan_vehicle_rules
-
-MANIFEST = "manifest.json"
-TRAFFIC_GEO_FIELDS = ("urban_radius_m", "urban_gamma")  # Params fields baked into stored traffic columns
 
 KNOWN_BEHAVIOURS = [
     "car access, speed and turn-ban semantics are those of engine.graph.build_graph at build time",
@@ -58,15 +56,6 @@ def _profile_text(profile_key: str) -> tuple[list, list]:
     if profile_key == "car@1":
         return KNOWN_BEHAVIOURS, LIMITATIONS
     return HGV_KNOWN_BEHAVIOURS, HGV_LIMITATIONS + LIMITATIONS[1:]
-
-
-def profile_fields(profile_key: str) -> dict:
-    """Manifest fields that bind a non-car package to its profile definition (car@1 manifests are unchanged:
-    car@1 is pinned by G1). The router refuses a package whose stored hash differs from the code's."""
-    if profile_key == "car@1":
-        return {}
-    from ..engine.access import get_profile
-    return {"profile_content_hash": get_profile(profile_key).content_hash}
 
 
 LIMITATIONS = [
@@ -327,11 +316,6 @@ def build_tiles(g: RoadGraph, out_dir: Path, *, params: Params | None = None, ti
     log(f"tiles: {n_t} tiles, {n_e} edges, {int(cross.sum())} ghost arcs, "
         f"{sum(m['bytes'] for m in tiles_meta)} bytes")
     return body
-
-
-def manifest_hash(body: dict) -> str:
-    b = {k: v for k, v in body.items() if k != "manifest_hash"}
-    return sha256_bytes(json.dumps(b, sort_keys=True, separators=(",", ":")).encode())
 
 
 def build_tiles_from_parquet(segments_parquet: Path, out_dir: Path, *, log=print, profile=None, **kw) -> dict:

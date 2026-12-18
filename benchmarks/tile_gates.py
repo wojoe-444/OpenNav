@@ -522,7 +522,7 @@ def p1(args):
 
 
 def p6(args):
-    """G5: identical bits for 1 vs 2 workers, raw cache 0 vs large, tile vs input vs random order (64 tiles)."""
+    """G5: identical bits for 1 vs 2 workers, raw cache 0 vs large, od vs tile vs input vs random order (64 tiles)."""
     from opennav.tiles.batch import digest, route_trips
     out = _gates(args.root)
     doc = json.loads((out / "corpus.json").read_text())
@@ -530,8 +530,9 @@ def p6(args):
     if args.limit:
         trips = trips[:args.limit]
     root, pages = Path(args.root) / "t64", Path(args.root) / "t64-pages"
-    configs = [("1 worker, 64 MB, tile order", dict(workers=1, cache_bytes=64_000_000)),
-               ("2 workers, 64 MB, tile order", dict(workers=2, cache_bytes=64_000_000)),
+    configs = [("1 worker, 64 MB, od order", dict(workers=1, cache_bytes=64_000_000)),
+               ("2 workers, 64 MB, od order", dict(workers=2, cache_bytes=64_000_000)),
+               ("2 workers, 64 MB, tile order", dict(workers=2, cache_bytes=64_000_000, order="tile")),
                ("1 worker, 0 B cache", dict(workers=1, cache_bytes=0)),
                ("1 worker, 2 GB cache (unbounded)", dict(workers=1, cache_bytes=2_000_000_000)),
                ("1 worker, 64 MB, random order", dict(workers=1, cache_bytes=64_000_000, order="random", seed=5)),

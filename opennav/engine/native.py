@@ -10,11 +10,7 @@ from pathlib import Path
 from time import perf_counter
 
 import numpy as np
-from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import connected_components, dijkstra
-from scipy.spatial import cKDTree
 
-from ..data.regions import region_dir, region_for
 from . import params_key
 from .graph import RoadGraph
 from .profile import CostModel, _vec
@@ -106,11 +102,14 @@ class MetroRouter(Router):
             first = edge + 1
         points[offsets[first]:] = graph.geom[graph.geom_off[first]:]
         points *= self._k
+        from scipy.spatial import cKDTree  # scipy on first use: importing library_path stays light
         self._tree = cKDTree(points)
 
 
 def _landmarks(router, offsets, targets):
     """Directed ALT: from and complemented to distances in eighths of seconds, saturated."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components, dijkstra
     graph = router.g
     count = graph.n_edges
     lower = router.turn_route + router.model.free_time[targets]
@@ -252,6 +251,7 @@ class NativeSearch:
 
 
 def load_region(region):
+    from ..data.regions import region_dir
     path = region_dir(region) / 'graph.pkl'
     if not path.is_file():
         raise ValueError(f'region {region!r} is not prebuilt')
@@ -260,6 +260,7 @@ def load_region(region):
 
 def main():
     from ..batch import run_batch_files
+    from ..data.regions import region_for
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('input')
@@ -285,3 +286,12 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
+def __getattr__(name):
+    # `region_dir` / `region_for` used to be imported here at module level (benchmarks import them from this
+    # module); they load on first access so `library_path` stays importable without the provider stack.
+    if name in ('region_dir', 'region_for'):
+        from ..data import regions
+        return getattr(regions, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

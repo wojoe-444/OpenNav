@@ -18,9 +18,6 @@ from dataclasses import dataclass
 from datetime import datetime
 
 import numpy as np
-from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra
-from scipy.spatial import cKDTree
 
 from .graph import F_LINK, MOTORWAY, TRUNK, RoadGraph
 from .profile import CostModel
@@ -157,6 +154,7 @@ class Router:
         self._snap_pts = np.concatenate(pts)
         self._snap_owner = np.concatenate(owner)
         xy = np.c_[self._snap_pts[:, 0] * self._k[0], self._snap_pts[:, 1] * self._k[1]]
+        from scipy.spatial import cKDTree  # scipy only for the monolithic router, on first use
         self._tree = cKDTree(xy)
 
     def snap(self, lat: float, lon: float, allow_highway: bool = False, k: int = 64) -> Snap:
@@ -296,6 +294,8 @@ class Router:
         c = np.concatenate(cols)
         ww = np.maximum(np.concatenate(wts), 1e-6)  # scipy treats 0 as "no arc"
         N = n + 2 + k
+        from scipy.sparse import csr_matrix
+        from scipy.sparse.csgraph import dijkstra
         A = csr_matrix((ww, (r, c)), shape=(N, N))
         df, pf = dijkstra(A, directed=True, indices=S, return_predecessors=True)
         if not np.isfinite(df[T]):

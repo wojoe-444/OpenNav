@@ -310,8 +310,8 @@ def register_router(ledger: "Ledger | None", router) -> dict:
         ledger.set("index", (key, "native"), parts.get("native_index", 0), basis="model(getsizeof)")
         guard = getattr(router, "path_guard", None)
         if guard is not None:
-            def x_keys() -> int:
-                checker = getattr(guard, "_checker", None)
-                return _set_bytes(checker._x_keys) if checker is not None else 0
+            def x_keys() -> int:   # since review WP2.3 the sets live only inside one check: nothing persists
+                sets = getattr(getattr(guard, "_checker", None), "_x_keys", None)
+                return _set_bytes(sets) if sets is not None else 0
             ledger.gauge("path_check", (key, "x_keys"), x_keys, basis="model(getsizeof+32 B/int)")
     return parts

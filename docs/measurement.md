@@ -48,13 +48,24 @@ is by design: the system file cache is not charged to the Job Object's committed
 reads. Not covered: Python modules and shared libraries (about 39 MB `file_mapped` + about 35 MB unmapped `.pyc`
 and library reads on the CI runner, charged once per group).
 
-**Batch scheduling (design 9.2).** With `--workers N`, trips are sorted by the Morton code of their origin point,
-which orders them by origin tile. Each worker owns a contiguous run of that order. Pieces are guided: at most
-`--chunk` trips and at most half of what is left in the run, so runs end in small pieces. A worker whose run is
-empty steals half (at most `--chunk`) of the largest remaining run, from its far end. One piece is in flight per
-worker. Results are written back by trip index, so the output does not depend on the schedule (CI checks the
-SHA-256). `--schedule input` restores the old shared input-order queue of fixed chunks. The report has
-`workload.schedule` (per worker: pieces, stolen pieces and trips, CPU ms, distinct origin tiles) and
+**Batch scheduling (design 9.2/9.4, `opennav/measure/schedule.py`).** With `--workers N`, the default
+`--schedule od` is a two-level OD-locality schedule, shared with `opennav.tiles.batch`:
+
+1. *Order.* Origins are grouped into supercells of 32 consecutive package tiles (tiles are contiguous Morton
+   ranges). Inside a supercell, trips are sorted by the destination's Morton code, then origin tile and input
+   index, so consecutive trips share destination pages and the cores between the two regions. The destination
+   sweep alternates direction between supercells. Without a package, a 256 x 256 Morton cell groups origins.
+2. *Dispatch.* The order is cut into 2N to 32 macro-blocks of equal estimated cost (`1 + great-circle km / 200`
+   per trip). Worker w owns a contiguous range of blocks. Each piece comes from the front of the worker's current
+   block. It holds at most `--chunk` trips, weighs at most `--chunk` average trips, and is guided: at most half the
+   weight the worker still owns. A worker that runs out takes the last unstarted block of the worker with the most
+   work left. If no block is unstarted, it takes the back half of that worker's current block.
+
+`--schedule origin` is the previous schedule. Trips are sorted by the origin point's Morton code, each worker owns
+a contiguous run, and an idle worker steals half of the largest run. `--schedule input` is the shared input-order
+queue of fixed chunks. One piece is in flight per worker. Results are written back by trip index, so the output does
+not depend on the schedule (CI checks the SHA-256 across all three). The report has `workload.schedule` (per worker:
+pieces, stolen pieces and trips, blocks, estimated weight, CPU ms, distinct origin and destination tiles) and
 `workload.balance` (route CPU seconds and page bytes read per worker, as max/mean).
 
 **Dead workers and state limits.** A worker that exits without reporting (a native abort, e.g. a Rust allocation
@@ -63,6 +74,15 @@ coordinator and listed in `workload.fatal` ("exited with code N without reportin
 `not routed (worker failed)` rows, and the surviving worker steals the rest of its run. Before, the coordinator
 waited on the result queue forever (seen on the Lower-48 package at a 1 GB limit). `--max-states N` sets the
 router's per-query search state limit (default 5,000,000); a query over it is a counted `SearchLimitError`.
+
+**Denominators.** See the all-trips check below. `cpu_ms_all_trips` and `latency_ms_all_trips` cover every trip
+with a result row, and `latency_ms` and `cpu_ms_per_route` cover routed trips. Each figure gives `trips` (its
+denominator), mean, p50/p95/p99, max and `total_s`.
+
+**Coordinator memory.** Trips and results are held in flat arrays (`TripTable`, `ResultTable` in
+`opennav/measure/workload.py`, about 60 + 33 B per trip, against about 400 + 200 B of Python tuples before). The
+`io_buffers` ledger line counts their exact array bytes. The output CSV and its SHA-256 are streamed from those
+arrays in input order.
 
 ## Run it
 
@@ -227,6 +247,58 @@ Hosts:
   `ledger_rule.applied` is false, with the reason, and `gate_evidence` says "ledger rule not checked". Every other
   check still applies, and the CI job now fails when G0 fails one. The tile engines keep the rule as a check.
 * The Windows wall latency is about 3.6x its CPU time (contended host). On Linux wall ≈ CPU.
+
+### Lean runtime and OD scheduling (review WP2): Windows proxy, before and after
+
+These are Windows Job Object figures, **not qualifying**. The host was an 8-core laptop shared with other jobs, and
+each configuration ran once. "Before" is the parent commit, run from its own checkout; "after" is this change.
+Settings were 2 workers and `OPENBLAS_NUM_THREADS=1`, as the meter sets it. The same native library was used for
+both, and every output below has the same SHA-256 within its corpus.
+
+Import, one process (`TileStore` + `NativeTileRouter`, five runs each): working set fell from 89-94 MB to 31 MB,
+private commit from 94-100 MB to 54 MB, and module count from 862 to 230 (pyarrow, scipy and requests are gone).
+Import time fell from 11-19 s to 1.6-2.8 s, though that figure is noisy on this host.
+
+| | Atlanta 64 tiles, G6 corpus (100 trips, chunk 10, 32 MB cache) | multi-state 1,667 tiles, first 600 G7a trips (chunk 50, 200 MB cache) |
+|---|---:|---:|
+| peak job commit, before (`origin`) | 319.6 MB | 785.5 MB |
+| peak job commit, after: `od` / `origin` / `input` | 217.8 / 216.7 / 216.6 MB | 682.2 / 676.2 / 688.4 MB |
+| ledger `runtime` line per worker, before / after | 95.0 / 55.7 MB | 94.9 / 55.7 MB |
+| page + transit bytes read, after: `od` / `origin` / `input` | 261 / 253 / 323 MB | 2,802 / 2,785 / 3,852 MB |
+| route CPU max ÷ mean, after: `od` / `origin` / `input` | 1.004 / 1.046 / 1.000 | **1.002** / 1.045 / 1.085 |
+| page bytes max ÷ mean, after: `od` / `origin` / `input` | 1.035 / 1.007 / 1.009 | **1.010** / 1.071 / 1.082 |
+| route wall, after: `od` / `origin` / `input` | 15.4 / 15.2 / 14.4 s | 139 / 143 / 161 s |
+
+What this shows:
+
+* **Memory.** Dropping pyarrow and scipy from the worker saves about 39 MB of private commit per worker on Windows.
+  Peak job commit fell by 102 MB on Atlanta and by 97-109 MB on the multi-state run, both with 2 workers.
+* **Scheduling.** `od` reads the same bytes as `origin` (+0.6 % on the multi-state corpus, +3 % on the
+  100-trip Atlanta corpus). Both read 27 % fewer than `input`. So the two-level order did not cut bytes beyond
+  origin sorting at this size: per-worker caches of 200 MB already hold a worker's origin region. What `od`
+  improved is balance on the multi-state corpus: CPU max ÷ mean went from 1.045 to 1.002 and page bytes from
+  1.071 to 1.010. That came from cost-weighted blocks and block stealing. On Atlanta's 100 trips, balance is
+  decided by a few costly trips and is noise.
+* **Package metadata.** `TileStore` retains 203 B a tile against 1,106 B before: about 2 MB instead of 11.6 MB per
+  process at 10,500 tiles. On the multi-state package (1,667 tiles, warm cache), opening took a median 343 ms
+  against 816 ms before.
+* **Coordinator.** At 100,000 trips (tracemalloc), trips take 5.1 MB against 43.6 MB, and results 3.5 MB against
+  22.4 MB. The old `io_buffers` line used a shallow `getsizeof` and counted about 9 MB of the 43.6.
+
+**Linux, qualifying (CI `measure-atlanta`, cgroup v2, G6 command, 2 workers, 100 trips).** The run with this
+change was 50191895125. The comparison is the same job, same day and same runner type, on the parent code plus
+the WP4 measurement changes (run 50192039319). Output SHA-256 was `46f239fd…` in both.
+
+| | parent (3 G6 runs) | this change (3 G6 runs) |
+|---|---:|---:|
+| `memory.peak` | 309.2-310.4 MB | **135.8-138.5 MB** |
+| anon / file / file_mapped at the highest sample | 230 / 74.5 / 37.7 MB | 130 / 3.5-4.0 / 1.1 MB |
+| `pgmajfault` | 897-919 | 47-50 |
+| ledger vs anon after warm-up | -2.8 to -3.2 % | -5.1 to -6.3 % |
+| route CPU per worker | 1.11-1.15 s | 0.81-0.90 s |
+
+The drop is the libraries: pyarrow and scipy are no longer loaded, so their anonymous memory and the about 70 MB
+of shared-object pages the group faulted in are gone. Not measured here: the national package.
 
 ### G6 after page-cache bounding and origin scheduling (#113)
 

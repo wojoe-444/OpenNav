@@ -1,7 +1,9 @@
 """Route many trips over a tile package with 1..N worker processes (design 9.2, parity test P6).
 
-Trips are ordered by origin tile (tile ids follow Morton order) and cut into fixed chunks *before*
-dispatch; workers take chunks dynamically, and every result is written back by trip index. Output
+Trips are ordered and cut into chunks *before* dispatch; workers take chunks dynamically, and every result is
+written back by trip index. The default order "od" is the shared two-level OD-locality schedule
+(`opennav.measure.schedule`: origin supercells of package tiles, destinations swept inside each, pieces capped
+by estimated cost and guided towards the end); "tile" (by origin tile, fixed chunks), "input" and "random" remain. Output
 order and values therefore do not depend on the number of workers or on scheduling: `digest()` of
 the results is the bitwise check (G5). Each worker owns its own store, cache and router: nothing is
 shared but read-only files.
@@ -57,20 +59,27 @@ def _run_chunk(chunk):
     return [(index, _route_one(_ROUTER, trip)) for index, trip in chunk]
 
 
-def plan_chunks(store, trips, chunk=500, order="tile", seed=0):
-    """Fixed chunks of `(index, trip)`. `order`: "tile" (by origin tile, then index), "input", or "random"."""
+def plan_chunks(store, trips, chunk=500, order="od", seed=0, workers=1):
+    """Chunks of `(index, trip)`. `order`: "od" (two-level OD locality, weight-capped guided chunks for
+    `workers`), "tile" (by origin tile, then index), "input", or "random" (fixed chunks of `chunk`)."""
+    if order == "od":
+        from ..measure.schedule import od_order, plan_pieces, trip_weight
+        points = [(t[0], t[1]) for t in trips]
+        bounds = [int(b) for b in store.boundaries]
+        pieces = plan_pieces(od_order(points, bounds), chunk, [trip_weight(o, d) for o, d in points], workers)
+        return [[(i, trips[i]) for i in piece] for piece in pieces]
     indexed = list(enumerate(trips))
     if order == "tile":
         indexed.sort(key=lambda it: (store.tile_of_point(*it[1][0]), it[0]))
     elif order == "random":
         random.Random(seed).shuffle(indexed)
     elif order != "input":
-        raise ValueError(f"order must be 'tile', 'input' or 'random', not {order!r}")
+        raise ValueError(f"order must be 'od', 'tile', 'input' or 'random', not {order!r}")
     return [indexed[i:i + chunk] for i in range(0, len(indexed), chunk)]
 
 
 def route_trips(root, trips, *, workers=1, native=True, pages=None, cache_bytes=32_000_000, library=None,
-                params=None, chunk=500, order="tile", seed=0):
+                params=None, chunk=500, order="od", seed=0):
     """`trips`: [((lat, lon), (lat, lon), departure ISO string or None, traffic bool)]. Returns one result dict
     per trip, in input order. `workers=1` runs in this process with the same chunk plan. `params`: the cost
     parameters every worker uses (default `Params.load()` in each worker)."""
@@ -79,7 +88,7 @@ def route_trips(root, trips, *, workers=1, native=True, pages=None, cache_bytes=
         raise ValueError("workers and chunk must be positive")
     config = dict(root=str(root), native=native, pages=None if pages is None else str(pages),
                   cache_bytes=int(cache_bytes), library=None if library is None else str(library), params=params)
-    chunks = plan_chunks(TileStore(Path(root)), trips, chunk, order, seed)
+    chunks = plan_chunks(TileStore(Path(root)), trips, chunk, order, seed, workers)
     results = [None] * len(trips)
     if workers == 1:
         global _ROUTER

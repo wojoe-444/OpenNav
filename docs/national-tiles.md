@@ -306,7 +306,8 @@ national-<release>-s<N>/
 ```
 
 Rules: raw little-endian columns, 4 KiB-aligned, `np.memmap`-able, no pickle and no pyarrow in the
-batch runtime (saves ~40 MB of import RSS, verify at G6). Files are immutable; the manifest is the
+batch runtime (saves ~40 MB of import RSS, verify at G6; done in review WP2.1: no pyarrow or scipy in the
+native tile worker, measured -39 MB private commit per worker on Windows, docs/measurement.md). Files are immutable; the manifest is the
 only mutable file and is written last. Installing is copying a directory and running
 `opennav tiles verify` (hash check, offline). Compression is used only for the guidance sidecar and
 the archive form of the package, never for files the runtime maps.

@@ -28,13 +28,13 @@ class PathViolationError(TileIntegrityError):
 class PathChecker:
     def __init__(self, store: TileStore, cache_bytes: int = 300_000_000, ledger=None, line: str = "path_check"):
         self.cache = TileCache(store, cache_bytes, ledger=ledger, line=line)
-        self._x_keys: dict[int, set] = {}
         self.routes = self.edges = self.transitions = 0
 
-    def _x(self, tile) -> set:
-        if tile.id not in self._x_keys:
-            self._x_keys[tile.id] = set(tile.c["x_edge_key"].tolist())
-        return self._x_keys[tile.id]
+    def release(self) -> None:
+        """Drop every cached tile (nothing stays resident between checks)."""
+        c = self.cache
+        c._d.clear()
+        c.resize()
 
     def violations(self, refs) -> list[str]:
         """Human-readable reasons, empty when every edge and turn is allowed. Each tile on the route is read
@@ -46,6 +46,7 @@ class PathChecker:
         self.transitions += max(n - 1, 0)
         head: list = [None] * n           # (head tile, in-slot) of each valid edge
         by_tile: dict[int, list[int]] = {}
+        x_keys: dict[int, set] = {}  # per check, so memory does not grow with the tiles ever checked
         for i, ref in enumerate(refs):
             by_tile.setdefault(ref.tile, []).append(i)
         for t, idx in by_tile.items():
@@ -59,7 +60,9 @@ class PathChecker:
                     if int(keys[ref.local]) != int(ref.key):
                         out.append((2 * i, f"edge {i}: key {int(ref.key):#x} is not stored at tile "
                                            f"{ref.tile}/{ref.local}"))
-                    if int(ref.key) in self._x(tile):
+                    if tile.id not in x_keys:
+                        x_keys[tile.id] = set(tile.c["x_edge_key"].tolist())
+                    if int(ref.key) in x_keys[tile.id]:
                         out.append((2 * i, f"edge {i}: key {int(ref.key):#x} is denied for the profile (x-edge)"))
                     head[i] = (int(dst_t[ref.local]), int(dst_s[ref.local]))
         turns: dict[int, list[int]] = {}
@@ -94,7 +97,9 @@ class PathGuard:
       counter: cost is about one tile read per tile on the route, every N routes;
     * `"off"`: count routes only.
 
-    Checks read tiles through their own cache (`cache_bytes`, default 16 MB), not the router's."""
+    Checks read tiles through their own cache (`cache_bytes`, default 16 MB), not the router's. When sampling,
+    the cache is emptied after each check, so between checks the guard holds no tiles (a check every N routes
+    would rarely hit it anyway); only `"all"` keeps it warm from one route to the next."""
 
     DEFAULT = "sample:1000"
 
@@ -122,7 +127,11 @@ class PathGuard:
                 self._checker = PathChecker(self._store, self._cache_bytes, ledger=self._ledger)
             self.checked += 1
             t0 = perf_counter()
-            bad = self._checker.violations(route.edges)
+            try:
+                bad = self._checker.violations(route.edges)
+            finally:
+                if self.every != 1:
+                    self._checker.release()
             self.seconds += perf_counter() - t0
             if bad:
                 self.violations += 1
@@ -130,5 +139,7 @@ class PathGuard:
         return route
 
     def stats(self) -> dict:
+        c = self._checker.cache.stats if self._checker is not None else {}
         return {"mode": self.mode, "routes": self.routes, "checked": self.checked, "violations": self.violations,
-                "seconds": round(self.seconds, 6)}
+                "seconds": round(self.seconds, 6), "tile_reads": c.get("misses", 0), "bytes_read": c.get("bytes_read", 0),
+                "peak_bytes": c.get("peak_bytes", 0)}
