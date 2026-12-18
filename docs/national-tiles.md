@@ -675,7 +675,12 @@ All gates are measured, reported with the commit, host, kernel, disk class, and 
    exceeds the limit). G7a mean CPU per trip failed at 71 ms against 50. After exact kernel work it passes
    narrowly: 46.4-49.2 ms in three runs with identical routes (results section 10). The national per-trip cost is
    *estimated* at 75-110 ms, so G9 time remains at risk. The G6 proxy is Windows only, so it is not a gate
-   result. G7b is reported as a linear extrapolation.
+   result. G7b is reported as a linear extrapolation. Review 2 WP-B (results section 16) makes the bound graph
+   tighter without changing routes: separate groups for motorway and trunk entrances, and traffic deltas. Measured
+   on the multi-state package's long rush-hour trips: −33 % states and −19 % CPU against its 0.02-degree bounds,
+   −71 % states against the 0.05-degree free-flow bounds the national sidecar uses. The national bounds are rebuilt
+   in place with `benchmarks.multistate bounds` (results section 9, step 2c). Their effect nationally is an
+   *estimate*.
 9. Batch CLI, package verify/diff tools, then #52's national run.
 
 ---

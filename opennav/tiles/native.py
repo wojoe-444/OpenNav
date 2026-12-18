@@ -132,6 +132,15 @@ def _library(path):
             ct.POINTER(_Endpoint), ct.c_size_t, ct.c_void_p,
         ]
         library.opennav_tiles_v2_reset_v1.restype = ct.c_int32
+    if hasattr(library, 'opennav_tiles_bounds_graph_set_traffic_v1'):  # traffic bound deltas (WP-B)
+        library.opennav_tiles_bounds_graph_set_traffic_v1.argtypes = [
+            ct.c_void_p, ct.c_double, ct.c_double, ct.c_double, ct.c_double, ct.c_double,
+            ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_void_p, ct.c_size_t]
+        library.opennav_tiles_bounds_graph_set_traffic_v1.restype = ct.c_int32
+        library.opennav_tiles_bounds_graph_lambda_v1.argtypes = [ct.c_void_p, ct.c_double, ct.c_double, ct.c_void_p]
+        library.opennav_tiles_bounds_graph_lambda_v1.restype = ct.c_int32
+        library.opennav_tiles_v2_set_traffic_v1.argtypes = [ct.c_void_p, ct.c_double, ct.c_double, ct.c_int32]
+        library.opennav_tiles_v2_set_traffic_v1.restype = ct.c_int32
     if hasattr(library, 'opennav_tiles_v2_run_cores_v1'):
         library.opennav_tiles_v2_run_cores_v1.argtypes = [
             ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_double, ct.c_double, ct.c_void_p, ct.c_size_t,
@@ -753,6 +762,8 @@ class NativeTileRouter(TileRouter):
                 _check(lib.opennav_tiles_v2_add_goal_v1(handle, ct.byref(entry.page)), self.max_states)
                 del entry
             if bounds_ptr is not None:
+                if has_traffic and prepared.bounds_traffic:  # the bound graph's deltas for this minute
+                    _check(lib.opennav_tiles_v2_set_traffic_v1(handle, alpha, beta, 1), self.max_states)
                 _check(lib.opennav_tiles_v2_solve_bounds_v1(handle), self.max_states)
             start_tiles = []
             seen_start = set()
