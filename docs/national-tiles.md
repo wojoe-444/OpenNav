@@ -683,6 +683,12 @@ All gates are measured, reported with the commit, host, kernel, disk class, and 
    workers). With snap-order, multi-state P4 is exact: 0 snap differences in 41,184 points, against 690 tie-flagged
    differences without it. Every national figure remains an *estimate* until step 9.
 9. Batch CLI, package verify/diff tools, then #52's national run.
+   *Status:* the Lower 48 package (177.7 M directed edges, 11,848 tiles, 42.9 GB) builds in 54 min, and #52's
+   100,000-trip run is measured in [national-results.md](national-results.md). On this machine's WSL2 VM with the
+   cgroup v2 meter (`de32cda`, tighter bounds and v3 cores), all 100,000 trips ran within every G9 limit: 98,901
+   routed, 1,841 s cold and 1,720 s warm, `memory.peak` 779.6 / 730.8 MB. That run deviates from wsl-host.md in
+   four stated ways, so the G9 ruling is the owner's. G8 passes there (*estimate*, VM device counter). The Windows
+   Job Object runs are proxies only.
 
 ---
 
