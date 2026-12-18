@@ -1106,8 +1106,13 @@ different runner, so the bytes are the comparable column.
   (section 11), now measured on the Linux gate. CPU per trip is also lower, but runner speed differs between the
   two runs (*not attributed*).
 - **Ledger, an open item:** at 2,000 trips on v2 the ledger undercounts anon by 15-23 %, against 8-13 % on
-  v1. This run predates WP-A (#133, section 14), which changed the scratch ledger; re-check on a run with both. Those are A/B runs, not gates. The v2 reader's detail and unpack-block buffers are a likely
-  owner (*hypothesis, not measured*).
+  v1 (#131). Those are A/B runs, not gates. The v2 reader's detail and unpack-block buffers are a likely owner
+  (*hypothesis, not measured*).
+- **After merging WP-A (#133)** (run 50245301357, same job, v2): all six G6 gate runs pass again. Peaks are
+  131.4-131.8 MB for processes and 100.8-101.7 MB for threads, steady −0.09 to −0.11, and 1.83 / 1.44 MB/trip
+  (G8 ratio 0.195 / 0.153). The G6 output SHA-256 is now `575e8e8d…`, because WP-A reports the one failed trip
+  as `NoRouteError` instead of `SnapError`; v2 alone kept `46f239fd…`. The 2,000-trip runs still fail the ledger
+  rule (steady −0.16 to −0.24), so WP-A's scratch ledger does not close this gap.
 
 **Direct-v2 is a disk saving, not a time saving.** On ms2 it used the same CPU as prepare + conversion (2,517 s
 against 2,534 s). Its wall time was 5.6 % longer, in one contended run each. The work is the same: the v1 page is
