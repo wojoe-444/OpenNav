@@ -452,8 +452,9 @@ def _overlay_init(sizes, bases, lookup):
     _WORKER.update(sizes=sizes, bases=bases, lookup=lookup)
 
 
-def _overlay(store, groups, directory, params, pages, stats, limits=None, workers=1, log=None):
-    """Collapse nearby entrances within a tile for a relaxed, directed lower bound only."""
+def _overlay_setup(store, groups, limits, stats):
+    """Global group ids (shifts `groups` in place) and the arrays every tile task needs, or None when the group
+    count is above the limits (`stats['bounds_skipped']` says why)."""
     limits = {**BOUND_LIMITS, **(limits or {})}
     sizes = np.array([(tile['edges'], tile['ghosts']) for tile in store.tiles], dtype=np.uint32)
     bases = np.cumsum(sizes[:, 1], dtype=np.int64) - sizes[:, 1]
@@ -466,9 +467,40 @@ def _overlay(store, groups, directory, params, pages, stats, limits=None, worker
     if not owners or len(owners) > limits['max_groups']:
         stats['bounds_skipped'] = f'{len(owners)} groups > max_groups {limits["max_groups"]}'
         return None
-    lookup = np.concatenate(groups)
-    rows, cols, values = [], [], []
-    n_values = 0
+    return dict(limits=limits, sizes=sizes, bases=bases, owners=owners, lookup=np.concatenate(groups),
+                rows=[], cols=[], values=[], n_values=0)
+
+
+def _overlay_add(acc, parts, stats):
+    """Add one tile's bound arcs (tile order). False once there are more than `max_arcs` (bounds skipped)."""
+    for v, r, c in parts:
+        acc['values'].append(v)
+        acc['rows'].append(r)
+        acc['cols'].append(c)
+        acc['n_values'] += len(v)
+    if acc['n_values'] > acc['limits']['max_arcs']:
+        stats['bounds_skipped'] = f'more than max_arcs {acc["limits"]["max_arcs"]} group arcs'
+        return False
+    return True
+
+
+def _overlay_finish(acc, stats):
+    stats['bound_arcs'] = acc['n_values']
+    cat = (lambda parts, dtype: np.concatenate(parts).astype(dtype) if parts else np.zeros(0, dtype))
+    from scipy.sparse import csr_matrix
+    owners = acc['owners']
+    reverse = csr_matrix((cat(acc['values'], np.float64), (cat(acc['rows'], np.int64), cat(acc['cols'], np.int64))),
+                         shape=(len(owners), len(owners)))
+    return encode_tile({}, dict(owners=np.array(owners, dtype=np.int32), lookup=acc['lookup'], sizes=acc['sizes'],
+                                data=reverse.data, indices=reverse.indices, indptr=reverse.indptr))
+
+
+def _overlay(store, groups, directory, params, pages, stats, limits=None, workers=1, log=None):
+    """Collapse nearby entrances within a tile for a relaxed, directed lower bound only."""
+    acc = _overlay_setup(store, groups, limits, stats)
+    if acc is None:
+        return None
+    sizes, bases, lookup = acc['sizes'], acc['bases'], acc['lookup']
     todo = [owner for owner, ids in enumerate(groups) if len(ids)]
     if workers > 1:
         pool = _pool(workers, _overlay_init, (sizes, bases, lookup))
@@ -483,28 +515,16 @@ def _overlay(store, groups, directory, params, pages, stats, limits=None, worker
         for done, (owner, parts) in enumerate(zip(todo, results), start=1):
             stats['page_reads'] += 1
             stats['page_bytes_read'] += pages[owner][1]
-            for v, r, c in parts:
-                values.append(v)
-                rows.append(r)
-                cols.append(c)
-                n_values += len(v)
-            if n_values > limits['max_arcs']:
-                stats['bounds_skipped'] = f'more than max_arcs {limits["max_arcs"]} group arcs'
+            if not _overlay_add(acc, parts, stats):
                 return None
             if log and done % 200 == 0:
-                log(f'bounds: {done}/{len(todo)} tiles, {n_values} arcs')
+                log(f'bounds: {done}/{len(todo)} tiles, {acc["n_values"]} arcs')
     finally:
         if pool is not None:
             pool.shutdown(cancel_futures=True)
         else:
             stream.close()
-    stats['bound_arcs'] = n_values
-    cat = (lambda parts, dtype: np.concatenate(parts).astype(dtype) if parts else np.zeros(0, dtype))
-    from scipy.sparse import csr_matrix
-    reverse = csr_matrix((cat(values, np.float64), (cat(rows, np.int64), cat(cols, np.int64))),
-                         shape=(len(owners), len(owners)))
-    return encode_tile({}, dict(owners=np.array(owners, dtype=np.int32), lookup=lookup, sizes=sizes,
-                                data=reverse.data, indices=reverse.indices, indptr=reverse.indptr))
+    return _overlay_finish(acc, stats)
 
 
 # ---- process-parallel preparation (output is byte-identical to one process: results are written in tile order)
@@ -640,10 +660,39 @@ def _transit_task(task):
                           owner, params)
 
 
+class _TransitWriter:
+    """Appends each tile's (core, unpack) chunks to `transit.bin` in tile order and keeps their index entries."""
+
+    def __init__(self, directory):
+        self.out = (directory / 'transit.bin').open('xb')
+        self.entries = []
+        self.core_bytes = self.unpack_bytes = self.built_tiles = 0
+
+    def add(self, blobs):
+        if blobs is None:
+            self.entries.append(None)
+            return
+        core_blob, unpack_blob = blobs
+        out = self.out
+        core_entry = [out.tell(), len(core_blob), sha256_bytes(core_blob)]
+        out.write(core_blob)
+        unpack_entry = [out.tell(), len(unpack_blob), sha256_bytes(unpack_blob)]
+        out.write(unpack_blob)
+        self.entries.append([core_entry, unpack_entry])
+        self.core_bytes += len(core_blob)
+        self.unpack_bytes += len(unpack_blob)
+        self.built_tiles += 1
+
+    def close(self, stats):
+        self.out.close()
+        stats['transit_tiles'] = self.built_tiles
+        stats['transit_core_bytes'] = self.core_bytes
+        stats['transit_unpack_bytes'] = self.unpack_bytes
+        return self.entries
+
+
 def _build_transit_cores(store, directory, params, pages, stats, library=None, log=None, workers=1):
     """Build exact traffic-invariant affine transit cores (search chunk + unpack chunk) per tile."""
-    entries = []
-    core_bytes = unpack_bytes = built_tiles = 0
     if workers > 1:
         pool = _pool(workers)
         results = _ordered(pool, _transit_task, ((str(directory), owner, pages[owner], store.tiles[owner], params,
@@ -654,36 +703,80 @@ def _build_transit_cores(store, directory, params, pages, stats, library=None, l
         stream = BoundedReader(directory / 'pages.bin')
         results = (_transit_blobs(lib, hull, cw_vec, _columns(stream, owner, pages), store.tiles[owner], owner, params)
                    for owner in range(store.n_tiles))
+    writer = _TransitWriter(directory)
     try:
-        with (directory / 'transit.bin').open('xb') as out:
-            for owner, blobs in enumerate(results):
-                stats['page_reads'] += 1
-                stats['page_bytes_read'] += pages[owner][1]
-                if blobs is None:
-                    entries.append(None)
-                    continue
-                core_blob, unpack_blob = blobs
-                core_entry = [out.tell(), len(core_blob), sha256_bytes(core_blob)]
-                out.write(core_blob)
-                unpack_entry = [out.tell(), len(unpack_blob), sha256_bytes(unpack_blob)]
-                out.write(unpack_blob)
-                entries.append([core_entry, unpack_entry])
-                core_bytes += len(core_blob)
-                unpack_bytes += len(unpack_blob)
-                built_tiles += 1
-                del blobs, core_blob, unpack_blob
-                if log and (owner + 1) % 100 == 0:
-                    log(f'transit: {owner + 1}/{store.n_tiles}')
+        for owner, blobs in enumerate(results):
+            stats['page_reads'] += 1
+            stats['page_bytes_read'] += pages[owner][1]
+            writer.add(blobs)
+            del blobs
+            if log and (owner + 1) % 100 == 0:
+                log(f'transit: {owner + 1}/{store.n_tiles}')
     finally:
+        entries = writer.close(stats)
         if pool is not None:
             pool.shutdown(cancel_futures=True)
         else:
             stream.close()
-
-    stats['transit_tiles'] = built_tiles
-    stats['transit_core_bytes'] = core_bytes
-    stats['transit_unpack_bytes'] = unpack_bytes
     return entries
+
+
+def _bounds_transit_tile(columns, owner, ids, counts, params, library, sizes, bases, lookup):
+    parts = _overlay_tile(columns, owner, ids, sizes, bases, lookup, params) if ids is not None else None
+    blobs = _transit_blobs(_transit_lib(library), _traffic_hull(params), _vec(params.class_weight), columns, counts,
+                           owner, params)
+    return parts, blobs
+
+
+def _bounds_transit_task(task):
+    directory, owner, entry, ids, counts, params, library = task
+    w = _WORKER
+    with BoundedReader(Path(directory) / 'pages.bin') as stream:
+        columns = _columns(stream, owner, {owner: entry})
+    return _bounds_transit_tile(columns, owner, ids, counts, params, library, w['sizes'], w['bases'], w['lookup'])
+
+
+def _overlay_and_transit(store, groups, directory, params, pages, stats, limits=None, library=None, workers=1,
+                         log=None):
+    """`_overlay` and `_build_transit_cores` in one pass over `pages.bin` (WP4.1): each page is read and
+    checked once for both. Returns (bounds blob or None, transit entries); the files are byte-identical to the
+    two passes."""
+    acc = _overlay_setup(store, groups, limits, stats)
+    if acc is None:
+        return None, _build_transit_cores(store, directory, params, pages, stats, library, log=log, workers=workers)
+    sizes, bases, lookup = acc['sizes'], acc['bases'], acc['lookup']
+    tasks = ((owner, groups[owner] if len(groups[owner]) else None) for owner in range(store.n_tiles))
+    if workers > 1:
+        pool = _pool(workers, _overlay_init, (sizes, bases, lookup))
+        results = _ordered(pool, _bounds_transit_task,
+                           ((str(directory), owner, pages[owner], ids, store.tiles[owner], params, library)
+                            for owner, ids in tasks), workers)
+    else:
+        pool = None
+        stream = BoundedReader(directory / 'pages.bin')
+        results = (_bounds_transit_tile(_columns(stream, owner, pages), owner, ids, store.tiles[owner], params,
+                                        library, sizes, bases, lookup) for owner, ids in tasks)
+    writer = _TransitWriter(directory)
+    bounds_alive = True
+    try:
+        for owner, (parts, blobs) in enumerate(results):
+            stats['page_reads'] += 1
+            stats['page_bytes_read'] += pages[owner][1]
+            if bounds_alive and parts is not None and not _overlay_add(acc, parts, stats):
+                bounds_alive = False
+                acc = None  # over max_arcs: no bound graph (as `_overlay`); transit cores go on
+            writer.add(blobs)
+            del parts, blobs
+            if log and (owner + 1) % 100 == 0:
+                log(f'bounds + transit: {owner + 1}/{store.n_tiles}'
+                    + (f', {acc["n_values"]} bound arcs' if bounds_alive else ''))
+    finally:
+        entries = writer.close(stats)
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
+        else:
+            stream.close()
+    return (_overlay_finish(acc, stats) if bounds_alive else None), entries
 
 
 def _identity(store, params):
@@ -858,10 +951,15 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
     if component_parts is not None:
         _write_components(directory, index, component_parts, stats)
         del component_parts
+    transit_entries = None
     if groups is None:
         stats['bounds_skipped'] = 'tile or ghost count above limits'
     else:
-        overlay = _overlay(store, groups, directory, params, index['pages'], stats, bounds_limits, workers, log)
+        if transit_core:  # one read of every page for both (WP4.1); same files as two passes
+            overlay, transit_entries = _overlay_and_transit(store, groups, directory, params, index['pages'], stats,
+                                                            bounds_limits, library, workers, log)
+        else:
+            overlay = _overlay(store, groups, directory, params, index['pages'], stats, bounds_limits, workers, log)
         if overlay:
             (directory / 'bounds.bin').write_bytes(overlay)
             index['bounds'] = [len(overlay), sha256_bytes(overlay)]
@@ -872,8 +970,10 @@ def prepare_pages(store, directory, params=None, *, fine_bounds=False, snap_inde
             log(f"bounds: {stats.get('bound_groups')} groups, {stats.get('bound_arcs')} arcs, "
                 f"skipped: {stats.get('bounds_skipped')}")
     if transit_core:
-        index['transit_core_v1'] = _build_transit_cores(store, directory, params, index['pages'], stats, library,
-                                                         log=log, workers=workers)
+        if transit_entries is None:
+            transit_entries = _build_transit_cores(store, directory, params, index['pages'], stats, library, log=log,
+                                                   workers=workers)
+        index['transit_core_v1'] = transit_entries
     index['manifest_hash'] = manifest_hash(index)
     (directory / 'index.json').write_text(json.dumps(index, sort_keys=True))
     return stats

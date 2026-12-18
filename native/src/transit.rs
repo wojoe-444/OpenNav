@@ -700,6 +700,79 @@ struct TransitBuildView {
     t_local: *const u32,
 }
 
+/// `dijkstra_targets` from `source`, then on to the limit `L` that `max_from_g` takes from its exit distances
+/// (the largest `d * (1 + 1e-9) + 1e-9` over the exits, 0 when none is reached), as `dijkstra_single` with that
+/// limit would. On return `dist[v]` is exact for every node settled at or below `L` (the exits among them), and
+/// any other node has `dist[v] > L` or infinity; returns `L`.
+fn dijkstra_targets_then_limit(
+    off: &[i64],
+    out: &[u32],
+    weights: &[f64],
+    source: usize,
+    is_target: &[bool],
+    mut remaining_targets: usize,
+    exits: &[usize],
+    dist: &mut [f64],
+    heap: &mut BinaryHeap<Item>,
+) -> f64 {
+    let limit_of = |dist: &[f64]| {
+        let mut mx = 0.0f64;
+        for &x in exits {
+            let d = dist[x];
+            if d.is_finite() {
+                let d_slack = d * (1.0 + 1e-9) + 1e-9;
+                if d_slack > mx {
+                    mx = d_slack;
+                }
+            }
+        }
+        mx
+    };
+    dist.fill(f64::INFINITY);
+    heap.clear();
+    dist[source] = 0.0;
+    heap.push(Item {
+        cost: 0.0,
+        node: source as u32,
+    });
+    let mut limit = f64::INFINITY; // until every reachable target is settled
+    while let Some(Item { cost, node }) = heap.pop() {
+        let u = node as usize;
+        if cost > dist[u] {
+            continue;
+        }
+        if cost > limit {
+            break;
+        }
+        if limit == f64::INFINITY && is_target[u] {
+            remaining_targets -= 1;
+            if remaining_targets == 0 {
+                limit = limit_of(dist);
+                if cost > limit {
+                    break;
+                }
+            }
+        }
+        let s = off[u] as usize;
+        let e = off[u + 1] as usize;
+        for a in s..e {
+            let v = out[a] as usize;
+            let nd = cost + weights[a];
+            if nd < dist[v] {
+                dist[v] = nd;
+                heap.push(Item {
+                    cost: nd,
+                    node: v as u32,
+                });
+            }
+        }
+    }
+    if limit == f64::INFINITY {
+        limit = limit_of(dist); // the heap ran out first: every reachable node is settled
+    }
+    limit
+}
+
 fn dijkstra_single(
     _n: usize,
     off: &[i64],
@@ -954,8 +1027,64 @@ fn build_transit_core_inner(
     let mut dist = vec![f64::INFINITY; n];
     let mut heap = BinaryHeap::with_capacity(4096);
 
+    // Candidate edges
+    let mut cand = Vec::new();
+    let mut cand_pos = vec![NONE; n];
+    for e in 0..edges {
+        if reach_in[e] && reach_out[e] {
+            cand_pos[e] = cand.len() as u32;
+            cand.push(e);
+        }
+    }
+    let n_cand = cand.len();
+    let mut d_ge_min = vec![f64::INFINITY; ghosts * n_cand];
+    let mut min_in = vec![f64::INFINITY; n_cand];
+    // A static tile (no traffic: `w_min == w_max` arc for arc) needs one search per ghost, not two: the
+    // `d_ge_min` search below runs on the same weights, from the same source, and keeps exactly the settled
+    // distances up to `max_from_g[g]`. `dijkstra_targets_then_limit` continues the `d_gx_max` search to that
+    // limit instead of starting again. Settled Dijkstra distances do not depend on where a search stops, so
+    // both tables, and the core, are bit for bit the same (WP4.1).
+    let merged = w_min == w_max;
+
     for g in 0..ghosts {
         if !reach_out[edges + g] || active_exit_count == 0 {
+            continue;
+        }
+        if merged {
+            let row = g * n_exits;
+            let mx = dijkstra_targets_then_limit(
+                arc_off,
+                arc_out,
+                &w_max,
+                edges + g,
+                &active_exits_flag,
+                active_exit_count,
+                &exits,
+                &mut dist,
+                &mut heap,
+            );
+            for (xi, &x) in exits.iter().enumerate() {
+                let d = dist[x];
+                if d.is_finite() {
+                    let d_slack = d * (1.0 + 1e-9) + 1e-9;
+                    d_gx_max[row + xi] = d_slack;
+                    if d_slack > max_to_x[xi] {
+                        max_to_x[xi] = d_slack;
+                    }
+                }
+            }
+            max_from_g[g] = mx;
+            if mx > 0.0 {
+                let crow = g * n_cand;
+                for (ci, &e) in cand.iter().enumerate() {
+                    let d = dist[e];
+                    let d = if d <= mx { d } else { f64::INFINITY };
+                    d_ge_min[crow + ci] = d;
+                    if d < min_in[ci] {
+                        min_in[ci] = d;
+                    }
+                }
+            }
             continue;
         }
         dijkstra_targets(
@@ -987,24 +1116,9 @@ fn build_transit_core_inner(
         max_from_g[g] = mx;
     }
 
-    // Candidate edges
-    let mut cand = Vec::new();
-    let mut cand_pos = vec![NONE; n];
-    for e in 0..edges {
-        if reach_in[e] && reach_out[e] {
-            cand_pos[e] = cand.len() as u32;
-            cand.push(e);
-        }
-    }
-    let n_cand = cand.len();
-
-    // Compute d_ge_min[g][c] for c in 0..n_cand
-    // Store transposed [c * ghosts + g] or [g * n_cand + c]?
-    // Let's store [g * n_cand + c] AND track min_in[c]
-    let mut d_ge_min = vec![f64::INFINITY; ghosts * n_cand];
-    let mut min_in = vec![f64::INFINITY; n_cand];
+    // d_ge_min[g * n_cand + c] (min weights, up to max_from_g[g]) and min_in[c]; already done when merged
     for g in 0..ghosts {
-        if max_from_g[g] <= 0.0 {
+        if merged || max_from_g[g] <= 0.0 {
             continue;
         }
         dijkstra_single(n, arc_off, arc_out, &w_min, edges + g, max_from_g[g], &mut dist, &mut heap);
@@ -3813,6 +3927,77 @@ mod tests {
 
     /// Random bound graph: A* with landmark potentials settles every group with exactly the Dijkstra distance,
     /// and `floor - pot(g)` never exceeds the distance of an unsettled group.
+    #[test]
+    fn merged_static_search_matches_the_two_searches_bit_for_bit() {
+        // Random sparse graphs, with ties (weights on a coarse grid) and unreachable parts: the merged search
+        // gives the exit distances of `dijkstra_targets` and, up to the limit, the distances of
+        // `dijkstra_single`, exactly; nodes beyond the limit read as above it.
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rnd = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for case in 0..300 {
+            let n = 2 + rnd(60) as usize;
+            let mut adj = vec![Vec::new(); n];
+            for u in 0..n {
+                for _ in 0..rnd(4) {
+                    let w = if case % 2 == 0 { (1 + rnd(5)) as f64 * 0.25 } else { 1e-6 + rnd(1000) as f64 * 0.137 };
+                    adj[u].push((rnd(n as u64) as u32, w));
+                }
+            }
+            let mut off = vec![0i64];
+            let (mut out, mut w) = (Vec::new(), Vec::new());
+            for list in &adj {
+                for &(v, x) in list {
+                    out.push(v);
+                    w.push(x);
+                }
+                off.push(out.len() as i64);
+            }
+            let source = rnd(n as u64) as usize;
+            let mut exits: Vec<usize> = (0..n).filter(|&v| v != source && rnd(4) == 0).collect();
+            exits.dedup();
+            let mut flag = vec![false; n];
+            let mut d1 = vec![0.0; n];
+            let mut heap = BinaryHeap::new();
+            // active targets, as `reach_in` makes them: every exit the source reaches, plus (at random) exits it
+            // does not reach (reached from another ghost); an inactive exit is never reached
+            let mut full = vec![0.0; n];
+            dijkstra_single(n, &off, &out, &w, source, f64::INFINITY, &mut full, &mut heap);
+            for &x in &exits {
+                flag[x] = full[x].is_finite() || rnd(3) != 0;
+            }
+            let active = flag.iter().filter(|&&f| f).count();
+            if active == 0 {
+                continue;
+            }
+            dijkstra_targets(n, &off, &out, &w, source, &flag, active, &mut d1, &mut heap);
+            let mut mx = 0.0f64;
+            for &x in &exits {
+                if d1[x].is_finite() {
+                    mx = mx.max(d1[x] * (1.0 + 1e-9) + 1e-9);
+                }
+            }
+            let mut d3 = vec![0.0; n];
+            let lim = dijkstra_targets_then_limit(&off, &out, &w, source, &flag, active, &exits, &mut d3, &mut heap);
+            assert_eq!(lim.to_bits(), mx.to_bits(), "case {case}");
+            for &x in &exits {
+                assert_eq!(d1[x].to_bits(), d3[x].to_bits(), "case {case} exit {x}");
+            }
+            if mx > 0.0 {
+                let mut d2 = vec![0.0; n];
+                dijkstra_single(n, &off, &out, &w, source, mx, &mut d2, &mut heap);
+                for v in 0..n {
+                    let merged = if d3[v] <= mx { d3[v] } else { f64::INFINITY };
+                    assert_eq!(d2[v].to_bits(), merged.to_bits(), "case {case} node {v}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn compact_bound_weights_round_down_and_keep_landmarks_consistent() {
         // f32_floor is the largest f32 not above w
