@@ -489,6 +489,9 @@ monolithic graph, which `build-streaming` never has (25 M edges). So snap ties a
   - Base: default branch `da43410` with the v1 sidecar.
   - New: this PR with v2.
 - Runs alternate base, new, base, new, ...
+- Both sidecars use v1 snap blocks (the Python `SnapPages` reader). #124's native snapping (snap.bin v2)
+  landed later and is in neither column. The rebased branch, with the same DLL source plus #119-#124, was
+  re-checked on the first 600 trips against new-3: 599 / 599 routable trips identical.
 - 2,400 trips, 200 MB page budget, one process each.
 - The host was shared (another agent's tile gates, a game, Defender). The load column is system-wide CPU,
   including this run's own share. It fell during the series, so **compare within a pair**. Pair 3 had the
@@ -572,11 +575,11 @@ Method as in section 3: native on `ms2-pkg` + v2 with `--keep-keys`, then `oracl
 
 | | Atlanta | Charlotte |
 |---|---|---|
-| trips / routed by native | 300 / 298 | CLT_ROUTED |
-| failures | 1 `no_route` (id 58), 1 no road within 2 km (id 264): **the oracle fails the same two** | CLT_FAIL |
-| matched snaps: identical routes | **298 / 298** (ETA deviation max 0) | CLT_MATCHED |
-| routes leaving the clip | 0 | CLT_LEAVE |
-| independent snaps: endpoints same / fraction-only / other edges | 582 / 0 / 16 of 598 (all 16 flagged ties) | CLT_SNAPS |
+| trips / routed by native | 300 / 298 | 300 / 300 |
+| failures | 1 `no_route` (id 58), 1 no road within 2 km (id 264): **the oracle fails the same two** | 0 (the oracle routes all 300 too) |
+| matched snaps: identical routes | **298 / 298** (ETA deviation max 0) | **300 / 300** (299 with ETA deviation 0, one at 2.4e-16) |
+| routes leaving the clip | 0 | 0 |
+| independent snaps: endpoints same / fraction-only / other edges | 582 / 0 / 16 of 598 (all 16 flagged ties) | 590 / 0 / 10 of 600 (all 10 flagged ties) |
 
 Per-area projection (R5, #116) removed the fraction-only differences of section 3 (517 and 510 there). What
 remains are snap ties, which a snap-order sidecar would settle; see above for why there is none.
