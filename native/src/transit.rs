@@ -1856,16 +1856,16 @@ impl LabelV2 {
     }
 }
 
-/// Labels in fixed slabs of `LABEL_SLAB` (2 MiB each). Growth adds one slab and never moves the others, so a
-/// large query holds its labels plus less than one slab: no power-of-two over-allocation and no reallocation
-/// that briefly holds the old and the new copy together (a `Vec` crossing 2^22 labels held 134 + 268 MB at once).
-/// `truncate_to` frees every slab beyond the kept ones.
+/// Labels in fixed slabs of `LABEL_SLAB` (512 KiB each). Growth adds one slab and never moves the others, so a
+/// query holds its labels plus less than one slab: no power-of-two over-allocation and no reallocation that
+/// briefly holds the old and the new copy together (a `Vec` crossing 2^22 labels held 134 + 268 MB at once).
+/// `truncate_to` frees every slab beyond the kept ones. A small query costs one slab, not a full 2 MiB.
 struct Labels {
     slabs: Vec<Vec<LabelV2>>,
     len: usize,
 }
 
-const LABEL_SLAB_SHIFT: u32 = 16;
+const LABEL_SLAB_SHIFT: u32 = 14;
 const LABEL_SLAB: usize = 1 << LABEL_SLAB_SHIFT;
 const LABEL_SLAB_MASK: usize = LABEL_SLAB - 1;
 
@@ -4181,12 +4181,13 @@ mod tests {
     #[test]
     fn labels_grow_by_slab_and_trim_to_the_kept_slabs() {
         let mut labels = Labels::new();
-        let n = 3 * LABEL_SLAB + 5;
+        let n = KEEP_LABELS + 3 * LABEL_SLAB + 5;
         for i in 0..n {
             labels.push(label(i as f64));
         }
+        let slabs = KEEP_LABELS / LABEL_SLAB + 4;
         assert_eq!(labels.len(), n);
-        assert_eq!(labels.slabs.len(), 4);
+        assert_eq!(labels.slabs.len(), slabs);
         assert!(labels.slabs.iter().all(|s| s.capacity() == LABEL_SLAB)); // never reallocated
         for i in [0, LABEL_SLAB - 1, LABEL_SLAB, 2 * LABEL_SLAB + 7, n - 1] {
             assert_eq!(labels[i].cost, i as f64);
@@ -4194,7 +4195,7 @@ mod tests {
         labels[LABEL_SLAB + 3] = label(-1.0);
         assert_eq!(labels[LABEL_SLAB + 3].cost, -1.0);
         let slab_table = labels.slabs.capacity() * std::mem::size_of::<Vec<LabelV2>>();
-        assert_eq!(labels.capacity_bytes(), slab_table + 4 * LABEL_SLAB * 32);
+        assert_eq!(labels.capacity_bytes(), slab_table + slabs * LABEL_SLAB * 32);
         labels.truncate_to(KEEP_LABELS);
         assert_eq!(labels.len(), 0);
         assert_eq!(labels.slabs.len(), KEEP_LABELS / LABEL_SLAB);

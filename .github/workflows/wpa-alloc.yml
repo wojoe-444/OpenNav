@@ -70,21 +70,24 @@ jobs:
           python -m opennav tiles measure $G6 --memory-max 1000000000 --make-trips 2000 \
             --trips $W/trips-2000.csv --limit 1 --meter none --report $W/make-trips.json > /dev/null || true
           run() {  # name code-dir library env... -- extra args
-            name=$1 dir=$2 lib=$3; shift 3
-            envs=(); while [ "$1" != "--" ]; do envs+=("$1"); shift; done; shift
+            local name=$1 dir=$2 lib=$3; shift 3
+            local run_env=(); while [ "$1" != "--" ]; do run_env+=("$1"); shift; done; shift
             sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
-            (cd $dir && env OPENNAV_TILE_LIBRARY=$lib "${envs[@]}" python -m opennav tiles measure $G6 "$@" \
+            (cd $dir && env OPENNAV_TILE_LIBRARY=$lib "${run_env[@]}" python -m opennav tiles measure $G6 "$@" \
               --output $W/$name.csv --report $W/$name-linux.json --note "$name") > $W/$name.out 2>&1 \
               || echo "$name: checks failed"
           }
           for i in 1 2; do
             # allocator A/B, this branch: G6 (100 trips, 350 MB cap) and 2,000 trips (1 GB cap)
-            for cfg in mmap trim-arena2 trim glibc; do
+            for cfg in mmap glibc trim25 trim10 trim25-arena2 trim100-arena2 trim500-arena2; do
               case $cfg in
                 mmap) envs="MALLOC_MMAP_THRESHOLD_=131072";;
-                trim-arena2) envs="MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500";;
-                trim) envs="OPENNAV_MALLOC_TRIM=500";;
                 glibc) envs="OPENNAV_NOTHING=1";;
+                trim25) envs="OPENNAV_MALLOC_TRIM=25";;
+                trim10) envs="OPENNAV_MALLOC_TRIM=10";;
+                trim25-arena2) envs="MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=25";;
+                trim100-arena2) envs="MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=100";;
+                trim500-arena2) envs="MALLOC_ARENA_MAX=2 OPENNAV_MALLOC_TRIM=500";;
               esac
               run g6-$cfg-$i $PWD $NEWLIB $envs -- --trips $W/atl64/trips.csv --memory-max 350000000
               run t2000-$cfg-$i $PWD $NEWLIB $envs -- --trips $W/trips-2000.csv --chunk 50 --memory-max 1000000000
