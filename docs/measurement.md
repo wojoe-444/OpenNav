@@ -289,25 +289,72 @@ reads are a no-op change; its schedule changed). Atlanta is 1.0 M edges and 100 
   MB on the same 100 trips. Origin-tile ordering of chunks (design 9.2) is not implemented; the coordinator uses
   input order.
 
+### G6 / G8 on Linux CI at #123 (run 50195890435, commit `79174a0`)
+
+GitHub-hosted `ubuntu-latest`: AMD EPYC 9V74, kernel 7.0.0-1024-azure, 16.8 GB RAM, virtual NVMe (`MSFT NVMe
+Accelerator`), `read_ahead_kb` 128. Disk (`diskread`, O_DIRECT, 256 KiB, QD1, 2,000 reads): **521.0 MB/s**, p50
+0.36 ms, p99 2.86 ms. G8 budget 0.5 x 521.0 = 260.5 MB/s at 27.78 trips/s. Output SHA-256 equal across all six
+G6 variants.
+
+| | G6 x3 (350 MB) | G6, 1 GB | malloc A/B (350 MB) | stress (1 GB) | before (cache kept, input order, 1 GB) |
+|---|---:|---:|---:|---:|---:|
+| `memory.peak` | **311.5 / 309.6 / 311.6 MB** | 311.4 MB | 303.8 MB | 293.2 MB | 493.3 MB |
+| reclaim / oom | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| ledger vs anon after warm-up | -2.8 / -2.5 / -3.0 % | -2.8 % | +0.1 % | +4.2 % | -2.8 % |
+| routed / trips | 99 / 100 | 99 / 100 | 99 / 100 | 20 / 40 | 99 / 100 |
+| CPU per trip, all trips: mean | 16.6 / 16.9 / 16.8 ms | 16.6 ms | 18.9 ms | 22.3 ms | 16.1 ms |
+| physical bytes per trip (routing) | 4.14 / 4.14 / 4.11 MB | 4.13 MB | 4.13 MB | 9.08 MB | 1.81 MB |
+| G8 required ÷ budget | **0.44** (115 MB/s) | 0.44 | 0.44 | 0.97 (252 MB/s) | 0.19 |
+| burst MB/s (context) | 263 / 317 / 234 | 320 | 279 | 437 | 178 |
+| gate evidence | pass | pass | pass | pass (not a gate run) | FAIL `peak_within_target` |
+
+* G6 peaks are higher than at `6e9c678` (281-282 MB) because of the runtime path check (#116, about 29 MB anon;
+  wsl-host.md).
+* glibc `MALLOC_MMAP_THRESHOLD_=131072` saves about 7 MB of anon at G6 (223 vs 229-230 MB) and costs about 13 %
+  CPU (18.9 vs 16.6-16.9 ms/trip). In G0 it gives 790.6 vs 845.4 MB anon after warm-up, and a peak of 1,195.0 vs
+  1,233.7 MB.
+* Stress: all 20 coast trips (48-66 km, the widest pairs of the 64-tile Atlanta cut) route; all 20 island trips
+  fail as `SnapError: no route found`. At 9.1 MB per trip they need 0.97 of the G8 budget. These are 40
+  adversarial trips, not the G8 mix, but long trips read a lot of package bytes.
+* G0 (monolith, 2 GB cap): peak 1,233.7 MB, 845.4 MB anon after warm-up, CPU 201.6 ms/trip over all 100 trips.
+  Load reads 235 MB (`graph.pkl`); routing reads 0.8 MB. The ledger is -35.1 %, reported but not checked.
+
 ## Open: physical vs logical reads (for the kernel / I/O work)
 
-Atlanta G6 on CI run 50192039319 (`36fcba4`, `read_ahead_kb` not recorded) read **about 487 MB physical** per
-100-trip run (cgroup `io.stat`, whole run). That is **about 2.0x** the 241.7 MB of `page_bytes_read`, the prepared
-pages + transit chunks. Not all of the gap is amplification:
+**Before the routing-phase split.** On CI run 50192039319 (`36fcba4`), Atlanta G6 read about 487 MB physical
+(whole run) per 100 trips. That was about 2.0x the 241.7 MB of `page_bytes_read` (prepared pages + transit chunks).
+It looked like readahead or alignment amplification under `fadvise(DONTNEED)`.
 
-* `page_bytes_read` is not every package read. All `BoundedReader` reads in the same run were 408.9 MB
-  (`file_io.bytes`, 2 workers): snap blocks, the tiles that the runtime path check reads, `bounds.bin`, the
-  skeleton, plus load. Physical ÷ that is 1.19.
-* The whole-run physical figure includes load-time reads: shared libraries and Python modules (about 75 MB of
-  file cache in G6, wsl-host.md), `bounds.bin` and the snap index.
+**Measured with the split (#123, run 50195890435, `79174a0`, `read_ahead_kb` 128 on the data and library disk):
+it is not amplification.** Figures per run of the 4 G6 runs that use the default page-cache and scheduling
+policies (3 at 350 MB, 1 at 1 GB):
 
-With the routing-phase reading (#123), the comparison is routing phase vs routing phase. The figures are in the
-#123 Atlanta run below. **Open item:** whatever remains above 1.0 x the logical bytes is real amplification:
-readahead, 4 KiB alignment of `pread` ranges, or a `fadvise(DONTNEED)` dropping a page that the next read needs
-again. It matters because G8 counts physical bytes. The host's readahead is part of it. WSL2's default
-`read_ahead_kb=8192` charged about 100 MB more library cache than 128 KB did (wsl-host.md). Reports therefore
-carry `host.disk.read_ahead_kb` (data disk) and `python_prefix_read_ahead_kb` (the disk with the libraries).
-Not fixed here.
+| | bytes |
+|---|---:|
+| physical, whole run (io.stat) | 487.2-490.0 MB |
+| physical, load (libraries, Python modules, `bounds.bin`, snap index; before the first route) | 75.5-76.2 MB |
+| physical, routing phase | 410.9-414.1 MB |
+| logical, routing phase: every package-file `pread` (`file_io_routing`, 2 workers) | 405.3-407.2 MB |
+| of which prepared pages + transit chunks (`page_bytes_read`) | 242.2-244.0 MB |
+
+Physical ÷ logical in the routing phase is **1.014-1.017**: what the kernel reads is what `BoundedReader` asks for,
+plus 4 KiB rounding. The apparent 2x had two causes:
+
+* load-time reads in the whole-run figure (about 76 MB);
+* package reads outside `page_bytes_read`: about 163 MB, or 40 % of the routing phase's reads. These are snap
+  blocks, the tiles that the runtime path check (#116) reads through its own tile cache, and other `BoundedReader`
+  reads.
+
+The stress trips show the same 1.006. The 40 coast and island trips read 361 MB of package files, of which only
+105 MB are pages + transit.
+
+**Open item for the kernel / I/O work:** the reads outside pages + transit. They are the largest lever on G8
+bytes per trip after the pages themselves, and the report does not yet attribute them per file. The A/B run with
+`OPENNAV_FILE_CACHE=keep` reads 0.41x its logical bytes physically: repeated reads hit the page cache. That page
+cache is what pushes the peak to 493 MB, so the reads cost either memory (G6) or disk (G8). Readahead was 128 KB
+here. WSL2's default `read_ahead_kb=8192` charged about 100 MB more library cache than 128 KB did
+(wsl-host.md). Reports carry `host.disk.read_ahead_kb` (data disk) and `python_prefix_read_ahead_kb` (the disk with
+the libraries).
 
 ## What this does not do yet
 
