@@ -22,6 +22,8 @@ Results and commands are in docs/multistate-results.md. Every phase is offline a
     diskread  FILE                                      uncached random-read rate (Windows: FILE_FLAG_NO_BUFFERING,
                                                        Linux: O_DIRECT, macOS: F_NOCACHE)
     workers   PKG PAGES TRIPS.csv OUT.json --workers 2   G6 proxy: two worker processes, tree working set
+    threads   PKG PAGES TRIPS.csv OUT.json --threads 1 2 thread routers in one process (shared bound graph, GIL
+                                                       released): wall, CPU, memory; outcomes vs the first run
 
 Nothing here is a cgroup measurement: memory figures are Windows working sets (docs/national-tiles.md 8.2).
 """
@@ -774,6 +776,61 @@ def workers(args):
                 status=[s["status"] for s in worker_summaries])
 
 
+# ---------------------------------------------------------------------------------------------- threads
+def threads(args):
+    """N thread routers in one process (`NativeTileRouter.thread_router`, GIL released in native calls): each
+    thread routes an interleaved share of the trips. Reports wall time, process CPU and memory, and checks every
+    outcome against a one-thread run of the same trips, bit for bit."""
+    import threading
+    import psutil
+    from opennav.tiles import SearchLimitError, SnapError, TileStore
+    from opennav.tiles.native import NativeTileRouter
+
+    proc = psutil.Process()
+    items = read_trips(args.trips, args.limit)
+    store = TileStore(args.pkg)
+
+    def one(router, trip):
+        try:
+            r = router.route(trip["o"], trip["d"], trip["when"])
+            return signature((e.key for e in r.edges), r.cost, r.distance_m, r.duration_s)
+        except (SnapError, SearchLimitError) as e:
+            return {"status": type(e).__name__}
+
+    out = {}
+    reference = None
+    for run, n in enumerate(args.threads, 1):
+        base = NativeTileRouter(store, cache_bytes=args.cache_bytes, pages=args.pages)
+        routers = [base] + [base.thread_router() for _ in range(n - 1)]
+        rss_loaded = proc.memory_info().rss
+        got = [None] * len(items)
+        errors = []
+
+        def body(k):
+            try:
+                for i in range(k, len(items), n):
+                    got[i] = one(routers[k], items[i])
+            except BaseException as e:  # noqa: BLE001
+                errors.append(repr(e))
+
+        c0, w0 = time.process_time(), time.perf_counter()
+        ts = [threading.Thread(target=body, args=(k,)) for k in range(n)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        wall, cpu = time.perf_counter() - w0, time.process_time() - c0
+        if reference is None:
+            reference = got
+        out[f"run{run}_threads_{n}"] = dict(wall_s=round(wall, 2), cpu_s=round(cpu, 2), trips=len(items),
+                                   trips_per_s=round(len(items) / wall, 2), rss_loaded_mb=round(rss_loaded / 1e6, 1),
+                                   peak_wset_mb=round(getattr(proc.memory_info(), "peak_wset", 0) / 1e6, 1),
+                                   errors=errors, identical_to_first=got == reference)
+        del base, routers
+    Path(args.out).write_text(json.dumps(out, indent=1))
+    return out
+
+
 def main(argv=None):
     for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ.setdefault(name, "1")
@@ -837,13 +894,17 @@ def main(argv=None):
     p = sub.add_parser("diskread"); p.add_argument("file")
     p.add_argument("--block", type=int, default=262_144); p.add_argument("--n", type=int, default=2000)
     p.add_argument("--seed", type=int, default=1)
+    p = sub.add_parser("threads", help="N thread routers in one process vs one thread (identical outcomes)")
+    p.add_argument("pkg"); p.add_argument("pages"); p.add_argument("trips"); p.add_argument("out")
+    p.add_argument("--threads", type=int, nargs="+", default=[1, 2]); p.add_argument("--limit", type=int)
+    p.add_argument("--cache-bytes", type=int, default=150_000_000)
     p = sub.add_parser("workers")
     p.add_argument("pkg"); p.add_argument("pages"); p.add_argument("trips"); p.add_argument("out")
     p.add_argument("--workers", type=int, default=2); p.add_argument("--cache-bytes", type=int, default=150_000_000)
     p.add_argument("--limit", type=int)
     a = ap.parse_args(argv)
     fn = {"clip": clip, "prepare": prepare, "bounds": prepare, "compact": compact_sidecar, "components": components_sidecar, "trips": trips, "stress": stress, "native": native, "oracle": oracle,
-          "compare": compare, "columns": columns, "diskread": diskread, "workers": workers}[a.phase]
+          "compare": compare, "columns": columns, "diskread": diskread, "workers": workers, "threads": threads}[a.phase]
     res = fn(a)
     print(json.dumps(res, indent=1, default=str))
 

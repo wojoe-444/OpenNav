@@ -1011,8 +1011,23 @@ class _TransitCoreEntry:
         )
 
 
+def _digests(index):
+    """What two `QueryPages` must agree on to share loaded state: the sidecar files' (size, digest)."""
+    return tuple((key, tuple(index[key])) for key in ('bounds', 'landmarks', 'components') if key in index) + (
+        ('manifest_hash', index.get('manifest_hash')),)
+
+
+# Read-only state a thread router takes from the router it was made from (`NativeTileRouter.thread_router`).
+_SHARED_FIELDS = ('bound_bytes', 'bound_memory_bytes', 'bounds_f32', 'bounds_skipped', 'landmarks_skipped',
+                  'landmarks', 'landmark_bytes', 'n_groups', 'bounds_handle', 'components',
+                  'owners', 'lookup', 'sizes', 'reverse', '_bounds_data')
+
+
 class QueryPages:
-    def __init__(self, store, directory, params, budget, library=None, profile=None):
+    def __init__(self, store, directory, params, budget, library=None, profile=None, share=None):
+        """`share`: a `QueryPages` of the same sidecar (another thread's router): its bound graph, landmarks and
+        weak components are used as they are (immutable after load), not loaded again; everything else
+        (caches, streams, the core table) is this object's own."""
         self.directory = Path(directory)
         try:
             index = json.loads((self.directory / 'index.json').read_text())
@@ -1082,6 +1097,17 @@ class QueryPages:
         self.n_groups = 0
         self.bounds_handle = None
         self._bounds_fin = None
+        self._share = share  # keeps the owner (and so the Rust bound graph) alive while this object lives
+        if share is not None:
+            if (share.directory.resolve() != self.directory.resolve() or share._index_digests != _digests(index)
+                    or share.tiles is not store.tiles):
+                raise TileMismatchError('a shared QueryPages must be of the same package and sidecar')
+            for name in _SHARED_FIELDS:
+                if hasattr(share, name):
+                    setattr(self, name, getattr(share, name))
+            self._index_digests = share._index_digests
+            return
+        self._index_digests = _digests(index)
         if 'bounds' in index:
             size, digest = index['bounds']
             if size > budget:

@@ -55,7 +55,11 @@ def tile_library_path():
 
 
 def _library(path):
-    library = ct.PyDLL(str(path))
+    # CDLL: every call releases the GIL (WP1.4 / WP2.2), so routers in other threads run Python meanwhile. Safe
+    # because the library never calls back into Python, and every buffer a call reads is owned by the calling
+    # router (its caches, its workspace), which one thread uses at a time (`NativeTileRouter._lock`), or is
+    # immutable after load (the bound graph and its landmarks, shared by `thread_router`).
+    library = ct.CDLL(str(path))
     library.opennav_tiles_begin_v1.argtypes = [
         ct.c_uint32, ct.c_uint32, ct.POINTER(_Endpoint), ct.c_size_t, ct.POINTER(_Endpoint), ct.c_size_t,
         ct.POINTER(ct.c_void_p), ct.POINTER(_Report)]
@@ -415,22 +419,34 @@ def _check(status, limit):
 class NativeTileRouter(TileRouter):
     """Same route/search interface as TileRouter. One worker per instance; fixed Params."""
 
-    def __init__(self, store, params=None, *, library=None, cache_bytes=150_000_000, pages=None, **kwargs):
+    def __init__(self, store, params=None, *, library=None, cache_bytes=150_000_000, pages=None, share=None,
+                 **kwargs):
+        """`share`: another `NativeTileRouter` on the same package and sidecar (see `thread_router`); this one then
+        uses its bound graph, landmarks and weak components (read-only, never copied) instead of loading its
+        own, and `cache_bytes` covers only this router's own caches."""
         raw_bytes = min(int(cache_bytes) // 4, max(tile['bytes'] for tile in store.tiles) * 3)
         super().__init__(store, params, cache_bytes=raw_bytes, **kwargs)
+        self._lock = threading.RLock()  # one thread at a time per router; other routers run in parallel
+        self._init_args = dict(library=library, pages=pages, cache_bytes=int(cache_bytes), kwargs=dict(kwargs))
         self.page_budget = int(cache_bytes) - raw_bytes
         if not (0 <= self.max_states <= NONE32 and store.n_tiles < NONE32 and self.cache.max_bytes >= 0):
             raise ValueError('invalid state limit, tile count or cache size')
         self.library = _library(library or tile_library_path())
+        if share is not None and (share.store is not store or share.prepared is None or pages is None
+                                  or Path(pages).resolve() != share.prepared.directory.resolve()
+                                  or share.params != self.params):
+            raise ValueError('share needs a router on the same store, sidecar and parameters')
+        self.shared_with = share
         self.prepared = (QueryPages(store, pages, self.params, self.page_budget, library=self.library,
-                                    profile=self.profile) if pages is not None else None)
+                                    profile=self.profile, share=share.prepared if share is not None else None)
+                         if pages is not None else None)
         if self.prepared and self.snap_mode == 'oracle':  # WP3: snap blocks (v2: native, GIL released)
             from .snap_pages import open_snap_pages
             self.snap_pages = open_snap_pages(self, pages, raw_bytes)
             if self.snap_pages is not None:  # the raw tile cache is unused; the snap LRU is capped (8 MB)
                 self.cache.max_bytes = 0
                 self.page_budget += raw_bytes - self.snap_pages.budget
-        if self.prepared and self.prepared.bound_bytes:
+        if self.prepared and self.prepared.bound_bytes and share is None:  # a shared graph is charged once
             self.page_budget -= self.prepared.bound_bytes + self.prepared.landmark_bytes
             self.library.opennav_tiles_bounds_v1.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t,
                                                             ct.c_void_p, ct.c_size_t]
@@ -457,7 +473,7 @@ class NativeTileRouter(TileRouter):
         led.gauge('snap_index', (key, 'pages'), lambda: self.snap_pages.resident if self.snap_pages else 0)
         if prepared is not None:
             led.set('pages', key, prepared.total_resident)
-            if prepared.bound_bytes:
+            if prepared.bound_bytes and self.shared_with is None:  # shared: counted on the owner's line
                 # One copy of the bound graph (WP1.1): the Rust `BoundsGraph` with its landmark table, as the
                 # library reports it (or the Python arrays without the v2 kernel); plus the weak component table.
                 comp = prepared.components.nbytes if prepared.components is not None else 0
@@ -558,7 +574,33 @@ class NativeTileRouter(TileRouter):
             del columns, times, real_turns
         return endpoints
 
+    # ------------------------------------------------------------------ threads (WP2.2)
+    def thread_router(self, cache_bytes=None, **overrides):
+        """A router for another thread: same package, sidecar, parameters and options, sharing this router's
+        bound graph, landmarks and weak components (immutable after load; nothing is copied), with its own
+        page, transit, snap and tile caches and its own search workspace. `cache_bytes` (default: this
+        router's) budgets only those caches. Native calls release the GIL, so N thread routers route in
+        parallel in one process. A router itself is used by one thread at a time (calls from a second thread
+        wait), so give each thread its own."""
+        args = self._init_args
+        kwargs = dict(args['kwargs'], **overrides)
+        return NativeTileRouter(self.store, self.params, library=args['library'], pages=args['pages'],
+                                cache_bytes=args['cache_bytes'] if cache_bytes is None else int(cache_bytes),
+                                share=self.shared_with or self, **kwargs)
+
+    def route(self, origin, destination, departure, traffic: bool = True) -> TileRoute:
+        with self._lock:
+            return super().route(origin, destination, departure, traffic)
+
+    def snap(self, lat: float, lon: float, allow_highway: bool = False) -> TileSnap:
+        with self._lock:
+            return super().snap(lat, lon, allow_highway)
+
     def search(self, src: TileSnap, dst: TileSnap, departure: datetime | None, traffic: bool = True) -> TileRoute:
+        with self._lock:
+            return self._search_locked(src, dst, departure, traffic)
+
+    def _search_locked(self, src, dst, departure, traffic):
         self.last_sweeps = self.last_expansions = 0
         components = self.prepared.components if self.prepared is not None else None
         if components is not None and components.disjoint([(r.tile, r.local) for r, _ in src.edges],

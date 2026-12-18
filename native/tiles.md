@@ -313,6 +313,51 @@ are kept only for the legacy solver of a library without it.
 * `QueryPages.bound_memory_bytes` is the graph's real size (`opennav_tiles_bounds_graph_bytes_v1`), and the
   ledger's `overlay` line uses it. The page budget is still charged the file sizes, an upper bound.
 
+### Threads: GIL released, thread routers (WP1.4, the API for WP2.2)
+
+The tiled library is loaded with `ctypes.CDLL`, so every native call releases the GIL. Before, it was loaded with
+`PyDLL`, so a thread inside the kernel blocked every other thread. The snap entry points already used `CDLL`
+(`snap_pages.py`). The rules that make this safe:
+
+- **The library never calls back into Python.** It holds no global or `static` state. `snap.rs` keeps its state
+  behind a `Mutex` per handle.
+- **A `NativeTileRouter` is used by one thread at a time.**
+  - `route`, `snap` and `search` take the router's `RLock`. A second thread waits; it never corrupts.
+  - Every buffer a native call reads is owned by that router: decoded pages, transit cores and the `core_table`
+    pointers, unpack and run buffers, and the `QueryV2` workspace. So no other thread can evict a page while the
+    kernel reads it.
+- **What threads share is immutable after load.**
+  - Shared: the Rust `BoundsGraph` with its landmark table (`QueryV2` holds a `*const`; only
+    `set_landmarks` writes, and only at load), the weak component table, and the `TileStore`, whose reads are
+    whole-file and stateless.
+  - **API:** `NativeTileRouter.thread_router(cache_bytes=None, **overrides)` returns a router for another thread.
+    It has the same package, sidecar, parameters and options, and it shares the owner's bound graph,
+    landmarks and components. It gets its own page, transit, snap and tile caches and its own workspace.
+    - `cache_bytes` budgets only those caches; the shared graph is charged once, to the owner (ledger line
+      `overlay`).
+    - A thread router keeps the owner's `QueryPages` alive, so the owner can be dropped first.
+    - `NativeTileRouter(..., share=other)` is the same constructor. It refuses another store, sidecar or
+      parameter set.
+- **Not shared yet:** the page caches. Each thread router has its own LRU, so N threads hold N page budgets.
+  A cache shared across threads would need a native, thread-safe LRU with pinned entries. WP1.4's native LRU /
+  chunk I/O is still open.
+- **Counters:** `fileio.STATS` / `BY_FILE` and the `_QueryCache` counters are plain Python integers. With threads
+  they may lose increments. This affects measurement totals only, never routes.
+
+**Measured** (`python -m benchmarks.multistate threads ms2-pkg <v2 sidecar> g7a-trips.csv OUT --threads 1 2
+--limit 600`, 150 MB per router, shared Windows host, two runs each). Every run's outcomes were identical to
+the one-thread run, bit for bit:
+
+| Library | 1 thread wall / CPU | 2 threads wall / CPU | Speed-up |
+|---|---|---|---|
+| `CDLL` (this change) | 22.0 / 21.4 s; 21.1 / 21.0 s | 14.1 / 22.3 s; 14.4 / 22.2 s | **1.50x** |
+| `PyDLL` (before) | 22.0 / 21.5 s; 21.3 / 21.0 s | 21.6 / 23.7 s; 21.9 / 23.8 s | 1.00x |
+
+About a third of a trip's CPU still runs under the GIL in Python: snapping with v1 snap blocks, page and
+endpoint bookkeeping, and unpacking glue. That is why two threads give 1.5x, not 2x. WP2.2 can use about
+`1 / (0.35 + 0.65 / N)` as a ceiling until more of that moves native. That is an estimate from these two
+points, not measured beyond 2 threads.
+
 ### Compact sidecar (format v2)
 
 `opennav.tiles.compact.convert_sidecar(store, v1_pages, v2_pages)` (CLI: `python -m benchmarks.multistate
