@@ -162,3 +162,40 @@ def test_compact_fails_closed(grid, monkeypatch):
     with pytest.raises(TileIntegrityError):
         NativeTileRouter(store, params, pages=pages)
     path.write_bytes(original)
+
+
+def test_snap_v2_sidecar_of_a_compact_sidecar_keeps_every_file(grid, monkeypatch):
+    """`benchmarks.snap_v2 sidecar` on a compact (v2) sidecar: every file but snap.bin is carried over (details.bin
+    too, which an earlier version dropped), the parallel writer keeps tile order, and the routes are unchanged."""
+    from benchmarks import snap_v2
+
+    store, params = grid['store'], grid['params']
+    pages = _convert(grid, 'v2-snap', monkeypatch)
+    out = {}
+    for workers in (1, 2):
+        dst = grid['tmp'] / f'v2-snap-v2-w{workers}'
+        snap_v2.main(['sidecar', str(store.root), str(pages), str(dst), '--workers', str(workers)])
+        carried = {p.name for p in pages.glob('*.bin')} - {'snap.bin'}
+        assert 'details.bin' in carried
+        for name in carried:
+            assert (dst / name).read_bytes() == (pages / name).read_bytes(), name
+        out[workers] = dst
+    assert (out[1] / 'snap.bin').read_bytes() == (out[2] / 'snap.bin').read_bytes()
+    assert (out[1] / 'index.json').read_text() == (out[2] / 'index.json').read_text()
+    base = NativeTileRouter(store, params, pages=pages, cache_bytes=4_000_000)
+    native = NativeTileRouter(store, params, pages=out[2], cache_bytes=4_000_000)
+    assert native.prepared.compact
+    compared = 0
+    for origin, destination, when, traffic in _queries(random.Random(11), 30):
+        source, target = base.snap(*origin), base.snap(*destination)
+        assert native.snap(*origin) == source and native.snap(*destination) == target
+        if source.tie or target.tie:
+            continue
+        try:
+            want = base.search(source, target, when, traffic=traffic)
+        except SnapError:
+            continue
+        got = native.search(source, target, when, traffic=traffic)
+        assert got.edges == want.edges and (got.cost, got.duration_s) == (want.cost, want.duration_s)
+        compared += 1
+    assert compared >= 10
