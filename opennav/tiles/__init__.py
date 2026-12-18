@@ -8,8 +8,8 @@
 
 A read-only prototype beside the monolithic engine, which it never modifies and which is its oracle.
 """
-from .keys import (SearchLimitError, SnapError, TileError, TileIntegrityError, TileMismatchError, edge_key,
-                   morton, piece_key)
+from .keys import (NoRouteError, SearchLimitError, SnapError, TileError, TileIntegrityError, TileMismatchError,
+                   edge_key, morton, piece_key)
 from .store import TileCache, TileStore
 
 # Everything else loads on first access (PEP 562), so `from opennav.tiles import TileStore` in a batch worker does
@@ -18,13 +18,14 @@ _LAZY = {
     "PathViolationError": "allowed",
     "build_tiles": "build", "build_tiles_from_parquet": "build",
     "check_build_parity": "parity", "parity_ok": "parity",
-    "TileRoute": "router", "TileRouter": "router", "TileSnap": "router",
+    "EdgeList": "router", "TileRoute": "router", "TileRouter": "router", "TileSnap": "router",
     "build_tiles_streaming": "stream",
 }
 
 __all__ = ["build_tiles", "build_tiles_from_parquet", "build_tiles_streaming", "TileStore", "TileCache", "TileRouter", "TileRoute",
            "TileSnap", "check_build_parity", "parity_ok", "edge_key", "piece_key", "morton", "TileError",
-           "TileIntegrityError", "TileMismatchError", "SnapError", "SearchLimitError", "PathViolationError"]
+           "TileIntegrityError", "TileMismatchError", "SnapError", "NoRouteError", "SearchLimitError", "PathViolationError",
+           "EdgeList"]
 
 
 def __getattr__(name: str):

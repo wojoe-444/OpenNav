@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import heapq
 import math
+import operator
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -30,7 +32,7 @@ from ..engine.graph import F_LINK, TRUNK
 from ..engine.profile import Params
 from ..engine.search import traversed_fractions
 from ..measure.ledger import active_ledger
-from .keys import NONE32, SearchLimitError, SnapError, TileMismatchError
+from .keys import NONE32, NoRouteError, SearchLimitError, SnapError, TileMismatchError
 from .allowed import PathGuard
 from .snap import SnapOrder, snap_oracle
 from .store import TileCache, TileStore
@@ -62,6 +64,59 @@ class EdgeRef:
     key: int
 
 
+class EdgeList(Sequence):
+    """A route's edges as three parallel arrays (tile, local id, edge key). It is a read-only sequence of
+    `EdgeRef`, equal to the list of the same `EdgeRef`s; each `EdgeRef` is made only when it is read, so a batch
+    that keeps only a route's distance and duration builds none (the native router's routes, review WP-A)."""
+
+    __slots__ = ("tile", "local", "key")
+
+    def __init__(self, tile, local, key):
+        self.tile = np.asarray(tile, dtype=np.int64)
+        self.local = np.asarray(local, dtype=np.int64)
+        key = np.asarray(key)
+        if key.dtype != np.uint64:  # edge keys are u64; any other integer type converts exactly or raises
+            key = np.array([int(k) for k in key.tolist()], dtype=np.uint64)
+        self.key = key
+        if not (len(self.tile) == len(self.local) == len(self.key)):
+            raise ValueError("EdgeList columns differ in length")
+
+    def __len__(self) -> int:
+        return len(self.key)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return EdgeList(self.tile[i], self.local[i], self.key[i])
+        i = operator.index(i)
+        return EdgeRef(int(self.tile[i]), int(self.local[i]), int(self.key[i]))
+
+    def __iter__(self):
+        return map(EdgeRef, self.tile.tolist(), self.local.tolist(), self.key.tolist())
+
+    def __reversed__(self):
+        return map(EdgeRef, self.tile[::-1].tolist(), self.local[::-1].tolist(), self.key[::-1].tolist())
+
+    def __eq__(self, other):
+        if isinstance(other, EdgeList):
+            return (len(self) == len(other) and bool(np.array_equal(self.tile, other.tile))
+                    and bool(np.array_equal(self.local, other.local)) and bool(np.array_equal(self.key, other.key)))
+        if isinstance(other, (list, tuple)):
+            return list(self) == list(other)
+        return NotImplemented
+
+    __hash__ = None  # like a list
+
+    def __repr__(self) -> str:
+        return f"EdgeList({list(self)!r})"
+
+    def __reduce__(self):
+        return EdgeList, (self.tile, self.local, self.key)
+
+    def keys(self) -> list[int]:
+        """The edge keys in path order, as Python ints (no `EdgeRef`s made)."""
+        return self.key.tolist()
+
+
 @dataclass
 class TileSnap:
     lat: float
@@ -77,7 +132,7 @@ class TileRoute:
     distance_m: float
     duration_s: float
     cost: float
-    edges: list           # [EdgeRef]
+    edges: list           # [EdgeRef]: a list, or an `EdgeList` (the native router), which compares equal to it
     start_frac: float
     end_frac: float
     tiles_touched: int = 0
@@ -266,7 +321,7 @@ class TileRouter:
                         heapq.heappush(heap, (nd, cnt, ns, ns, int(nxt_t[o]), int(nxt_s[o])))
                         cnt += 1
         if not math.isfinite(best_T):
-            raise SnapError("no route found between origin and destination")
+            raise NoRouteError("no route found between origin and destination")
         # unpack
         chain = []
         s = pred["T"]

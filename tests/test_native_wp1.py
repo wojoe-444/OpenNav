@@ -95,7 +95,7 @@ def test_weak_components_refuse_unreachable_trips_exactly(islands):
         cross = o is not d
         assert (pruned.unreachable_pruned > before) == cross
         if cross:
-            assert want[0] == 'SnapError' and 'no route' in want[1]
+            assert want[0] == 'NoRouteError' and 'no route' in want[1]
             refused += 1
     assert refused == 12 and plain.unreachable_pruned == 0
 

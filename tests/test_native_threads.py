@@ -57,7 +57,7 @@ def test_thread_routers_share_bounds_and_match_one_thread_bit_for_bit(islands):
     work = trips(36)
     base = NativeTileRouter(store, params, pages=islands['with_components'], cache_bytes=300_000)
     want = [outcome(base, o, d, w) for o, d, w in work]
-    assert sum(isinstance(x[0], float) for x in want) >= 20 and any(x[0] == 'SnapError' for x in want)
+    assert sum(isinstance(x[0], float) for x in want) >= 20 and any(x[0] == 'NoRouteError' for x in want)
     workers = [base.thread_router() for _ in range(3)]
     for r in workers:
         assert r.shared_with is base and r.prepared is not base.prepared

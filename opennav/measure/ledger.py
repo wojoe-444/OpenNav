@@ -167,6 +167,81 @@ def merge_reports(reports: list[dict]) -> dict:
             "peak_lines": lines, "per_process": reports}
 
 
+# -------------------------------------------------------------------- allocator trim (glibc)
+def _glibc_malloc_trim():
+    """glibc's `malloc_trim`, or None (other C libraries, other systems)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes as ct
+        fn = ct.CDLL(None).malloc_trim
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ct.c_size_t]
+    fn.restype = ct.c_int
+    return fn
+
+
+class AllocatorTrim:
+    """`malloc_trim(0)` on glibc: return the free memory of every malloc arena (and the top of the main heap) to
+    the OS. Each worker thread gets an arena, and an arena keeps the large blocks a query freed (page reads,
+    numpy buffers, search state): resident memory no ledger line owns (docs/multistate-results.md section 13).
+
+    `OPENNAV_MALLOC_TRIM` (or `setting`): "" or "0" off (default); "steady": once, before the steady-state
+    reading the ledger is compared with; an integer N: also after every N trips of this process (counted over
+    all its threads). The trim's own time is in the run's wall and routing CPU, and in `stats()`. A no-op where
+    glibc's `malloc_trim` does not exist (Windows, macOS, musl)."""
+
+    def __init__(self, setting: str | None = None):
+        setting = (os.environ.get("OPENNAV_MALLOC_TRIM", "") if setting is None else str(setting)).strip()
+        self.setting = setting
+        self.every = 0
+        if setting in ("", "0", "off"):
+            self.enabled = False
+        elif setting == "steady":
+            self.enabled = True
+        else:
+            self.every = int(setting)
+            if self.every < 0:
+                raise ValueError("OPENNAV_MALLOC_TRIM must be off, steady or a trip count >= 0")
+            self.enabled = self.every > 0
+        self._fn = _glibc_malloc_trim() if self.enabled else None
+        self._lock = threading.Lock()
+        self._trips = 0
+        self.calls = 0
+        self.released = 0
+        self.seconds = 0.0
+
+    def note_trip(self) -> None:
+        if not self.every:
+            return
+        with self._lock:
+            self._trips += 1
+            due = self._trips % self.every == 0
+        if due:
+            self.trim()
+
+    def trim(self) -> None:
+        if self._fn is None:
+            return
+        t0 = time.perf_counter()
+        released = self._fn(0)
+        dt = time.perf_counter() - t0
+        with self._lock:
+            self.calls += 1
+            self.released += int(bool(released))
+            self.seconds += dt
+
+    def before_steady(self) -> None:
+        if self.enabled:
+            self.trim()
+
+    def stats(self) -> dict:
+        return {"scope": "this process (all its threads)", "setting": self.setting or "off",
+                "available": self._fn is not None, "every_trips": self.every,
+                "calls": self.calls, "released": self.released, "seconds": round(self.seconds, 4)}
+
+
 # -------------------------------------------------------------------- OS process memory
 def process_memory(pid: int | None = None) -> dict:
     """This process's memory as the OS reports it. `charged` is the per-process figure that sums to the meter's
@@ -316,8 +391,8 @@ def register_router(ledger: "Ledger | None", router) -> dict:
     """Lines the tile routers do not report themselves (review WP4.2):
 
     * ``index``: the parsed manifest's Python objects beyond the manifest file size (the ``skeleton`` line
-      counts the file size), and the native page index lists of `QueryPages`; both are fixed after load, so
-      they are measured once (model(getsizeof));
+      counts the file size), and the native page index lists of `QueryPages` (pages, v1 and v2 snap blocks,
+      transit entries); both are fixed after load, so they are measured once (model(getsizeof));
     * ``path_check``: a gauge of `PathGuard`'s per-tile transition-key sets, which grow with the tiles routes
       touch; the tile bytes it reads are already in this line through its `TileCache`.
 
@@ -337,7 +412,7 @@ def register_router(ledger: "Ledger | None", router) -> dict:
     if prepared is not None:
         seen: set = set()
         parts["native_index"] = sum(deep_sizeof(getattr(prepared, k, None), seen)
-                                    for k in ("pages", "snap_entries", "transit_entries"))
+                                    for k in ("pages", "snap_entries", "snap_entries_v2", "transit_entries"))
     if ledger is not None:
         key = id(router)
         ledger.set("index", (key, "manifest"), parts.get("manifest_excess", 0), basis="model(getsizeof)")

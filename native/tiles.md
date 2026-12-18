@@ -59,7 +59,9 @@ This is not a heuristic corridor or a shortcut approximation.
   transient arrays and object overhead are outside it. So are query labels, queue entries,
   per-tile heaps and a u32 index per local edge in swept tiles. `max_states` caps distinct
   discovered labels including start copies (not just settled states); exceeding it raises
-  `SearchLimitError`, never a partial answer. `route.states` counts those labels.
+  `SearchLimitError`, never a partial answer. `route.states` counts those labels. A cheaper
+  arrival at a ghost slot that already has a label replaces that label (as a core node's does)
+  and is not counted again (review 2 WP-A, below).
 * One instance per worker, immutable package and parameters; one local clock minute per
   query. Standard `car@1` only. Inherits `TileRouter.snap` and its candidate/tie rules.
   Inspect `TileSnap.tie` separately;
@@ -305,6 +307,8 @@ is released at the next reset, so one huge query does not pin its peak.
 * One handle per thread (`NativeTileRouter` keeps one per thread in a `threading.local`). The bound graph is
   shared read-only by any number of handles.
 * A handle is reused after success, `no_route` and `SearchLimitError`. After any other error it is freed.
+* The ledger's `scratch` line is the handle's current size after each query (until the next reset trims it),
+  not a high-water mark; `peak_scratch_bytes` keeps the high-water mark.
 * Labels are 32 bytes (48 before): the parent's kind and the ghost flag share one byte, and a start-exit parent
   is an index into a side table. `resolve_tile` uses the per-group epoch marks instead of a hash map.
 * **Exact to the label.** With f64 bound weights, all 2,395 routable multi-state trips give the same paths,
@@ -333,7 +337,30 @@ are kept only for the legacy solver of a library without it.
   `OPENNAV_REQUIRE_BOUNDS=1` it raises `TileError`. Routes are unchanged without bounds, but long trips cost
   several times more CPU.
 * `QueryPages.bound_memory_bytes` is the graph's real size (`opennav_tiles_bounds_graph_bytes_v1`), and the
-  ledger's `overlay` line uses it. The page budget is still charged the file sizes, an upper bound.
+  ledger's `overlay` line uses it. Since review 2 WP-A the page budget is charged this size too (it was charged
+  `bounds.bin` plus `landmarks.bin`, which counted f64 weights the graph does not keep: 32.8 MB against 24.1 MB
+  on the multi-state package). Loading still needs the file to fit the budget, because the decoded file is held
+  while the graph is built.
+
+### Slab labels and one label per ghost slot (review 2 WP-A)
+
+* **Slabs.** `QueryV2` keeps labels in fixed slabs of 16,384 labels (512 KiB). Growth adds a slab and never
+  moves the others. A `Vec` doubled instead: it held up to 2x the labels it used, and crossing 2^22 labels it
+  briefly held the old and the new block together (134 + 268 MB; on Windows the commit is charged for both,
+  which is the 201 MB allocation that failed in national run A). The next query frees every slab beyond the
+  first eight (4 MB). `scratch_bytes` counts the slabs exactly.
+* **Ghost labels in place.** `arrive_at_ghost` used to push a new label (and count a state) for every cheaper
+  arrival at a ghost slot it had seen; the dearer label stayed, and its queue entry was still expanded. Now the
+  slot's label is overwritten, as `sweep_core` does for core nodes, and the old queue entry no longer matches
+  the label's cost, so it is skipped. Such an expansion could change nothing: the cheaper arrival is in the same
+  tile queue and pops first, so every relaxation of the dearer one fails the `ncost >= label` test.
+* **Ties are kept.** Labels are numbered differently once ghosts are reused, and tile queues broke cost ties by
+  label number. Queue entries now carry the label's creation number counting every ghost improvement as a
+  creation (`QItem.seq`; for an in-place core update, the label's index plus the improvements before it, found
+  by binary search in `ghost_reuses`). So the pop order is exactly the previous one. On the 2,400 multi-state
+  G7a trips and 40 coast-to-coast trips, paths, costs, distances, ETAs and every kernel counter except labels,
+  states and expansions are identical, and on every trip `states_before = states_after + ghost_reuses`
+  (counter 8 of `opennav_tiles_v2_stats_v1`).
 
 ### Threads: GIL released, thread routers (WP1.4, the API for WP2.2)
 
