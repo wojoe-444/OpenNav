@@ -206,3 +206,24 @@ def test_v3_fails_closed(grid, tmp_path):
             assert (got.edges, got.cost, got.duration_s) == (route.edges, route.cost, route.duration_s)
         path.write_bytes(original)
         assert failures > 0, name
+
+
+def test_prepare_bounds_on_a_v3_sidecar(grid, tmp_path):
+    """The bound graph built from v3 cores (`bounds_prep` decodes them to v2's columns) is v2's, byte for byte."""
+    from opennav.tiles.native_pages import prepare_bounds
+    store, params = grid['store'], grid['params']
+    copies = {}
+    for name in ('v2', 'v3'):   # private copies: the v3 sidecar hard-links v2's bounds and landmarks
+        copies[name] = tmp_path / name
+        copies[name].mkdir()
+        for f in grid[name].iterdir():
+            (copies[name] / f.name).write_bytes(f.read_bytes())
+    stats = {name: prepare_bounds(store, path, params, cell_deg=0.004, major_cell_deg=0.001)
+             for name, path in copies.items()}
+    assert stats['v2']['bound_core_tiles'] == stats['v3']['bound_core_tiles'] > 0
+    for f in ('bounds.bin', 'landmarks.bin'):
+        assert (copies['v2'] / f).read_bytes() == (copies['v3'] / f).read_bytes()
+    router = NativeTileRouter(store, params, pages=copies['v3'], cache_bytes=4_000_000)
+    reference = NativeTileRouter(store, params, pages=copies['v2'], cache_bytes=4_000_000)
+    for o, d, w in _items(10, seed=21):
+        assert outcome(router, o, d, w) == outcome(reference, o, d, w)

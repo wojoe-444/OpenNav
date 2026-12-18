@@ -1429,6 +1429,11 @@ native/tiles.md, "Native chunk store and format v3 search cores".
 - Linux CI (run 50252084277): G6 `575e8e8d…`, the same as #133, in every variant including v3 in processes
   and threads; 2,000 trips `066dc389…` in every mode and format.
 
+The measurements below were taken before WP-B (#137) and WP-D (#132) merged. After rebasing onto both, the
+600-trip check still gives `d5e6db79…` (Python readers, 1 worker; chunk store, 2 processes; v3 cores, 3 threads,
+40 MB). `prepare_bounds` (now WP-B's `bounds_prep`) also reads v3 cores; the bound graph it builds equals the
+one built from v2, byte for byte (`test_prepare_bounds_on_a_v3_sidecar`).
+
 | Change | Code | Measured here | Review's claim |
 |---|---|---|---|
 | Native checked chunk store: cores, unpack and detail blocks read, checked, parsed and cached in Rust; one call per run of core tiles and per path unpack | `chunks.rs`, `native_pages.py` (`NativeChunks`), `native.py` | GIL held 8.8-9.1 → **4.3-4.9 ms/trip** (−48 to −51 %); CPU −1.4 ms/trip (v2) | −6 to −9 ms/trip CPU; GIL share < 10 % |
